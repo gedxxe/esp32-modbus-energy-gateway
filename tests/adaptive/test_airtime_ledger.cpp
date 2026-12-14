@@ -124,7 +124,7 @@ static void loadedWindow() {
 static void powerCuts() {
   std::mt19937 rng(0x8023u);
   uint64_t worst = 0;
-  unsigned starts = 0, cuts = 0, lightResumes = 0;
+  unsigned starts = 0, cuts = 0, lightResumes = 0, checkpoints = 0;
   for (unsigned sequence = 0; sequence < 10000; ++sequence) {
     Ledger ledger;
     Record flash;
@@ -138,6 +138,11 @@ static void powerCuts() {
       uint64_t up = real - boot;
       Record candidate;
       bool cut = false;
+      if (rng() % 3 == 0 && ledger.checkpoint(up, candidate) && rng() % 13 != 0) {
+        flash = candidate;
+        haveFlash = true;
+        ++checkpoints;
+      }
       if (ledger.prepare(up, candidate)) {
         const bool durable = rng() % 13 != 0;
         cut = rng() % 89 == 0;
@@ -189,13 +194,65 @@ static void powerCuts() {
         CHECK(used <= kLimit);
       }
   }
-  CHECK(starts > 100000 && cuts > 10000 && lightResumes > 100);
-  std::printf("PASS: 10000 randomized power-cut sequences, %u TXs, %u cuts, %u light restores; worst %.6f s / 36 s\n",
-              starts, cuts, lightResumes, worst / double(kSecond));
+  CHECK(starts > 100000 && cuts > 10000 && lightResumes > 100 && checkpoints > 1000);
+  std::printf("PASS: 10000 randomized power-cut sequences, %u TXs, %u cuts, %u light restores, %u wait checkpoints; "
+              "worst %.6f s / 36 s\n", starts, cuts, lightResumes, checkpoints, worst / double(kSecond));
+}
+
+static void countdownAndWaiver() {
+  Binding binding;
+  binding.profile = 1;
+  Ledger ledger;
+  Record flash;
+  const uint64_t width = regulatory::airtimeBucketUs(kWindow);
+  ledger.configure(kRules, binding, 0);
+  ledger.expectFrame(kPacket);
+  const uint64_t clears = ledger.fallbackUntilUs();
+  CHECK(ledger.readyAtUs(kTxTimeoutUs) == clears);
+  CHECK(!ledger.prepare(kTxTimeoutUs, flash));
+  // 30 minutes into the first-boot wait the countdown is saved.
+  const uint64_t half = 1800 * kSecond;
+  CHECK(ledger.checkpoint(half, flash) && ledger.checkpoints() == 1);
+  CHECK(ledger.result() == Restore::MISSING);
+  // Restart: the remaining wait is resumed, never shortened.
+  ledger.configure(kRules, binding, 0, &flash);
+  ledger.expectFrame(kPacket);
+  CHECK(ledger.result() == Restore::RESTORED);
+  const uint64_t resumed = ledger.readyAtUs(kTxTimeoutUs);
+  CHECK(resumed >= clears - half && resumed <= clears - half + kTxTimeoutUs + width);
+  CHECK(ledger.availableUs(resumed - 1) < kTxTimeoutUs + kPacket);
+  CHECK(ledger.prepare(resumed, flash));
+  ledger.confirm(true);
+  CHECK(ledger.admit(resumed, kTxTimeoutUs + kPacket));
+  ledger.settle(resumed + kPacket, kPacket);
+  // No checkpoint once a frame fits.
+  CHECK(!ledger.checkpoint(resumed + kPacket, flash));
+
+  // Waiver: refused after a TX in this boot.
+  CHECK(!ledger.waive(resumed + kPacket));
+  // Fresh boot without history: the attestation clears the boot charge.
+  ledger.configure(kRules, binding, 0);
+  ledger.expectFrame(kPacket);
+  CHECK(ledger.waive(kTxTimeoutUs) && ledger.waived());
+  CHECK(ledger.readyAtUs(kTxTimeoutUs) == kTxTimeoutUs && ledger.fallbackUntilUs() == 0);
+  CHECK(ledger.prepare(kTxTimeoutUs, flash));
+  ledger.confirm(true);
+  CHECK(ledger.admit(kTxTimeoutUs, kTxTimeoutUs + kPacket));
+  ledger.settle(kTxTimeoutUs + kPacket, kPacket);
+  CHECK(!ledger.waive(kTxTimeoutUs + kPacket));
+  // The lease written after the waiver restores without a new window.
+  ledger.configure(kRules, binding, 0, &flash);
+  ledger.expectFrame(kPacket);
+  CHECK(ledger.result() == Restore::RESTORED && ledger.readyAtUs(kTxTimeoutUs) == kTxTimeoutUs);
+  // Unlimited profiles never wait, checkpoint or waive.
+  ledger.configure({}, binding, 0);
+  CHECK(ledger.readyAtUs(5) == 5 && !ledger.checkpoint(kSecond, flash) && !ledger.waive(kSecond));
+  std::puts("PASS: first-boot countdown survives a restart; operator waiver only before any TX");
 }
 
 int main() {
   codec();
+  countdownAndWaiver();
   loadedWindow();
   powerCuts();
 }

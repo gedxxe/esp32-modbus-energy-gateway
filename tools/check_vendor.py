@@ -25,9 +25,9 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "7eecbac9c49e7fef1498b67a3c55c5b0e347a333"
+CLIENT_COMMIT = "eeb73c922268c4b267d5541fc8a3d9c65569fa9c"
 LEDGER_PATH = "firmware/include/airtime_ledger.h"
-LEDGER_SHA256 = "4b1e50b7c59399230eff4aa63c359114a5428e414f92f8dbecf9df1248617df6"
+LEDGER_SHA256 = "73efb6323427b73577329c8607be3071571187f449bec75461066fc85db5e6c6"
 LOCAL_FILES = {".gitattributes", "PROVENANCE.md", "provenance.json", "library.json"}
 
 

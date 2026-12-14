@@ -148,7 +148,7 @@ test("pairing wizard enforces filter and CONFIRM, assigns a Client and streams i
     assert.equal(field("Antenna", "select").value, "30");
     assert.equal(field("Feeder", "select").value, "3");
     assert.equal(field("Client capacity", "select").value, "8");
-    assert.equal(d.querySelector('input[type="checkbox"]').checked, false);
+    assert.equal(d.querySelector('input[type="checkbox"]:not(.airtime-waive input)').checked, false);
     assert.equal(button("Create network").disabled, true);
     choose(field("Regional profile", "select"), "2");
     await wait();
@@ -156,7 +156,7 @@ test("pairing wizard enforces filter and CONFIRM, assigns a Client and streams i
     assert.deepEqual([...field("TX power", "select").options].map((option) => option.value), ["-9", "-8", "-7", "-6", "-5"]);
     choose(field("Regional profile", "select"), "1");
     await wait();
-    d.querySelector('input[type="checkbox"]').click();
+    d.querySelector('input[type="checkbox"]:not(.airtime-waive input)').click();
     await wait();
     button("Create network").click();
     await wait(1400);
@@ -174,7 +174,7 @@ test("pairing wizard enforces filter and CONFIRM, assigns a Client and streams i
     assert.deepEqual(calls[2], { type: "download_client", position: 0, generation: 123 });
     button("Create network").click();
     await wait();
-    d.querySelector('input[type="checkbox"]').click();
+    d.querySelector('input[type="checkbox"]:not(.airtime-waive input)').click();
     const confirm = field("CONFIRM", "input");
     setInput(confirm, "confirm");
     await wait();
@@ -243,10 +243,27 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   assert.ok(text().includes("current not reported"), "missing current is not rendered as zero");
   assert.ok(text().includes("session 3"));
   assert.match(d.querySelector(".alert.airtime-wait").textContent, /First boot wait.*30:00/, "airtime boot-charge ETA shown");
-  Object.assign(status.airtime, { ledgerState: "restored", ledgerReason: "restored", bootChargeClearsInMs: 0,
-    persistedLeaseMs: 3800, ledgerWrites: 1 });
-  await wait(1200);
-  assert.match(d.querySelector(".alert.airtime-wait").textContent, /restored from flash/);
+  // Operator waiver: disabled until the attestation box is ticked, then posted.
+  const waive = d.querySelector(".airtime-waive button");
+  assert.ok(waive && waive.disabled, "waiver needs the attestation first");
+  assert.match(d.querySelector(".airtime-waive").textContent, /not transmitted during the last 60 minutes/);
+  d.querySelector(".airtime-waive input[type=checkbox]").click();
+  await wait();
+  assert.ok(!d.querySelector(".airtime-waive button").disabled);
+  d.querySelector(".airtime-waive button").click();
+  await wait();
+  const waiver = calls.find((c) => c.path === "/api/command" && JSON.parse(c.options.body).type === "waive_airtime");
+  assert.ok(waiver, "waiver command sent");
+  assert.equal(JSON.parse(waiver.options.body).attestation, "SILENT_ONE_WINDOW");
+  // A restored countdown after a frame was sent: wait shown, no waiver offered.
+  Object.assign(status.airtime, { ledgerState: "restored", ledgerReason: "restored", bootChargeClearsInMs: 600000,
+    persistedLeaseMs: 3800, ledgerWrites: 1, transmissions: 3 });
+  await wait(3300);
+  assert.match(d.querySelector(".alert.airtime-wait").textContent, /resumed from flash.*10:00/);
+  assert.ok(!d.querySelector(".airtime-waive"), "no waiver after a transmission in this boot");
+  status.airtime.bootChargeClearsInMs = 0;
+  await wait(3300);
+  assert.ok(!d.querySelector(".alert.airtime-wait"), "no banner once the next frame fits");
   assert.ok(!text().includes("The gateway restarted"), "no reset warning after a single cold boot");
   click("Power meters");
   await wait(150);
@@ -274,7 +291,7 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   await wait();
   [...d.querySelectorAll("button")].find((b) => b.textContent.includes("Verify and save")).click();
   await wait();
-  const sent = calls.find((c) => c.path === "/api/command");
+  const sent = calls.find((c) => c.path === "/api/command" && JSON.parse(c.options.body).type !== "waive_airtime");
   assert.ok(sent && JSON.parse(sent.options.body).type === "provision");
   assert.equal(d.querySelector("textarea").value, "", "credential text cleared after submit");
   assert.deepEqual(errors, []);
