@@ -122,14 +122,32 @@ function App() {
       })
       .catch(() => {});
   }, []);
+  // One status request at a time: the next starts 3 s after the previous one
+  // finished, so a slow gateway never accumulates parallel requests. Brief
+  // network drops are retried quietly; only a sustained outage is shown.
+  const [linkDown, setLinkDown] = useState(false);
   useEffect(() => {
     if (!token) return;
-    refresh().catch((e) => setError(e.message));
-    const id = setInterval(
-      () => refresh().catch((e) => setError(e.message)),
-      3000,
-    );
-    return () => clearInterval(id);
+    let stopped = false,
+      timer = null,
+      failures = 0;
+    const tick = async () => {
+      try {
+        await refresh();
+        failures = 0;
+        setLinkDown(false);
+      } catch (e) {
+        failures++;
+        if (!e.network) setError(e.message);
+        else if (failures >= 3) setLinkDown(true);
+      }
+      if (!stopped) timer = setTimeout(tick, failures ? Math.min(2000 * failures, 10000) : 3000);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [token]);
   useEffect(() => {
     if (!token) return;
@@ -232,6 +250,13 @@ function App() {
           <div className="alert error floating" role="alert">
             {error}
             <button onClick={() => setError("")}>×</button>
+          </div>
+        )}
+        {linkDown && !error && (
+          <div className="alert floating link-down" role="status">
+            {lang === "id"
+              ? "Koneksi ke gateway terputus, mencoba lagi… Pastikan perangkat masih tersambung ke Wi-Fi Midea-Gateway."
+              : "Lost the gateway connection, retrying… Make sure this device is still on the Midea-Gateway Wi-Fi."}
           </div>
         )}
         <AdaptiveConsole

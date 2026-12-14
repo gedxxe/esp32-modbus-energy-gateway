@@ -1450,3 +1450,5 @@ dialog header h2 {
 .pill.freePosition {
   color: var(--muted);
 }
+
+.alert.floating.link-down { border-color: #c98a00; background: #fff6e0; }

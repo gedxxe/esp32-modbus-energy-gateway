@@ -1,13 +1,27 @@
-async function request(token, path, body) {
-  const r = await fetch(path, {
-    method: body ? "POST" : "GET",
-    cache: "no-store",
-    headers: {
-      "X-Commissioning-Token": token,
-      ...(body ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
+// One bounded attempt. A dropped Wi-Fi frame or a reset socket surfaces as a
+// plain TypeError ("Failed to fetch"); report it in words the operator can act on.
+async function request(token, path, body, timeoutMs = 12000) {
+  const abort = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : null;
+  let r;
+  try {
+    r = await fetch(path, {
+      method: body ? "POST" : "GET",
+      cache: "no-store",
+      headers: {
+        "X-Commissioning-Token": token,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      ...(abort ? { signal: abort.signal } : {}),
+    });
+  } catch (e) {
+    const error = new Error("Gateway not reachable. Check that this device is still on the gateway Wi-Fi.");
+    error.network = true;
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!r.ok)
     throw new Error(
       r.status === 401
