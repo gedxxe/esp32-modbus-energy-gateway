@@ -174,45 +174,36 @@ In both schedulers, the Client-only reboot resumed its first TX in 11.904 s. Aft
 
 The existing gateway has no station-mode Wi-Fi or HTTPS uplink and is not authorized to impersonate stations on the website. The Client keeps its own HTTPS path and cursor. This experiment stops at the durable local outbox and the CSV export (`sequence, client, kind, day, index, captured_utc, …, bytes_hex`). A future forwarder should map records through the Client's existing `lora_app::toWebsiteEvent` contract with the station's legitimate binding; that interface change on the website side is out of scope and needs separate authorization.
 
-## 12. Trial flash procedure (Bahasa Indonesia, belum dilakukan di hardware)
+## 12. Browser flash and pairing
 
-Bukti di dokumen ini adalah software. Langkah berikut adalah cara paling aman untuk membuktikan komunikasi fisik pertama. Hentikan trial jika salah satu tanda bahaya muncul.
+1. Fit antennas and label the two Heltec WiFi LoRa 32 V3.4 boards. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in desktop Chrome or Edge. Flash the Gateway first, then flash the Client. Choose erase for a first Gateway installation. The Client image preserves production archives and settings.
+2. Follow the flasher's instructions to read the Gateway Wi-Fi details and access code. Join its Wi-Fi, open http://192.168.4.1, then choose **Provisioning → Create network**. Use the RF profile approved for the site. For `ID_920_923`, confirm that the Gateway has the required band filter. Capacity defaults to eight. Reserve positions now for Clients you plan to add later.
+3. Choose **Add Client** and **Download Client file**. Reboot the Gateway to activate a new network. In the Client dashboard, open **LoRa**, upload the file using **Store credential**, select Adaptive-LoRa, save and reboot. Delete the downloaded file after upload.
+4. Leave both boards powered. A first boot under `ID_920_923` can take about 61 minutes to start sending. Check **Connected clients** and **Received data**. If the Client has no new sample, use the Client telemetry policy controls for a bench test.
 
-**Persiapan.** Dua Heltec WiFi LoRa 32 V3.4 varian 915 MHz, antena terpasang di kedua board **sebelum** dinyalakan, kabel USB data, Serial Monitor 115200 baud. Beri label "GATEWAY" dan "CLIENT" agar tidak salah flash.
+Add later Clients from the same provisioning page. Each new board starts with its own airtime wait. An existing Client keeps working when you add or download credentials for another position. Increasing capacity requires creating a new network and pairing every Client again. Unassigning a position only changes the inventory. A copy of its file can still connect.
 
-**1. Pilih profil RF.** Kredensial mengikat frekuensi, daya, profil regional, antena dan loss feeder; kedua sisi harus berasal dari satu folder hasil generator yang sama.
-- Lapangan Indonesia: `ID_920_923`, frekuensi 920,0625–922,9375 MHz (mis. 922000 kHz), EIRP ≤ 20 dBm (Client) / 26 dBm (Gateway). Profil ini **mewajibkan Gateway menyatakan band filter** (`--band-filter`) dan duty 1 % per jam: **setiap boot kedua perangkat diam ±61 menit** sebelum Beacon/Request pertama.
-- Bench jarak dekat: profil daya sangat rendah tanpa duty (mis. `US_FCC_15_249`, −9 dBm) memberi kontak dalam ±15 detik. Pastikan pemakaian frekuensi/daya ini diizinkan di lokasi Anda.
+### Advanced
 
-**2. Buat kredensial** (terminal komputer, di checkout Adaptive-LoRa, folder output di luar repo dan jangan di-commit):
+For CLI commissioning, build and upload the same images using PlatformIO. Erase only the Gateway for a first install to this layout. Generate matched CSVs with upstream `tools/secure_provision.py`, using the approved RF profile and installation values, outside both repositories. Use schema 3, workload `application`, payload ceiling 32 and interval 3000 ms. Install the Gateway file under **Provisioning → Advanced · paste Gateway CSV**, then reboot and install the matching Client files.
+
+To host the USB flasher locally, build the dashboard and `heltec_v3_adaptive`. In a checkout of the Client pin recorded in `tools/check_vendor.py`, set `STATION_SCHEDULER=FRESHNESS` before building the Client and running its `idedata` target. Build one image at a time when sharing a PlatformIO home.
 
 ```bash
-python tools/secure_provision.py --out <folder-privat> --network 7 --gateway 1 --clients 1 \
-  --interval-ms 3000 --workload application --payload-bytes 32 \
-  --frequency-khz 922000 --tx-power-dbm 10 --rf-profile ID_920_923 \
-  --antenna-gain-dbi <gain-antena> --feeder-loss-db <loss> --band-filter
+pio run -d /path/to/client/firmware -e heltec_v3
+pio run -d /path/to/client/firmware -e heltec_v3 -t idedata
+python tools/make_flasher_site.py --client-project /path/to/client/firmware
+python -m http.server 8000 --bind 127.0.0.1 --directory .build/flasher-site
 ```
 
-Hasil: `gateway-1.csv` dan `client-2.csv` (Client ID 2 untuk registry 1 Client).
-
-**3. Gateway.** Instalasi pertama pada board **gateway** (bukan Client): hapus flash dulu agar partisi baru `alora_nvs` dan LittleFS bersih, `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t erase`, lalu `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload`. Tanpa erase, sisa firmware lama di area itu membuat outbox offline (banner merah) dan NVS baru diinisialisasi ulang saat provisioning. **Jangan pernah erase board Client** yang menyimpan arsip produksi. Serial harus menampilkan `[Boot] reset=POWER_ON ... psram=absent`, SSID AP, password dan kode akses. Buka 192.168.4.1 → **Provisioning** → tempel `gateway-1.csv` → **Verify and save** → **Reboot gateway**. Setelah reboot: status `WAITING_FOR_AIRTIME` (profil Indonesia, banner menunjukkan hitung mundur) atau `BEACONING_NO_CLIENT_YET`.
-
-**4. Client.** Dari repo Client branch `LoraExperimentalv0.1.0`: `pio run -d firmware -e heltec_v3 -t upload` (preset FRESHNESS bawaan). Di dashboard Client, panel LoRa: unggah `client-2.csv`, pilih stack Adaptive-LoRa, simpan, reboot. Serial Client menampilkan hasil pemulihan riwayat airtime, waktu tunggu jika data tidak bisa dipulihkan, dan baris `[Adaptive] heap ...` tiap 30 detik.
-
-**Waktu tunggu profil Indonesia.** Boot pertama setelah pemasangan tanpa riwayat airtime menunggu sekitar 61 menit. Biarkan kedua perangkat menyala sampai sesi pertama berjalan dan jatah airtime tersimpan. Pada reboot berikutnya, dasbor Gateway menampilkan **Airtime history restored from flash**. Gateway dan Client dapat kembali mengirim dalam satu atau dua frame ketika jatah tersedia dan Client punya data. Jika riwayat hilang, rusak, atau tidak cocok dengan kredensial dan profil, perangkat kembali menunggu sekitar 61 menit.
-
-**5. Bukti komunikasi.** Jangan reboot selama menunggu. Serial Gateway: `V3_BEACON_TX` → `V3_REQUEST_RX` → `V3_GRANT_TX` → `V3_DATA_RX` → `V3_BITMAP_TX`. Dashboard Gateway: Client #2 berubah **Connected**, RSSI/SNR muncul. Data hanya dikirim bila Client punya record: checkpoint daya pada 06:00–08:00 dan 17:00–19:00 WIB, gas tiap jam pada mode gas, atau telemetri live sesuai kebijakan Client (bawaan: hanya saat HTTPS offline, minimal 10 menit; untuk trial pilih kebijakan "always" di dashboard Client). Record durable pertama tampil `durable_queued_refused_until_verified`, percobaan berikutnya `durable_verified_ack`, lalu muncul di **Received data**, **Power meters** (odometer kWh) atau **Flow meters** (gauge).
-
-**Catatan build di satu PC.** Client memakai SDK kustom (`custom_sdkconfig`, dibangun ±18 menit), gateway memakai SDK Arduino bawaan. Pioarduino menyimpan satu SDK bersama, jadi berpindah build Client ↔ gateway memicu bangun ulang/instal ulang SDK. Itu normal, hanya lambat; jangan menjalankan dua build bersamaan.
-
-**6. Tanda bahaya — hentikan trial.** `[Boot] reset=` selain `POWER_ON`/`SOFTWARE`/`EXTERNAL_PIN` (mis. `PANIC`, `TASK_WDT`, `BROWNOUT`), banner "gateway restarted" di dashboard, `[Heap] ... min=` di bawah ±20000 atau `largest=` di bawah ±8000 pada salah satu perangkat, `security_profile_mismatch` (kredensial dari folder berbeda), `NO_VALID_CREDENTIALS`. Simpan log Serial (tanpa kunci) untuk analisis.
+Open http://localhost:8000 in Chrome or Edge. The binaries load from localhost. The pinned ESP Web Tools script needs internet access.
 
 ## 12b. Hardware commissioning stages (reference)
 
 Use one Gateway and one Client (both Heltec V3.4, 915 MHz variant) with antennas or attenuated 50-ohm loads, stable 5 V supplies and an authorized RF profile. Serial Monitor 115200 baud on both; redact credentials and identifiers before sharing output.
 
 - **A. Boot.** Flash `heltec_v3_adaptive`. Gateway Serial shows the AP SSID/password/access code and `[Adaptive] runtime=… free=… largest=… minimum=…`. Without credentials the dashboard state is `NO_VALID_CREDENTIALS` (radio off). No reset loop or watchdog reset.
-- **B. Provisioning.** Install `gateway-1.csv`, see "verified and saved", reboot. Expect state `RADIO_INITIALIZING` → `BEACONING_NO_CLIENT_YET` (or `WAITING_FOR_AIRTIME` if the profile has a duty budget). Install the Client credential, select Adaptive, reboot the Client.
+- **B. Provisioning.** Create the network and add a Client, then reboot the Gateway. Expect state `RADIO_INITIALIZING` → `BEACONING_NO_CLIENT_YET` (or `WAITING_FOR_AIRTIME` if the profile has a duty budget). Install the Client credential, select Adaptive, reboot the Client.
 - **C. Secure exchange.** Gateway Serial: `V3_BEACON_TX` each 15 s lattice frame; Client: Beacon accepted. Then `V3_REQUEST_RX`, `V3_GRANT_TX`, `V3_DATA_RX`, `V3_BITMAP_TX`. Dashboard: Client turns **Connected**, RSSI/SNR appear. Identify the first missing step if it stops.
 - **D. Records.** The Client sends durable records at its checkpoint times (06:00–08:00 and 17:00–19:00 WIB) or every hour in gas mode, and live telemetry only per its policy (default: only while HTTPS is offline, at most every 10 minutes). Absence of telemetry while the Client's HTTPS is healthy is intentional. To provoke an offer, use a capture window, gas mode, or set the Client telemetry policy to "always" (≥ 10 min) through its dashboard; do not disable production Wi-Fi. Expect the first durable offer `durable_queued_refused_until_verified`, the next one `durable_verified_ack`, the Client cursor advancing once, and the record in **Received data** with the Client's capture time.
 - **E. Recovery.** Reboot the Gateway between the two offers; drop ACKs by shielding the Client briefly; reboot the Client before its cursor saves; check that the outbox still has exactly one entry per record and that the Client resumes after the Gateway reboot (session floor).

@@ -3,6 +3,7 @@ import { api } from "./api.js";
 import { Icon, Badge, Stat, Empty, download } from "./ui.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
 import { PowerMeters } from "./PowerMeters.jsx";
+import { PairingWizard } from "./PairingWizard.jsx";
 
 // Adaptive-LoRa wire v7 Gateway console (heltec_v3_adaptive builds).
 // Every value comes from /api/status or /api/records of this gateway. Capture
@@ -28,6 +29,8 @@ const words = {
     resets: "Reset reason / boots since power-on",
     outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
     provisioning: "Provisioning",
+    freePosition: "Free (not paired)",
+    advancedProvisioning: "Advanced · paste Gateway CSV",
     diagnostics: "Diagnostics",
     eyebrow: "ADAPTIVE-LORA GATEWAY",
     subtitle:
@@ -111,6 +114,8 @@ const words = {
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
     outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
     provisioning: "Provisioning",
+    freePosition: "Kosong (belum dipasangkan)",
+    advancedProvisioning: "Lanjutan · tempel CSV Gateway",
     diagnostics: "Diagnostik",
     eyebrow: "GATEWAY ADAPTIVE-LORA",
     subtitle:
@@ -338,10 +343,26 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
   const [csv, setCsv] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [inventory, setInventory] = useState(null);
   const clients = view.clients || [];
   const population = view.config?.population || 0;
   const connected = clients.filter((c) => connection(c, population) === "online");
   const gasClients = clients.filter((c) => c.gas);
+  const generation = inventory?.generation?.toString(16).padStart(8, "0");
+  const positions = generation === view.config?.generation ? inventory?.positions : undefined;
+
+  async function loadPairing() {
+    try {
+      const data = await api(token, "/api/pairing");
+      if (Array.isArray(data.profiles)) setInventory(data);
+    } catch (e) {
+      if (page === "provisioning") onError(e.message);
+    }
+  }
+
+  useEffect(() => {
+    if (["provisioning", "clients", "overview"].includes(page)) loadPairing();
+  }, [page, token, view.config?.generation, view.rebootRequired]);
 
   async function loadRecords(reset = false) {
     try {
@@ -497,10 +518,10 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                   <Stat key={label} label={label} value={value} suffix={suffix} detail={detail} />
                 ))}
               </div>
-              <ClientTable clients={clients} population={population} w={w} compact />
+              <ClientTable clients={clients} population={population} positions={positions} w={w} compact />
             </>
           )}
-          {page === "clients" && <ClientTable clients={clients} population={population} w={w} />}
+          {page === "clients" && <ClientTable clients={clients} population={population} positions={positions} w={w} />}
           {page === "data" && (
             <section className="panel">
               <div className="actions">
@@ -565,8 +586,18 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
               <Empty text={w.noGas} detail="" />
             ))}
           {page === "provisioning" && (
+            <>
+            <PairingWizard token={token} lang={lang} view={view} inventory={inventory}
+              reload={loadPairing} onError={onError}
+              connectionLabel={(pos) => clients[pos] ? w[connection(clients[pos], population)] : "—"} />
             <section className="panel">
-              <h2>{w.provisionTitle}</h2>
+              {view.rebootRequired && (
+                <button className="secondary" disabled={busy} onClick={() => command({ type: "reboot" }, "Rebooting…")}>
+                  {w.reboot}
+                </button>
+              )}
+              <details>
+              <summary>{w.advancedProvisioning}</summary>
               <p>{w.provisionHelp}</p>
               <textarea
                 className="mono"
@@ -588,10 +619,8 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                 >
                   {w.install}
                 </button>
-                <button className="secondary" disabled={busy} onClick={() => command({ type: "reboot" }, "Rebooting…")}>
-                  {w.reboot}
-                </button>
               </div>
+              </details>
               <dl className="facts">
                 <dt>Adaptive-LoRa</dt>
                 <dd className="mono">
@@ -610,6 +639,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                 <dd className="mono">{view.config?.payloadCeiling || "—"} B</dd>
               </dl>
             </section>
+            </>
           )}
           {page === "diagnostics" && <Diagnostics view={view} w={w} token={token} onError={onError} />}
           <footer>
@@ -624,7 +654,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
   );
 }
 
-function ClientTable({ clients, population, w, compact = false }) {
+function ClientTable({ clients, population, positions, w, compact = false }) {
   if (!clients.length) return <Empty text={w.noCredentials} detail="" />;
   return (
     <section className="panel">
@@ -643,7 +673,7 @@ function ClientTable({ clients, population, w, compact = false }) {
           </thead>
           <tbody>
             {clients.map((c) => {
-              const state = connection(c, population);
+              const state = positions?.[c.position]?.assigned === false ? "freePosition" : connection(c, population);
               return (
                 <tr key={c.id} className={"client-" + state}>
                   <td>
@@ -814,6 +844,11 @@ function Diagnostics({ view, w, token, onError }) {
         ["largest internal block", r.largestInternal],
         ["minimum internal heap", r.minimumInternal],
         ["stack high-water radio / storage / http", `${r.radioStackMin} / ${o.stackMin} / ${r.httpStackMin}`],
+        ...(o.pairingKeygenMs ? [
+          ["Pairing verification time", `${o.pairingKeygenMs} ms`],
+          ["Storage stack high-water during pairing", `${o.pairingStackMin} B free`],
+          ["Internal heap before / minimum during pairing", `${o.pairingHeapBefore} / ${o.pairingHeapMin} B`],
+        ] : []),
         [w.resets, `${r.resetReason || "—"} / ${r.bootCount ?? "—"}`],
         ["PSRAM", r.psram ? "present" : "absent (expected on Heltec V3.4)"],
       ])}

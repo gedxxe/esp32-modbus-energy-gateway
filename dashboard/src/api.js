@@ -1,4 +1,4 @@
-export async function api(token, path, body) {
+async function request(token, path, body) {
   const r = await fetch(path, {
     method: body ? "POST" : "GET",
     cache: "no-store",
@@ -14,7 +14,21 @@ export async function api(token, path, body) {
         ? "Access code rejected. Check Serial Monitor OUTPUT."
         : await r.text(),
     );
-  return r.json();
+  return r;
+}
+export async function api(token, path, body) {
+  return (await request(token, path, body)).json();
+}
+export async function downloadClient(token, position, id, generation) {
+  const r = await request(token, "/api/command", { type: "download_client", position, generation });
+  const url = URL.createObjectURL(await r.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `client-${id}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 export function age(ms) {
   if (ms == null) return "—";

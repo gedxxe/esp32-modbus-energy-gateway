@@ -13,6 +13,7 @@
 #include "common/config/device_config.h"
 #include "common/protocol/multiclient_protocol.h"
 #include "lora_app_payload.h"
+#include "core/bytes.h"
 
 namespace gw { namespace adaptive {
 
@@ -66,12 +67,37 @@ inline bool starts(const char *line, size_t length, const char *prefix, size_t &
 }
 } // namespace detail
 
+inline const char *validateGatewayBundle(GatewayBundle &b) {
+  using namespace adaptive_lora;
+  if (const char *error = decodeConfig(b.device, sizeof(b.device), b.config)) return error;
+  const DeviceConfig &c = b.config;
+  if (c.role != DeviceRole::GATEWAY) return "gateway_requires_gateway_role";
+  if (c.payloadCeiling != fort::lora_app::PAYLOAD_CEILING) return "gateway_payload_ceiling_must_be_32";
+  if (b.recordSize < kRecordPrefix || memcmp(b.record, "AL08", 4)) return "gateway_requires_al08_credential";
+  if (b.record[4] != uint8_t(DeviceRole::GATEWAY)) return "credential_role_not_gateway";
+  b.clients = b.record[11];
+  if (!b.clients || b.clients > multiclient::kPopulationLimit) return "security_invalid_registry";
+  if (b.recordSize != gatewayRecordSize(b.clients)) return "security_invalid_length";
+  const auto id16 = [&](size_t at) { return uint16_t(b.record[at] | b.record[at + 1] << 8); };
+  if (id16(5) != c.networkId || id16(7) != c.gatewayId || id16(9) != c.nodeId) return "credential_identity_mismatch";
+  uint8_t digest[kNetworkProfileDigestBytes];
+  if (!networkProfileDigest(c, digest) || memcmp(digest, b.record + b.recordSize - sizeof(digest), sizeof(digest)))
+    return "security_profile_mismatch";
+  const auto *profile = regulatory::find(c.site.profile);
+  if (!profile) return "rf_profile_missing";
+  return multiclient::scheduleFeasibility(regulatory::accessRules(*profile, true),
+      regulatory::accessRules(*profile, false), b.clients, c.payloadCeiling).reason;
+}
+
 // Parses the CSV text. nullptr means structurally valid; the bundle is filled.
 inline const char *parseGatewayCsv(const char *text, size_t size, GatewayBundle &out) {
-  using namespace adaptive_lora;
   if (!text || !size) return "provisioning_empty";
   if (size > kMaxProvisioningCsv) return "provisioning_too_large";
   GatewayBundle b;
+  struct WipeBundle {
+    GatewayBundle &bundle;
+    ~WipeBundle() { wipe(&bundle, sizeof(bundle)); }
+  } wipeBundle{b};
   enum { NONE, CONFIG, CREDENTIAL, SESSION, OTHER } ns = NONE;
   bool device = false, record = false, header = false;
   size_t start = 0;
@@ -114,24 +140,7 @@ inline const char *parseGatewayCsv(const char *text, size_t size, GatewayBundle 
     }
   }
   if (!device || !record) return "provisioning_incomplete";
-  if (const char *error = decodeConfig(b.device, sizeof(b.device), b.config)) return error;
-  const DeviceConfig &c = b.config;
-  if (c.role != DeviceRole::GATEWAY) return "gateway_requires_gateway_role";
-  if (c.payloadCeiling != fort::lora_app::PAYLOAD_CEILING) return "gateway_payload_ceiling_must_be_32";
-  if (b.recordSize < kRecordPrefix || memcmp(b.record, "AL08", 4)) return "gateway_requires_al08_credential";
-  if (b.record[4] != uint8_t(DeviceRole::GATEWAY)) return "credential_role_not_gateway";
-  b.clients = b.record[11];
-  if (!b.clients || b.clients > multiclient::kPopulationLimit) return "security_invalid_registry";
-  if (b.recordSize != gatewayRecordSize(b.clients)) return "security_invalid_length";
-  const auto id16 = [&](size_t at) { return uint16_t(b.record[at] | b.record[at + 1] << 8); };
-  if (id16(5) != c.networkId || id16(7) != c.gatewayId || id16(9) != c.nodeId) return "credential_identity_mismatch";
-  uint8_t digest[kNetworkProfileDigestBytes];
-  if (!networkProfileDigest(c, digest) || memcmp(digest, b.record + b.recordSize - sizeof(digest), sizeof(digest)))
-    return "security_profile_mismatch";
-  const auto *profile = regulatory::find(c.site.profile);
-  if (!profile) return "rf_profile_missing";
-  if (const char *reason = multiclient::scheduleFeasibility(regulatory::accessRules(*profile, true),
-        regulatory::accessRules(*profile, false), b.clients, c.payloadCeiling).reason) return reason;
+  if (const char *error = validateGatewayBundle(b)) return error;
   out = b;
   return nullptr;
 }

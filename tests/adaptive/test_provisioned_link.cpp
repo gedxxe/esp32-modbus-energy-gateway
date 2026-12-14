@@ -29,6 +29,7 @@
 #include "adaptive_lora_store.h"     // Client checkout: credential CSV parser
 #include "lora_app_payload.h"        // Client checkout: encoder
 #include "adaptive/gateway_provisioning.h"
+#include "adaptive/pairing_assignments.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
 #include "airtime_ledger.h"
@@ -175,7 +176,7 @@ struct Node {
   size_t cursor = 0;
   uint32_t inFlight = 0;
   unsigned accepted = 0, notAdmitted = 0, earlyAdvance = 0;
-  uint64_t doneAt = 0;
+  uint64_t firstDelivery = 0, doneAt = 0;
 };
 
 static uint8_t outcomeOf(PayloadResult r) {
@@ -303,6 +304,7 @@ class Net {
         if (ev == station::EVENT_SAVE_CURSOR || ev == station::EVENT_TELEMETRY_SENT) {
           if (outcome != station::RESULT_ACCEPTED) ++n.earlyAdvance;
           ++n.accepted; ++n.cursor;
+          if (!n.firstDelivery) n.firstDelivery = now;
           if (ev == station::EVENT_SAVE_CURSOR) n.sender.cursorSaved();
           if (n.cursor == n.records.size()) n.doneAt = now;
         }
@@ -373,7 +375,11 @@ static uint64_t worstWindowAir(const std::vector<std::pair<uint64_t, uint32_t>> 
 }
 
 int main(int argc, char **argv) {
-  if (argc != 5) { std::puts("usage: test_provisioned_link <profile> <gateway.csv> <client-2.csv> <client-3.csv>"); return 2; }
+  const bool incremental = argc == 6 && !strcmp(argv[5], "incremental");
+  if (argc != 5 && !incremental) {
+    std::puts("usage: test_provisioned_link <profile> <gateway.csv> <client-2.csv> <client-3.csv> [incremental]");
+    return 2;
+  }
   std::printf("Provisioned link, profile=%s, scheduler=%s\n", argv[1], schedulerRuleName(kFirmwareSchedulerRule));
   Net net;
   // Gateway file -> this Gateway's gate, exactly as the dashboard command does.
@@ -413,6 +419,7 @@ int main(int argc, char **argv) {
     net.nodes.push_back(std::move(n));
   }
   for (auto &n : net.nodes) {
+    if (incremental && n.get() == net.nodes.back().get()) break;
     const char *e = net.boot(*n);
     if (e) std::printf("boot: %s\n", e);
     CHECK(e == nullptr);
@@ -439,6 +446,53 @@ int main(int argc, char **argv) {
   const bool limited = rules.duty.active();
   const uint64_t window = limited ? rules.duty.windowUs : 0;
   const uint64_t charge = limited ? regulatory::airtimeRetentionUs(window) : 0;
+  if (incremental) {
+    CHECK(bundle.clients == 8);
+    auto later = std::move(net.nodes.back());
+    net.nodes.pop_back();
+    const auto original = gateway.store.record;
+    auto inventory = std::make_unique<gwa::PairingAssignments>();
+    inventory->start(bundle);
+    CHECK(inventory->add("Panel A") == 0);
+    while (net.now < charge + 50ull * kAdaptivePeriodUs && !net.done()) net.step();
+    CHECK(c2.accepted == 2 && net.outbox.stored() == 2);
+    const uint64_t first = c2.firstDelivery;
+    const uint32_t session = gateway.link->telemetry().session;
+    CHECK(inventory->add("Panel B") == 1);
+    char downloaded[gwa::kClientCsvBytes];
+    size_t size = 0;
+    CHECK(gwa::clientCsv(bundle, 1, entropy, nullptr, downloaded, size) == nullptr);
+    CHECK(std::string(downloaded, size) == slurp(argv[4]));
+    CHECK(gateway.store.record == original);
+    const uint64_t joined = net.now;
+    CHECK(net.boot(*later) == nullptr);
+    net.nodes.push_back(std::move(later));
+    cp.index++;
+    cp.started = fort::captureTarget(cp.key, cp.index);
+    cp.captured = cp.started + 1;
+    c2.records.push_back(encode(cp));
+    c2.kinds.push_back(station::KIND_DURABLE);
+    while (net.now < joined + charge + 80ull * kAdaptivePeriodUs && !net.done()) net.step();
+    CHECK(c2.accepted == 3 && c3.accepted == 1 && net.outbox.stored() == 3);
+    CHECK(c2.earlyAdvance == 0 && c3.earlyAdvance == 0 && net.sink.client(1).hasTelemetry);
+    CHECK(gateway.link->telemetry().session == session && gateway.boots == 1);
+    inventory->unassign(0);
+    CHECK(!inventory->assigned(0) && gateway.store.record == original);
+    if (limited) {
+      for (const auto &n : net.nodes) {
+        const auto rule = regulatory::accessRules(profile, n->gateway).duty;
+        const auto worst = worstWindowAir(n->airLog, rule.windowUs);
+        CHECK(worst <= rule.limitUs);
+        std::printf("  ID node %u worst airtime %.3f s / %.0f s per rolling hour\n",
+                    n->config.nodeId, worst / 1e6, rule.limitUs / 1e6);
+      }
+    }
+    std::printf("%s: %d/%d incremental link checks (%s, %s); Client 2 first delivery %.3f s from cold boot; "
+                "Client 3 first delivery +%.3f s from later cold boot\n",
+                failures ? "FAIL" : "PASS", checks - failures, checks, argv[1], schedulerRuleName(kFirmwareSchedulerRule),
+                first / 1e6, (c3.firstDelivery > joined ? c3.firstDelivery - joined : 0) / 1e6);
+    return failures ? 1 : 0;
+  }
   std::printf("  regional profile %s: duty %s, window %.0f s, boot charge clears <= %.0f s\n",
               regionalProfileName(gateway.config.site.profile), limited ? "limited" : "none", window / 1e6, charge / 1e6);
   // Phase 1: from a cold boot of all three until everything is delivered.

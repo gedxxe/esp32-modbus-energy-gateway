@@ -1,0 +1,15 @@
+{
+  "name": "Midea Energy Station Gateway · Adaptive FRESHNESS",
+  "version": "0.4.0-adaptive.1",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        { "path": "firmware/gateway/bootloader.bin", "offset": 0 },
+        { "path": "firmware/gateway/partitions.bin", "offset": 32768 },
+        { "path": "firmware/gateway/firmware.bin", "offset": 131072 }
+      ]
+    }
+  ]
+}

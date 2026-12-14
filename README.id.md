@@ -38,10 +38,11 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 
 ## Cara pakai Gateway Adaptive
 
-1. Buat kredensial Gateway dan Client yang cocok dengan `tools/secure_provision.py` upstream (schema 3, AL08, workload `application`, payload ceiling 32, frekuensi/daya/profil regional yang sudah ditinjau).
-2. Flash `heltec_v3_adaptive`, hubungkan ke AP gateway (password dan kode akses tercetak di Serial Monitor 115200 baud), buka **Provisioning**, tempel `gateway-<id>.csv`, pilih **Verifikasi dan simpan**, lalu **Reboot gateway**.
-3. Pasang `client-<id>.csv` melalui dashboard Client dan pilih stack Adaptive-LoRa di sana; reboot Client.
-4. Pantau **Client terhubung** dan **Data diterima**. Ekspor dengan **Unduh CSV** lalu tandai record sebagai terekspor agar slot outbox bisa dipakai ulang.
+1. Buka [flasher USB](https://gedxxe.github.io/esp32-modbus-energy-gateway/) di Chrome atau Edge desktop. Flash Gateway, lalu flash setiap Client dengan firmware Client yang sama.
+2. Sambungkan ke Wi-Fi Gateway dan buka dasbornya. Di **Provisioning**, pilih **Buat jaringan**, atur profil RF dan kapasitas, lalu pilih **Tambah Client** dan unduh filenya. Reboot Gateway untuk mengaktifkan jaringan.
+3. Di panel LoRa Client, unggah file tersebut, pilih Adaptive-LoRa, simpan dan reboot. Hapus file unduhan. Biarkan kedua board menyala. Untuk jaringan baru dengan profil Indonesia, tunggu sekitar 61 menit setelah board terakhir menyala.
+
+Untuk memasangkan Client lain nanti, pilih **Tambah Client** lagi. Cara menjalankan flasher lokal dan opsi CSV lanjutan ada di [panduan commissioning](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing).
 
 ## Batasan penting
 

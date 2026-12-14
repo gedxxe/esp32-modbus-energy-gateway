@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Energy Station USB Flasher</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+  <style>
+    :root { font: 16px/1.55 system-ui, sans-serif; color: #14253a; background: #f1f5f9; }
+    body { margin: 0; }
+    main { width: min(880px, 100% - 2.5rem); margin: 4rem auto; }
+    h1 { font-size: clamp(1.9rem, 6vw, 3.1rem); line-height: 1.12; margin: .2rem 0 .7rem; }
+    h2 { margin-top: 0; font-size: 1.25rem; }
+    .brand { color: #174e86; font-weight: 650; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 1rem; margin: 1.5rem 0; }
+    article { background: #fff; border: 1px solid #cbd7e4; border-radius: 14px; padding: 1.25rem; display: flex; flex-direction: column; }
+    article p { margin: 0 0 .8rem; }
+    esp-web-install-button { margin-top: auto; }
+    button { padding: .72rem .9rem; background: #134d83; color: white; font: inherit; font-weight: 650;
+      border: 0; border-radius: 7px; cursor: pointer; text-align: left; }
+    button:focus-visible, a:focus-visible { outline: 3px solid #d06f00; outline-offset: 3px; }
+    a { color: #134d83; }
+    [lang=id] { color: #3d536c; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">Midea Engineering</div>
+    <h1>Energy Station USB Flasher</h1>
+    <p>For Heltec WiFi LoRa 32 V3.4 (902–928 MHz). Attach the antenna. In desktop Chrome or Edge,
+      connect one board with a USB data cable. If the serial port is missing, install the
+      <a href="https://www.silabs.com/software-and-tools/usb-to-uart-bridge-vcp-drivers">CP210x driver</a>.</p>
+    <p lang="id">Pasang antena. Gunakan Chrome atau Edge di komputer. Hubungkan satu board dengan kabel USB data.
+      Jika port serial tidak muncul, pasang driver CP210x.</p>
+    <div class="cards">
+      <article>
+        <h2>Gateway</h2>
+        <p>The board that receives data and hosts the pairing dashboard. Choose erase on first installation
+          to this layout. Erasing deletes all data on the Gateway.</p>
+        <p lang="id">Board penerima yang menyediakan dasbor pairing. Pilih hapus flash saat pemasangan pertama
+          dengan layout ini. Opsi tersebut menghapus semua data Gateway.</p>
+        <esp-web-install-button manifest="./gateway.json">
+          <button slot="activate">Flash Gateway (Adaptive FRESHNESS)</button>
+          <span slot="unsupported">Use desktop Chrome or Edge.</span>
+        </esp-web-install-button>
+      </article>
+      <article>
+        <h2>Client</h2>
+        <p>The board connected to the meter. Flash each Client in turn using this same image.
+          Full erase is disabled to preserve production archives and settings.</p>
+        <p lang="id">Board yang terhubung ke meter. Flash setiap Client bergantian dengan firmware yang sama.
+          Opsi hapus seluruh flash dinonaktifkan untuk menjaga arsip produksi dan pengaturan.</p>
+        <esp-web-install-button manifest="./client.json">
+          <button slot="activate">Flash Client (Energy Station, LoraExperimentalv0.1.0 FRESHNESS)</button>
+          <span slot="unsupported">Use desktop Chrome or Edge.</span>
+        </esp-web-install-button>
+      </article>
+    </div>
+    <p>After flashing, pair each Client in the Gateway dashboard. To find the Gateway Wi-Fi details and
+      access code, reconnect in the flasher, open <strong>Logs &amp; Console</strong> and press the board's RESET button.
+      Read the <strong>OUTPUT</strong> lines, then join the Gateway Wi-Fi.</p>
+    <p lang="id">Setelah flash, pasangkan setiap Client dari dasbor Gateway. Untuk melihat Wi-Fi dan kode akses
+      Gateway, sambungkan kembali lewat halaman ini, buka <strong>Logs &amp; Console</strong> lalu tekan RESET pada board.
+      Baca baris <strong>OUTPUT</strong> dan sambungkan ke Wi-Fi Gateway.</p>
+  </main>
+</body>
+</html>

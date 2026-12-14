@@ -149,6 +149,8 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   o["consumed"] = st.consumed; o["corrupt"] = st.corrupt; o["ioErrors"] = st.ioErrors; o["writes"] = st.writes;
   o["writeFailures"] = st.writeFailures; o["worstWriteUs"] = st.worstWriteUs; o["fsUsed"] = st.fsUsed;
   o["fsTotal"] = st.fsTotal; o["stackMin"] = st.stackMin;
+  o["pairingStackMin"] = st.pairingStackMin; o["pairingHeapBefore"] = st.pairingHeapBefore;
+  o["pairingHeapMin"] = st.pairingHeapMin; o["pairingKeygenMs"] = st.pairingKeygenMs;
   JsonObject m = d["resources"].to<JsonObject>();
   m["freeInternal"] = s.freeInternal; m["largestInternal"] = s.largestInternal; m["minimumInternal"] = s.minimumInternal;
   m["radioStackMin"] = s.radioStackMin; m["httpStackMin"] = uxTaskGetStackHighWaterMark(nullptr);
@@ -236,6 +238,95 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
 
 void restartLater(void *) { esp_restart(); }
 
+esp_err_t adaptivePairing(httpd_req_t *req) {
+  using namespace adaptive_lora;
+  if (!authorized(req)) return ESP_OK;
+  std::unique_ptr<adaptive::PairingReply> reply(
+      adaptive::pairingRequest(adaptive::PairingAction::INVENTORY, 0, nullptr));
+  if (!reply) return text(req, 503, "Storage owner busy");
+  if (reply->error) return text(req, 503, reply->error);
+  streamHeaders(req);
+  if (sendRaw(req, "{\"profiles\":[") != ESP_OK) return ESP_FAIL;
+  bool comma = false;
+  for (const auto &p : regulatory::kProfiles) {
+    JsonDocument d;
+    d["id"] = uint8_t(p.id); d["name"] = p.name; d["filter"] = p.gatewayBandFilter;
+    d["dutyPpm"] = p.gatewayDutyPpm; d["windowS"] = p.dutyWindowS;
+    d["allowance"] = adaptive_lora::board::txPowerAllowanceDdb;
+    d["eirp"] = std::min(p.gatewayEirpDdbm, p.clientEirpDdbm);
+    d["conducted"] = std::min(p.gatewayConductedDdbm, p.clientConductedDdbm);
+    d["minPower"] = adaptive_lora::board::minTxPowerDbm;
+    d["maxPower"] = adaptive_lora::board::maxTxPowerDbm;
+    const uint32_t lo = std::max(p.bandLowKhz + adaptive_lora::board::halfChannelKhz,
+                                 adaptive_lora::board::minFrequencyKhz);
+    const uint32_t hi = std::min(p.bandHighKhz - adaptive_lora::board::halfChannelKhz,
+                                 adaptive_lora::board::maxFrequencyKhz);
+    d["low"] = lo; d["high"] = hi;
+    DeviceConfig c;
+    c.role = DeviceRole::GATEWAY; c.nodeId = c.gatewayId;
+    c.site = {p.id, p.revision, regulatory::kMinAntennaGainDdbi, regulatory::kMaxFeederLossDdb, true};
+    c.rf.frequencyKhz = lo;
+    c.rf.txPowerDbm = adaptive_lora::board::minTxPowerDbm;
+    if (const char *error = validateConfig(c)) d["unavailable"] = error;
+    uint16_t max = 0;
+    const char *reason = nullptr;
+    for (uint16_t n = 1; n <= multiclient::kPopulationLimit; ++n) {
+      if ((reason = adaptive::capacityError(p, n))) break;
+      max = n;
+    }
+    d["capacity"] = max;
+    d["capacityReason"] = reason ? reason : "registry_limit";
+    if (sendDoc(req, d, comma) != ESP_OK) return ESP_FAIL;
+    comma = true;
+  }
+  if (sendRaw(req, "],\"positions\":[") != ESP_OK) return ESP_FAIL;
+  if (reply->inventory) {
+    const auto &t = *reply->inventory;
+    for (uint16_t i = 0; i < t.capacity(); ++i) {
+      JsonDocument d;
+      d["position"] = i; d["id"] = adaptive::kWizardGateway + 1 + i; d["assigned"] = t.assigned(i);
+      if (t.assigned(i)) {
+        d["label"] = t.label(i);
+        d["downloadedUtc"] = t.downloadedUtc(i);
+        d["downloadedUptime"] = t.downloadedUptime(i);
+        d["downloadedBoot"] = t.downloadedBoot(i);
+      }
+      if (sendDoc(req, d, i != 0) != ESP_OK) return ESP_FAIL;
+    }
+  }
+  char tail[66];
+  snprintf(tail, sizeof(tail), "],\"generation\":%lu,\"replacement\":%s}",
+           reply->inventory ? (unsigned long)reply->inventory->generationTag() : 0ul,
+           reply->replacement ? "true" : "false");
+  if (sendRaw(req, tail) != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonDocument &d) {
+  const char *label = d["label"] | "";
+  if (strlen(label) >= adaptive::PairingAssignments::kLabel || strpbrk(label, "\r\n\t"))
+    return text(req, 400, "Client label must fit in 24 bytes on one line");
+  if (!d["generation"].is<uint32_t>() || !d["position"].is<uint16_t>())
+    return text(req, 400, "Client position required");
+  std::unique_ptr<adaptive::PairingReply> reply(
+      adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>()));
+  if (!reply) return text(req, 503, "Storage owner busy");
+  if (reply->error) return text(req, 400, reply->error);
+  if (action == adaptive::PairingAction::DOWNLOAD) {
+    char filename[64];
+    snprintf(filename, sizeof(filename), "attachment; filename=\"client-%u.csv\"",
+             unsigned(adaptive::kWizardGateway + 1 + reply->position));
+    httpd_resp_set_type(req, "text/csv");
+    httpd_resp_set_hdr(req, "Content-Disposition", filename);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    return httpd_resp_send(req, reply->csv, reply->csvSize);
+  }
+  JsonDocument result;
+  result["position"] = reply->position;
+  return json(req, result);
+}
+
 esp_err_t adaptiveCommand(httpd_req_t *req) {
   if (!authorized(req)) return ESP_OK;
   constexpr size_t limit = adaptive::kMaxProvisioningCsv + 512;
@@ -269,6 +360,26 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     id = adaptive::provision(csv, strlen(csv), error);
     // The private Gateway key passed through this document; clear it.
     if (d["csv"].is<const char *>()) wipe(const_cast<char *>(csv), strlen(csv));
+  } else if (!strcmp(kind, "create_network")) {
+    if (!d["profile"].is<uint8_t>() || !d["frequency"].is<uint32_t>() || !d["power"].is<int8_t>() ||
+        !d["antenna"].is<int16_t>() || !d["feeder"].is<uint16_t>() || !d["filter"].is<bool>() ||
+        !d["capacity"].is<uint16_t>() || (!d["network"].isNull() && !d["network"].is<uint16_t>()) ||
+        (!d["network"].isNull() && d["network"].as<uint16_t>() == 0))
+      return text(req, 400, "Invalid network settings");
+    adaptive::PairingSettings s;
+    s.profile = static_cast<adaptive_lora::regulatory::ProfileId>(d["profile"].as<uint8_t>());
+    s.frequency = d["frequency"]; s.power = d["power"]; s.antenna = d["antenna"];
+    s.feeder = d["feeder"]; s.filter = d["filter"]; s.capacity = d["capacity"];
+    s.network = d["network"] | uint16_t(0);
+    const bool confirmed = !strcmp(d["confirmation"] | "", "CONFIRM");
+    id = adaptive::createNetwork(s, confirmed, error);
+    if (!id) return text(req, 400, error ? error : "Command rejected");
+  } else if (!strcmp(kind, "add_client")) {
+    return pairingCommand(req, adaptive::PairingAction::ADD, d);
+  } else if (!strcmp(kind, "unassign_client")) {
+    return pairingCommand(req, adaptive::PairingAction::UNASSIGN, d);
+  } else if (!strcmp(kind, "download_client")) {
+    return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
   } else if (!strcmp(kind, "consume")) {
     id = adaptive::consume(d["upTo"] | 0u, error);
   } else if (!strcmp(kind, "reboot")) {

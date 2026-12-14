@@ -1,0 +1,94 @@
+name: Browser flasher
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/**'
+      - 'dashboard/**'
+      - 'flasher/**'
+      - 'tools/make_flasher_site.py'
+      - 'tools/check_vendor.py'
+      - '.github/workflows/flasher-pages.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-flasher-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Read the audited Client pin
+        id: pin
+        run: |
+          python -c 'from tools.check_vendor import CLIENT_COMMIT; print("commit=" + CLIENT_COMMIT)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: gedxxe/esp32-modbus-energy
+          ref: ${{ steps.pin.outputs.commit }}
+          path: .peer-client
+          persist-credentials: false
+      - name: Build the embedded dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+      - name: Install PlatformIO and build the Gateway FRESHNESS firmware
+        run: |
+          python -m pip install platformio==6.1.19
+          python -m platformio run -d firmware -e heltec_v3_adaptive
+          python tools/check_flash_layout.py heltec_v3_adaptive
+      - name: Build the pinned Client FRESHNESS firmware
+        working-directory: .peer-client
+        env:
+          STATION_SCHEDULER: FRESHNESS
+        run: |
+          python tools/setup-core.py
+          pio="${PLATFORMIO_CORE_DIR:-$HOME/.platformio}/penv/bin/pio"
+          for attempt in 1 2 3; do
+            log="$RUNNER_TEMP/client-pio-$attempt.log"
+            if "$pio" run -d firmware -e heltec_v3 2>&1 | tee "$log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eq 'PackageException:.*(504|503|502|429|unrecognized status code)|idf_tools.py installation failed|does not appear to be a Python project|is not a full path and was not found in the PATH' "$log"; then
+              exit 1
+            fi
+          done
+          "$pio" run -d firmware -e heltec_v3 -t idedata > "$RUNNER_TEMP/client-idedata.log"
+        shell: bash
+      - name: Validate images and assemble same-origin site
+        run: python tools/make_flasher_site.py --client-project .peer-client/firmware
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: .build/flasher-site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

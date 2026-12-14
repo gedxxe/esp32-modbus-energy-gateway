@@ -1438,3 +1438,15 @@ dialog header h2 {
 .checkpoint-list { list-style: none; padding: 0; margin: .5rem 0 0; display: grid; gap: .2rem; }
 .alert.airtime-wait { border-color: #c98a00; background: #fff6e0; }
 @media (prefers-reduced-motion: reduce) { .odo-strip { transition: none; } }
+.pairing-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 0.9rem;
+}
+.pairing-fields label {
+  display: grid;
+  gap: 0.35rem;
+}
+.pill.freePosition {
+  color: var(--muted);
+}

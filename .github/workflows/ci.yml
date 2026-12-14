@@ -87,7 +87,7 @@ jobs:
         run: python tools/test_native.py
       - name: Vendored Adaptive-LoRa and Client contract hashes
         run: python tools/check_vendor.py --self-test
-      - name: Check out Adaptive-LoRa c95ee94 and Client 6a9ad29 (read-only, full history)
+      - name: Check out the pinned Adaptive-LoRa and Client trees (read-only, full history)
         run: |
           git clone --filter=blob:none https://github.com/gedxxe/Adaptive-LoRa.git .peer-adaptive
           git clone --filter=blob:none --branch LoraExperimentalv0.1.0 https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
@@ -95,8 +95,9 @@ jobs:
         run: |
           export ADAPTIVE_LORA_MBEDTLS_DIR="$RUNNER_TEMP/mbedtls"
           git clone --depth 1 --branch mbedtls-3.6.6 https://github.com/Mbed-TLS/mbedtls.git "$ADAPTIVE_LORA_MBEDTLS_DIR"
+          python -m pip install cryptography==51.0.0
           python tools/test_adaptive_gateway.py
-          python tools/test_client_gateway_compatibility.py --client-repo .peer-client --upstream-repo .peer-adaptive
+          python tools/test_client_gateway_compatibility.py --wizard --client-repo .peer-client --upstream-repo .peer-adaptive
       - name: Build offline dashboard and run DOM tests
         working-directory: dashboard
         run: |
