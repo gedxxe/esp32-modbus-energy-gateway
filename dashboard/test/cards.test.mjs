@@ -207,11 +207,15 @@ test("open form keeps its save revision while newer inventory arrives", async ()
       return { id: 100 };
     },
     (w) => {
-      w.setInterval = (fn, ms) => {
-        if (ms === 3000) poll = fn;
-        return ms;
+      // Status polling is a sequential setTimeout loop (3 s after each reply).
+      const later = w.setTimeout.bind(w);
+      w.setTimeout = (fn, ms, ...args) => {
+        if (ms === 3000) {
+          poll = fn;
+          return 0;
+        }
+        return later(fn, ms, ...args);
       };
-      w.clearInterval = () => {};
     },
   );
   try {

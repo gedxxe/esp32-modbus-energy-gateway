@@ -522,7 +522,7 @@ void startWeb() {
 #endif
   char ssid[33];
   snprintf(ssid, sizeof(ssid), "Midea-Gateway-%04X", unsigned(ESP.getEfuseMac() & 0xffff));
-  if (!WiFi.softAP(ssid, accessStored ? password : nullptr, 1, false, 2)) {
+  if (!WiFi.softAP(ssid, accessStored ? password : nullptr, 1, false, 4)) {
     Serial.println("OUTPUT: AP startup failed");
     return;
   }
@@ -544,11 +544,16 @@ void startWeb() {
   c.stack_size = 12288;
   c.task_priority = 1; // Radio owner (priority 2) can preempt dashboard serialization.
   c.core_id = tskNO_AFFINITY;
-  c.max_open_sockets = 2;
+  // A browser keeps several keep-alive connections (status, pairing, records,
+  // downloads). With only two, LRU purging reset requests that were still in
+  // flight ("Failed to fetch"). Seven fit lwIP's socket pool (three are httpd's
+  // own); handlers stay single-threaded, so RAM use per request is unchanged.
+  c.max_open_sockets = 7;
   c.max_uri_handlers = 8;
   c.lru_purge_enable = true;
-  c.recv_wait_timeout = 2;
-  c.send_wait_timeout = 2;
+  // Phones on a busy 2.4 GHz channel stall for seconds; 2 s aborted them.
+  c.recv_wait_timeout = 8;
+  c.send_wait_timeout = 8;
   if (httpd_start(&server, &c) != ESP_OK) {
     Serial.println("OUTPUT: HTTP startup failed");
     return;
