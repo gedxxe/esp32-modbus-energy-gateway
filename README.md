@@ -1,72 +1,73 @@
 # ESP32 Modbus Energy — LoRa Gateway
 
-Firmware for an **ESP32-C3 + SX1262** gateway receiving power-meter readings from the separate [ESP32-S3 node firmware](https://github.com/gedxxe/esp32-modbus-energy).
+Firmware for a **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, onboard SX1262, 902–928 MHz) gateway that receives power-meter and gas flow-meter data from the separate [Energy Station Client firmware](https://github.com/gedxxe/esp32-modbus-energy), which runs on the same Heltec board.
 
-This repository currently provides a **local Wi-Fi access point and dashboard**. It does **not** implement a Wi-Fi station connection, PostgreSQL upload, or an uplink to the Midea website. The Heltec ESP32-S3 SX1262 V3 gateway is not the current build target.
+The gateway serves a **local Wi-Fi access point and dashboard**. It does **not** implement a Wi-Fi station connection, database upload or an uplink to the Midea website; received records are kept in a durable local outbox and exported from the dashboard as CSV.
 
-## Data flow
+## Two radio stacks, one owner per image
+
+| Build environment | Radio protocol | Status |
+| --- | --- | --- |
+| `heltec_v3` (default) | Energy Station wire v1 (HMAC, POLL/TELEMETRY, checkpoints) | Previous gateway behaviour, retargeted from ESP32-C3 to Heltec V3.4 |
+| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, **FRESHNESS** scheduler | Experimental branch `LoraExperimentalv0.1.0`, matches Client `LoraExperimentalv0.1.0` |
+| `heltec_v3_adaptive_rotation` | Same wire v7 stack, **ROTATION** scheduler | Control build for scheduler comparison |
+
+The Adaptive Gateway authenticates every Beacon/Request/Grant/DATA/ACK exchange (AES-CCM, P-256 signatures, AL08 profile-bound credentials), supports one Client (point-to-point) or up to 128 registered Clients (point-to-multipoint), decodes the Client's own 17/25/29/32-byte application records, and only acknowledges a durable power checkpoint or gas hourly record after it was written and read back from flash. The dashboard shows which Clients are connected, the data received with Client capture time (WIB) and gateway reception age, and a flow-meter gauge with the same geometry as the Client firmware.
 
 ```text
-Power meter → RS485/Modbus → ESP32-S3 node → SX1262 LoRa
-           → ESP32-C3 gateway → Local Wi-Fi AP → Browser
+Power meter / gas flow meter → Modbus RTU → Heltec V3.4 Client (Energy Station)
+      → encrypted Adaptive-LoRa wire v7 (or wire v1) → Heltec V3.4 Gateway
+      → durable outbox + local dashboard (AP 192.168.4.1) → CSV export
 ```
 
-The node reads and scales the meter's kWh value. The gateway authenticates LoRa packets, tracks node sessions, acknowledges accepted packets, serves the latest data, and stores requested checkpoint records in LittleFS. It does **not** repeat CT/PT scaling.
+[Adaptive engineering record](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) · [Hardware](docs/HARDWARE.md) · [Wire v1 protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md)
 
-[Topology diagram](docs/assets/ptmp-topology.svg) · [Radio protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md)
+## Build and test
 
-## Build
+Open **`firmware/`** in VS Code with PlatformIO. Do not open the repository root as the PlatformIO project. Run one PlatformIO build at a time.
 
-Open **`firmware/`** in VS Code with PlatformIO. Do not open the repository root as the PlatformIO project.
-
-| Setting | Current firmware |
+| Setting | Value |
 | --- | --- |
-| Board | `esp32-c3-devkitm-1` (ESP32-C3, 4 MB flash) |
-| Radio | SX1262 / Ra-01SH V1.1 |
-| Platform | pioarduino `55.03.311` |
+| Board | `heltec_wifi_lora_32_V3` (ESP32-S3FN8, 8 MB flash, no PSRAM) |
+| Radio | Onboard SX1262, TCXO 1.8 V on DIO3, RF switch on DIO2 |
+| Platform | pioarduino `55.03.311` (Arduino 3.3.11, ESP-IDF 5.5) |
 | RadioLib / ArduinoJson | `7.8.1` / `7.3.1` |
-| LoRa protocol | Energy Station v1 |
-| Default PHY | 915 MHz, BW125, SF7, CR4/5, preamble 8, sync 0x12, TX 14 dBm |
-| Node inventory | Up to 16 configured entries; not a tested RF capacity |
+| Adaptive-LoRa | `c95ee94` (0.3.0-alpha.1), vendored byte-for-byte |
 
-From the repository root:
+From the repository root (computer terminal):
 
 ```powershell
-python -m platformio run --project-dir firmware -e esp32c3
-python tools/test_native.py
-python tools/check_compatibility.py
+cd dashboard; npm ci; npm run build; npm test; cd ..
+python -m platformio run --project-dir firmware -e heltec_v3
+python -m platformio run --project-dir firmware -e heltec_v3_adaptive
+python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
+python tools/check_vendor.py --self-test
+python tools/check_wiring.py
+python tools/check_flash_layout.py
 ```
 
-The dashboard source is under `dashboard/`. If it changes, regenerate its embedded firmware asset **before** building:
+Native C++ tests need a POSIX g++ 9+ (WSL on Windows) and the Mbed TLS 3.6.6 sources:
 
-```powershell
-cd dashboard
-npm ci
-npm run build
-npm test
+```bash
+python3 tools/test_native.py
+python3 tools/test_adaptive_gateway.py --mbedtls <mbedtls-3.6.6>
+python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-energy> \
+    --upstream-repo <Adaptive-LoRa> --mbedtls <mbedtls-3.6.6>
 ```
 
-See [PlatformIO instructions](docs/PLATFORMIO_VSCODE.md) and [gateway setup](docs/COMMISSIONING.md) for uploading and first-time configuration.
+## Using the Adaptive Gateway
 
-## How to use it
-
-1. Connect to the gateway's local Wi-Fi AP. Its password and gateway access code appear in the Serial Monitor at 115200 baud after boot.
-2. Add each node with its own network ID, node ID, and matching 32-byte key. Select the same radio settings as the node and enable the gateway.
-3. Confirm an authenticated node session before requesting data. **Request live** asks for the node's most recently available measurement; it does not start a fresh Modbus read.
-4. Use **Request checkpoint** for a stored capture day. ACK confirms packet acceptance, **not** a successful flash write.
-
-The latest valid kWh can remain visible when a newer packet is invalid or missing; its age must be checked. Missing energy is not zero.
+1. Generate matching Gateway and Client credentials with upstream `tools/secure_provision.py` (schema 3, AL08, workload `application`, payload ceiling 32, the reviewed frequency/power/regional profile).
+2. Flash `heltec_v3_adaptive`, connect to the gateway AP (password and access code are printed on the Serial Monitor at 115200 baud), open **Provisioning**, paste `gateway-<id>.csv`, select **Verify and save**, then **Reboot gateway**.
+3. Install `client-<id>.csv` through the Client dashboard and select the Adaptive-LoRa stack there; reboot the Client.
+4. Watch **Connected clients** and **Received data**. Export with **Download CSV** and mark the records as exported so the outbox can reuse their slots.
 
 ## Limits that matter
 
-- One shared, half-duplex LoRa channel. CAD and random backoff reduce some collisions but do not eliminate hidden-node collisions or guarantee throughput.
-- The gateway applies a per-boot 1% TX airtime pacing policy. Higher node counts or frequent reports can delay ACKs. Default client firmware settings must be evaluated against the actual node count.
-- Local archive capacity is **64 checkpoint records per gateway**. Old records are not removed automatically.
-- The persistent POLL sequence ledger retains **64 node/session identities**. If it is full or unsafe, POLL fails closed; do not erase it to bypass replay protection.
-- A routine firmware upgrade must preserve `gw_nvs` and the archive partition. **Do not run `uploadfs` on a device with records you need to retain.**
-- Protocol v1 authenticates packets with HMAC but does not encrypt readings. The local HTTP dashboard is not intended for public Internet access.
+- One shared half-duplex LoRa channel. The Adaptive scheduler coordinates the Clients it hears, but it is not proof of physical capacity; multi-Client RF performance is unmeasured.
+- A new durable record is acknowledged on the Client's next turn (refuse-until-verified, then DUPLICATE). The first attempt is reported to the Client as MISSING by design.
+- The outbox holds 2048 durable records. Records that were never exported are not overwritten; new durable records are refused until you export, and the Client keeps them.
 - The 915 MHz default is a software setting, **not** permission to transmit at the installation site.
-
-The current CI checks the gateway build and its pinned client revision. This does not establish compatibility with every newer client commit or physical radio performance. See [current development status](WORK_STATUS.md), [test details](docs/VERIFICATION.md), [radio behavior](docs/COLLISION_CONTROL.md), and [RF reference](docs/RF_COMPLIANCE_ID.md).
+- Firmware builds and host simulations are software evidence only. See [the engineering record](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) for the bench commissioning procedure.
 
 [README Bahasa Indonesia](README.id.md) · [License](LICENSE)

@@ -1,11 +1,11 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![C3](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
+![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
 # Gateway setup and recovery
 
-<a href="assets/wiring-c3.svg"><img src="assets/wiring-c3.svg" width="100%" alt="ESP32-C3 and SX1262 wiring" /></a>
+<a href="assets/wiring-heltec-v3.svg"><img src="assets/wiring-heltec-v3.svg" width="100%" alt="Heltec V3.4 onboard SX1262 nets" /></a>
 
 <details open><summary><b>Build and provisioning checklist</b></summary>
 
@@ -13,11 +13,11 @@ These are setup and test instructions; the physical tests have not been recorded
 
 ## Build and first-time setup
 
-Use Python 3, PlatformIO Core 6.1.19, Node.js 22 and npm. Open `firmware/` in VS Code; pinned versions are in `firmware/platformio.ini` and `dashboard/package-lock.json`. The reference uses a 4 MB ESP32-C3-DevKitM-1. Commands below are **host terminal INPUT**, from the gateway root unless stated otherwise:
+Use Python 3, PlatformIO Core 6.1.19, Node.js 22 and npm. Open `firmware/` in VS Code; pinned versions are in `firmware/platformio.ini` and `dashboard/package-lock.json`. The target is the Heltec WiFi LoRa 32 V3.4 (ESP32-S3, 8 MB flash, onboard SX1262). Commands below are **host terminal INPUT**, from the gateway root unless stated otherwise:
 
 ```powershell
-python -m platformio run --project-dir firmware -e esp32c3
-python -m platformio run --project-dir firmware -e esp32c3 -t buildfs
+python -m platformio run --project-dir firmware -e heltec_v3
+python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
 python tools/test_native.py
 ```
 
@@ -29,13 +29,13 @@ npm run build
 npm test
 ```
 
-The generated `firmware/include/web/assets.h` is included so a firmware build does not need npm. After editing UI source, rebuild it **before** compiling firmware. For a first empty device only, upload the filesystem image with `python -m platformio run --project-dir firmware -e esp32c3 -t uploadfs --upload-port COMx`. **This replaces all archive files. Never use uploadfs as a routine firmware update.** Upload application with `python -m platformio run --project-dir firmware -e esp32c3 -t upload --upload-port COMx` and inspect the current partition layout first. Any newly generated release manifest must reflect the exact current build; verify with `python tools/package.py --verify` after packaging. Do not rely on deleted legacy release artifacts.
+The generated `firmware/include/web/assets.h` is included so a firmware build does not need npm. After editing UI source, rebuild it **before** compiling firmware. For a first empty device only, upload the filesystem image with `python -m platformio run --project-dir firmware -e heltec_v3 -t uploadfs --upload-port COMx`. **This replaces all archive files. Never use uploadfs as a routine firmware update.** Upload application with `python -m platformio run --project-dir firmware -e heltec_v3 -t upload --upload-port COMx` and inspect the current partition layout first. Any newly generated release manifest must reflect the exact current build; verify with `python tools/package.py --verify` after packaging. Do not rely on deleted legacy release artifacts.
 
 Do not flash automatically to an unidentified COM device. Firmware/source packages contain no installation keys or credentials. Reusing an installation's still-running node sessions requires preserving `gw_nvs` sequence history. An all-flash erase is a recovery event, not a routine update.
 
 Read the [PlatformIO / VS Code build guide](PLATFORMIO_VSCODE.md), [wiring reference](HARDWARE.md), and [medium-access design](COLLISION_CONTROL.md) before connecting the module.
 
-![Gateway SX1262 wiring](assets/wiring-c3.svg)
+![Gateway SX1262 wiring](assets/wiring-heltec-v3.svg)
 
 </details>
 
@@ -101,7 +101,7 @@ Read diagnostics in order: initialization/SPI → RF observations → authentica
 
 ## PlatformIO validation / safe release package
 
-Open the **`firmware/` folder** in VS Code with PlatformIO IDE and select the environment `esp32c3` (board ID `esp32-c3-devkitm-1`). The node project uses `esp32-s3-devkitc-1`; they share the same pinned platform URL, RadioLib and ArduinoJson, not a binary image. Check `docs/PLATFORMIO_VSCODE.md` for VS Code setup and `docs/COLLISION_CONTROL.md` for gateway CAD and half-duplex limitations. `python tools/check_compatibility.py` and `python tools/check_wiring.py` are preflight checks. Once firmware is built, `python -m platformio run --project-dir firmware -e esp32c3 -t buildfs` makes a *local* blank filesystem image, and `python tools/check_flash_layout.py` checks partition offsets; neither action uploads data to a connected device. `python tools/package.py` creates a source + image ZIP **without ELF**, and `--verify` checks its hashes. Do not use the included `littlefs.bin` during a routine update because it overwrites checkpoint archives.
+Open the **`firmware/` folder** in VS Code with PlatformIO IDE and select the environment `heltec_v3` (wire v1) or `heltec_v3_adaptive` (Adaptive-LoRa, see the [engineering record](engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md)), board ID `heltec_wifi_lora_32_V3`. The Client uses the same board; they share the same pinned platform URL, RadioLib and ArduinoJson, not a binary image. Check `docs/PLATFORMIO_VSCODE.md` for VS Code setup and `docs/COLLISION_CONTROL.md` for gateway CAD and half-duplex limitations. `python tools/check_compatibility.py` and `python tools/check_wiring.py` are preflight checks. Once firmware is built, `python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs` makes a *local* blank filesystem image, and `python tools/check_flash_layout.py` checks partition offsets; neither action uploads data to a connected device. `python tools/package.py` creates a source + image ZIP **without ELF**, and `--verify` checks its hashes. Do not use the included `littlefs.bin` during a routine update because it overwrites checkpoint archives.
 
 ## Regional RF compliance gate (Indonesia)
 

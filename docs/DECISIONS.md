@@ -51,3 +51,7 @@ A separately reviewed ESP32-S3 node branch adds nonblocking SX1262 CAD and rando
 ## Baseline note — 2026-11-10
 
 The gateway CI currently pins node `a0e48ba9c1756e655318168d01ffaed10c151ec7`, while the inspected client `main` is `ade92292bf945a92c297b1542b944b7ed3cd7ee2`. The current gateway remains an ESP32-C3 with a local Wi-Fi AP. Future Heltec ESP32-S3 gateway support or a Wi-Fi/backend uplink requires a separate implementation and tests; neither is part of these historical decisions.
+
+## D010 — Heltec V3.4 replaces ESP32-C3; Adaptive-LoRa Gateway (2026-12-14)
+
+The owner retired the ESP32-C3 target. The gateway now uses the Heltec WiFi LoRa 32 V3.4 (ESP32-S3, onboard SX1262 915 MHz, V3.2 wiring), the same board as the Energy Station Client. Entries D001 to D009 that name the C3 are historical. Each image owns one radio stack: `heltec_v3` keeps Energy Station wire v1; `heltec_v3_adaptive` and `heltec_v3_adaptive_rotation` run the Adaptive-LoRa 0.3.0-alpha.1 wire-v7 Gateway that matches Client `LoraExperimentalv0.1.0` (6a9ad29). Adaptive durable records are acknowledged only after verified flash storage. Details: [engineering record](engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md).

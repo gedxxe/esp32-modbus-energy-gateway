@@ -1,6 +1,6 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![C3](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
+![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
 # Gateway firmware ownership and data flow
@@ -25,7 +25,7 @@ flowchart LR
   Radio -->|key-free snapshot, 500 ms| HTTP
 ```
 
-All application tasks are unpinned on the C3's single application core. The ISR only sets a flag. No HTTP/storage task calls SPI. No radio task writes flash. The HTTP task only reads snapshots and enqueues commands/exports. It may wait up to 500 ms for a queued archive export; this never owns filesystem access.
+Wire-v1 tasks are unpinned on the dual-core ESP32-S3 (Heltec V3.4); the Adaptive build pins its radio worker to core 1 and its storage owner to core 0 (see docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md). The ISR only sets a flag. No HTTP/storage task calls SPI. No radio task writes flash. The HTTP task only reads snapshots and enqueues commands/exports. It may wait up to 500 ms for a queued archive export; this never owns filesystem access.
 
 ## Modules
 

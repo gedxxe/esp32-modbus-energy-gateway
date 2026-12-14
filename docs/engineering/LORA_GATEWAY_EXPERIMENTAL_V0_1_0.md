@@ -1,0 +1,184 @@
+# Adaptive-LoRa Gateway experiment 0.1.0 (Heltec V3.4)
+
+Branch `LoraExperimentalv0.1.0` of this repository starts at gateway production `main` = `backup-main` = `01a9c9a5a1d4e244f223d72a0f0ba671aa0a945f`. It implements the Gateway peer of the Energy Station Client branch `LoraExperimentalv0.1.0` at `6a9ad29f954b203cb22b253547893d3899b95be8` (production baseline `5a5d2c476273e6ec6ad3b4e1f72082a2d139b270`), using Adaptive-LoRa `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` (0.3.0-alpha.1). On 2026-12-14 the Client branch head and the upstream `main` head were exactly those commits, so the pinned revisions are also the current ones; no newer upstream code had to be evaluated. No commit touched `main`, the Client repository or the upstream repository.
+
+Evidence categories used below: SOURCE REVIEW, NATIVE TEST, HOST STATE MACHINE (production link code over a simulated channel), MODEL, FIRMWARE BUILD, PHYSICAL HARDWARE, LIVE DATABASE. Nothing in this record is PHYSICAL HARDWARE or LIVE DATABASE evidence.
+
+## 1. Architecture before and after
+
+**Before.** An ESP32-C3-DevKitM-1 with an external Ra-01SH SX1262 ran the Energy Station wire-v1 gateway: per-node HMAC, replay windows, POLL/TELEMETRY, checkpoint reassembly into LittleFS, a local AP dashboard, one radio task, one storage task and an HTTP server that only read snapshots. It had no Adaptive-LoRa support, so it could not talk to the Client's wire-v7 stack. Cause of "no communication" with the experimental Client: CONFIRMED incompatibility by SOURCE REVIEW (different wire, framing, security and schedule; a shared sync word cannot bridge them), not a diagnosed RF fault.
+
+**After.** The board is the **Heltec WiFi LoRa 32 V3.4** (owner decision, same board and V3.2 pin map as the Client; see [HARDWARE.md](../HARDWARE.md)). Each firmware image owns exactly one radio stack:
+
+| Environment | Stack | Scheduler |
+|---|---|---|
+| `heltec_v3` | Energy Station wire v1 (previous behaviour, retargeted) | — |
+| `heltec_v3_adaptive` | Adaptive-LoRa wire v7 Gateway | FRESHNESS (`ADAPTIVE_LORA_SCHEDULER=1`) |
+| `heltec_v3_adaptive_rotation` | Adaptive-LoRa wire v7 Gateway | ROTATION (`ADAPTIVE_LORA_SCHEDULER=0`) |
+
+```text
+Client (Heltec V3.4, LoraExperimentalv0.1.0) ── Beacon/Request/Grant/DATA/ACK (wire v7, AES-CCM, P-256) ──┐
+                                                                                                         ▼
+ SX1262 ─ Sx1262Hardware ─ RadioDriver (airtime accountant) ─ MulticlientLink (Gateway, FRESHNESS|ROTATION)
+                                                                 │            SecureLink (AL08, session no.)
+                                                                 ▼
+                                    PayloadPort::Sink = StationSink (Client lora_app::decode)
+                                       │ telemetry: latest value, ACCEPTED
+                                       │ durable: queue → REFUSED until verified → DUPLICATE (ACK)
+                                       ▼
+                         storage owner ─ Outbox (/alora/outbox.bin, 2048 × 64 B, CRC, readback)
+                                       ▼
+                         HTTP (AP 192.168.4.1): /api/status, /api/records, /api/command → dashboard / CSV
+```
+
+## 2. Vendored sources and provenance
+
+| Path | Content | Check |
+|---|---|---|
+| `firmware/lib/AdaptiveLoRa` | 42 unmodified upstream files at c95ee94 (protocol, FRESHNESS/ROTATION, SecureLink, MulticlientLink, RadioDriver, airtime accountant, SX1262 adapter, Heltec board profile). The file list and every SHA-256 are identical to the Client's vendored copy. | `python tools/check_vendor.py --upstream <Adaptive-LoRa> --client <esp32-modbus-energy> --self-test` |
+| `firmware/lib/StationContract` | 12 unmodified Client headers at 6a9ad29: `lora_app_payload.h` (the application codec) and its pure C++ dependencies (checkpoint targets, WIB days, gas hour admission, meter profiles). | same command |
+
+The Gateway therefore has no second implementation of the application byte layout: it decodes with the Client's own `fort::lora_app::decode`. The pre-build script `tools/pio_adaptive_gateway.py` refuses to build if any vendored byte changes. No upstream file, static assertion or version check was modified.
+
+## 3. Client compatibility matrix
+
+| Item | Client 6a9ad29 | Gateway | Evidence |
+|---|---|---|---|
+| Adaptive-LoRa | 0.3.0-alpha.1, c95ee94 | same blobs | SOURCE REVIEW + hash check |
+| Wire / schedule | 7 / 4 (static_assert) | 7 / 4 (static_assert in `runtime.cpp`) | FIRMWARE BUILD, HOST STATE MACHINE |
+| Frame header / inner frame / secure limit | 28 / 96 / 237 B | same code | HOST STATE MACHINE |
+| Credentials | AL08 profile-bound, schema 3 (36 B), Client record 141 B + 32 B digest | AL08 Gateway record 12+16+32+16·N+32 B (N ≤ 128), schema 3; AL07 refused | NATIVE TEST (provisioning gate), HOST STATE MACHINE |
+| Payload ceiling | 32 | provisioning gate and runtime require exactly 32 | NATIVE TEST |
+| Application payload | magic 0x4D, version 1, kinds 1/2/3, 17/25/29/32 B | Client codec vendored | NATIVE TEST + HOST STATE MACHINE (byte-identical outbox records) |
+| PHY | BW125, control SF9, DATA SF7–10, CR4/5, preamble 8, sync 0x12, explicit header, CRC on | same upstream `radio_config.h` | SOURCE REVIEW |
+| Frequency / power / region | provisioned, part of the profile digest | identical digest required | HOST STATE MACHINE (one-sided 916 MHz change → `security_profile_mismatch`) |
+| RadioLib | 7.8.1, `RADIOLIB_STATIC_ONLY=1` | 7.8.1, `RADIOLIB_STATIC_ONLY=1` | FIRMWARE BUILD |
+
+## 4. Application payload and record identity
+
+Layouts are exactly those of the Client codec (power checkpoint 17 B: magic, version, kind, profile, index, day u16, start/capture offsets, f64 energy; telemetry 25/29 B with optional f32 current; gas hourly 32 B: hour, day, offsets, f64 totalizer, f32 temperature, pressure, actual and standard flow). The Gateway never rescales energy, never applies CT/PT and keeps a missing current or gas field missing (JSON `null`, UI "—"). Capture times are the Client's UTC seconds, shown in WIB; the Gateway has no wall clock and records its own session number and uptime of reception separately.
+
+Durable identity = authenticated Client ID, kind, profile, WIB day, checkpoint index or gas hour, and the low byte of the credential generation tag. Radio frame, transport sequence and reception time are not part of it. A repeat with the same identity and CRC-32 of the bytes is a duplicate; a different CRC is a conflict and is refused, never overwritten.
+
+## 5. ACK semantics and durability (the critical requirement)
+
+Upstream sets the ACK bit for `ACCEPTED`, `PERSISTED` and `DUPLICATE` and clears it for `REFUSED`; the sink runs inside the DATA slot. The Gateway therefore uses the deferred-commit pattern documented in upstream `docs/en/SCHEDULED_LINK.md#delivery-semantics`:
+
+1. A new power checkpoint or gas hour is decoded, copied into a bounded storage queue (4 pending, 6 queue slots) and answered `REFUSED`.
+2. The storage owner writes the 64-byte CRC slot, reads it back byte-for-byte and only then indexes it.
+3. The Client re-offers the same bytes after 15 s (`RETRY_MS`). The index now holds the identity with the same CRC, so the sink answers `DUPLICATE` and the bitmap bit is set. The Client advances its cursor only on that `ACCEPTED`.
+
+A cleared bit reaches the Client as **MISSING**, not `NOT_ADMITTED` (upstream `multiclient_link.cpp`: `NOT_ADMITTED` is produced only when a payload exceeds the roster byte budget). The Client's three-refusal stop rule is therefore never triggered by deferral, storage failure, queue pressure or a full outbox; those cases leave the record in the Client archive and it is retried. HOST STATE MACHINE evidence: `NOT_ADMITTED == 0` and `earlyAdvance == 0` in every cross-repository scenario.
+
+Telemetry is ephemeral: `ACCEPTED` into a per-Client latest value, never written to the outbox; an exact repeat is `DUPLICATE`; an older sequence or an older capture under a new boot key is accepted but never replaces the newer value.
+
+**Failure model.** No acknowledged durable record is lost while the `archives` partition is intact: an ACK requires a verified slot, a torn write leaves a CRC-invalid slot that the next scan frees (and that was never acknowledged), and an unexported slot is never reused (`outbox_full` → refusal). Not covered: flash corruption of an already verified slot after the ACK (counted as `corrupt` at the next boot) and physical loss of the device. Eviction is possible only for records the operator marked exported; if a Client re-sends such a record it is stored again as a new entry (it carries the same identity, so the export CSV shows the repeat).
+
+## 6. Security and provisioning
+
+Only a schema 3 `GATEWAY` role record with a profile-bound AL08 Gateway credential is accepted; AL07, a Client record, a wrong role byte, mismatched IDs, a wrong digest, a ceiling other than 32 or an infeasible schedule are refused before anything is written. The final pre-write check is the vendored `SecureLink::load` on an in-memory copy. Values go to the dedicated `alora_nvs` partition (namespaces `alora_v7cfg/device`, `alora_sec/v7`) with readback. An optional `alora_ses/gateway` floor from `secure_provision.py --gateway-session-floor` is applied only if it is higher than the stored one, so the Gateway session number never moves backwards and Clients that persisted a floor keep accepting Beacons after a Gateway reboot or reinstallation. The Gateway writes the next session number before the first Beacon of each session (upstream ADR-071). Keys are never printed or returned; the HTTP body holding the CSV is wiped. Fail closed: any credential error keeps the radio off and the dashboard shows `NO_VALID_CREDENTIALS`.
+
+Commissioning (computer terminal, upstream checkout, protected offline storage):
+
+```bash
+python tools/secure_provision.py --out <offline-dir> --network <n> --gateway 1 --clients <N> \
+  --frequency-khz <reviewed> --tx-power-dbm <reviewed> --rf-profile <profile> \
+  --antenna-gain-dbi <g> --feeder-loss-db <l> --workload application --payload-bytes 32
+```
+
+Install `gateway-1.csv` through the Gateway dashboard **Provisioning** page (verify, save, reboot), and each `client-<id>.csv` through the Client dashboard LoRa panel with the Adaptive stack selected (Client reboot required). Client IDs are registry positions: ID = position + 1 (+1 more when at or above the Gateway ID), e.g. Gateway 1, Clients 2…N+1.
+
+## 7. FRESHNESS and ROTATION
+
+Group selection, PositionHistory (128 positions, 1/16 decay per aired turn), request and conditional-delivery estimates, expected age reduction, saturation protection, forced revisit at twice the rotation sweep (longest wait first), exact reservation of at most 8 positions on the 15 s lattice and airtime admission are all the unmodified upstream implementation. The Gateway passes `kFirmwareSchedulerRule` explicitly to `MulticlientLink` and reports `schedulerRuleName()` of that value in `/api/status`, the dashboard footer and the Serial `status` command. The FRESHNESS and ROTATION images differ (84 bytes) and the build log prints the compiled rule. Scheduler decision reasons and PositionHistory are private to the upstream class and are not exposed without modifying vendored files; per-Client contact, delivery and refusal counters are exposed instead.
+
+**Upstream discrepancy (seed 228).** Reproduced with the unmodified soak network (`--investigate-sweep`), HOST STATE MACHINE:
+
+| Scheduler | Window | Deliveries | Clients served 0 / 1 / 2+ |
+|---|---|---|---|
+| ROTATION | 44 frames (boot + 1 sweep) | 128 | 0 / 128 / 0 |
+| FRESHNESS | 44 frames | 129 | 11 / 108 / 9 |
+| FRESHNESS | 88 frames (2 sweeps) | 261 | 0 / 20 / 108 |
+
+The soak harness aborts on any duplicate application delivery or false ACK, so the 129th delivery is a distinct sample (legitimate revisit), not a duplicate, invalid slot, wrong attribution or ingestion defect. Classification: **INTENTIONAL PROTOCOL BEHAVIOR — a ROTATION-specific assertion applied to FRESHNESS.** It does reveal a cold-start fairness property worth knowing: in a full 128-position registry FRESHNESS may leave some positions unserved for up to two ROTATION sweeps (about 22 minutes with SF7 profiles) while revisiting others. The upstream test was not changed; the probe asserts the ROTATION property for ROTATION and the forced-revisit bound for FRESHNESS.
+
+## 8. Tasks, memory and timing (Heltec V3.4, dual core)
+
+| Context | Core | Priority | Stack | Owns |
+|---|---|---|---|---|
+| `alora-radio` | 1 | 5 | 12,288 | SPI, SX1262, DIO1 latch (upstream ISR), SecureLink, MulticlientLink, sink, `alora_ses` |
+| `alora-storage` | 0 | 2 | 8,192 | LittleFS, outbox, consumed cursor, provisioning NVS writes |
+| httpd | any | 1 | 12,288 (unchanged) | snapshot copy, bounded commands, chunked JSON |
+| Arduino loop | 1 | 1 | default | Serial `status`/`help` |
+| Wi-Fi AP | 0 | system | system | unchanged |
+
+The radio worker subscribes to the task watchdog, leaves it only for the bounded RadioLib probe (as the Client does), yields one tick per loop and never blocks on HTTP (publishing uses a zero-timeout lock). The radio's index lookup uses a zero-timeout mutex that the storage owner holds only for the in-RAM index update, not during flash I/O; a busy index answers `REFUSED` (retry), never a fabricated ACK. A storage completion that never arrives expires after 30 s, so a record cannot be refused forever.
+
+| Bytes | Original C3 baseline (`esp32c3`) | `heltec_v3` (wire v1) | Adaptive ROTATION | Adaptive FRESHNESS |
+|---|---:|---:|---:|---:|
+| Static RAM (of 327,680) | 96,296 | 105,020 | 154,164 | 154,164 |
+| Application flash | 1,234,949 (of 2 MiB) | 1,116,663 (of 3 MiB) | 1,171,511 | 1,171,511 |
+| `firmware.bin` | — | 1,133,904 | 1,191,392 | 1,191,392 |
+| Outbox index / sink / published Client copies | — | — | 32,816 / 26,824 / 26,624 | same |
+| Provisioning buffer | — | — | 8,193 | same |
+| Runtime object (heap, printed at boot) | — | — | NOT MEASURED | NOT MEASURED |
+| Free / largest / minimum internal heap | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED |
+| Stack high-water marks | NOT MEASURED | NOT MEASURED | NOT MEASURED (reported live in Diagnostics) | NOT MEASURED |
+| Crypto, Beacon/Grant, sink, flash write latency | — | — | NOT MEASURED (`worstSinkUs`, `worstCryptoTx/RxUs`, `worstWriteUs` exposed) | NOT MEASURED |
+
+The ESP32-S3 static RAM figure is FIRMWARE BUILD evidence only; runtime heap is not inferred from it. The adaptive build serves no TLS (AP-only), so the Client's TLS headroom constraints do not apply to the Gateway.
+
+## 9. Diagnostics
+
+`/api/status` (and the dashboard) reports firmware, Adaptive-LoRa version and commits, wire/schedule, scheduler, state (`STARTING`, `NO_VALID_CREDENTIALS`, `RADIO_INITIALIZING`, `RADIO_RECOVERY`, `WAITING_FOR_AIRTIME`, `BEACONING_NO_CLIENT_YET`, `ONLINE`, `STALE`), error, radio code, restart count, RF profile, link pipeline counters (frame, session, RX → authenticated → DATA → application ACK/refused, duplicates, retries, auth drops, late crypto, airtime deferrals, last bitmap, unreachable Clients), sink counters, outbox state and heap. Per Client: registry position, ID, authenticated contact age, RSSI/SNR, DATA SF, last record kind and sink reason, counters, latest telemetry, checkpoint and gas values. Per-transition events (`V3_BEACON_TX`, `V3_REQUEST_RX`, `V3_GRANT_TX`, `V3_DATA_RX`, `V3_BITMAP_TX`, …) are printed by the upstream SerialLogger at 115200 baud. A charged duty window is reported as `WAITING_FOR_AIRTIME`, not as a radio failure. "Connected" means an authenticated packet within three scheduling cycles (≥ 60 s); "never heard" is never inferred from radio initialization.
+
+## 10. Verification results (2026-12-14)
+
+| Check | Category | Result |
+|---|---|---|
+| Vendor hashes vs upstream c95ee94 and Client 6a9ad29, self-test | SOURCE REVIEW | PASS (42 + 12 files) |
+| Gateway core: Client codec vectors, outbox, sink policy, provisioning gate (`test_adaptive_gateway.py`, ASan+UBSan run too) | NATIVE TEST | PASS 93/93 per scheduler |
+| Client ↔ Gateway (`test_client_gateway_compatibility.py`): PTP with 17/25/29/32-byte records, lost signed bitmaps, Gateway reset between storage and ACK, Client reset before cursor commit, PTMP 2/4/8/16/32 Clients, profile gates | HOST STATE MACHINE | PASS 495/495 FRESHNESS, 495/495 ROTATION |
+| Seed-228 sweep investigation | HOST STATE MACHINE | PASS (see §7) |
+| Wire-v1 native regression (`test_native.py`) | NATIVE TEST | PASS 926 assertions + vectors |
+| Dashboard: adaptive console test | NATIVE TEST (jsdom, generated bundle) | PASS |
+| Dashboard: existing bundle test `1,234.567 kWh` | NATIVE TEST | FAIL on this workstation, also FAIL on unmodified `backup-main`: Indonesian Windows locale formats `1.234,567`. Pre-existing environment issue, not a regression. |
+| Builds `heltec_v3`, `heltec_v3_adaptive`, `heltec_v3_adaptive_rotation`; original `esp32c3` at `backup-main` | FIRMWARE BUILD | PASS (exit 0), layouts verified by `check_flash_layout.py` |
+| Wiring, layout, compatibility, security audit scripts | SOURCE REVIEW | PASS |
+| Radio, RF, heap, timing, multi-Client airtime | PHYSICAL HARDWARE | NOT MEASURED |
+| Website / database delivery | LIVE DATABASE | BLOCKED: not implemented (AP-only gateway; see §11) |
+
+Host PTMP timings (HOST STATE MACHINE, ideal channel, 2 durable + 1 telemetry record per Client): mean time to deliver everything 110 s (2 Clients) to 715 s FRESHNESS / 753 s ROTATION (32 Clients). These are simulation figures, not RF performance claims; one Client cannot demonstrate a scheduling advantage.
+
+## 11. Website and database
+
+The existing gateway has no station-mode Wi-Fi or HTTPS uplink and is not authorized to impersonate stations on the website. The Client keeps its own HTTPS path and cursor. This experiment stops at the durable local outbox and the CSV export (`sequence, client, kind, day, index, captured_utc, …, bytes_hex`). A future forwarder should map records through the Client's existing `lora_app::toWebsiteEvent` contract with the station's legitimate binding; that interface change on the website side is out of scope and needs separate authorization.
+
+## 12. Hardware commissioning procedure (not yet performed)
+
+Use one Gateway and one Client (both Heltec V3.4, 915 MHz variant) with antennas or attenuated 50-ohm loads, stable 5 V supplies and an authorized RF profile. Serial Monitor 115200 baud on both; redact credentials and identifiers before sharing output.
+
+- **A. Boot.** Flash `heltec_v3_adaptive`. Gateway Serial shows the AP SSID/password/access code and `[Adaptive] runtime=… free=… largest=… minimum=…`. Without credentials the dashboard state is `NO_VALID_CREDENTIALS` (radio off). No reset loop or watchdog reset.
+- **B. Provisioning.** Install `gateway-1.csv`, see "verified and saved", reboot. Expect state `RADIO_INITIALIZING` → `BEACONING_NO_CLIENT_YET` (or `WAITING_FOR_AIRTIME` if the profile has a duty budget). Install the Client credential, select Adaptive, reboot the Client.
+- **C. Secure exchange.** Gateway Serial: `V3_BEACON_TX` each 15 s lattice frame; Client: Beacon accepted. Then `V3_REQUEST_RX`, `V3_GRANT_TX`, `V3_DATA_RX`, `V3_BITMAP_TX`. Dashboard: Client turns **Connected**, RSSI/SNR appear. Identify the first missing step if it stops.
+- **D. Records.** The Client sends durable records at its checkpoint times (06:00–08:00 and 17:00–19:00 WIB) or every hour in gas mode, and live telemetry only per its policy (default: only while HTTPS is offline, at most every 10 minutes). Absence of telemetry while the Client's HTTPS is healthy is intentional. To provoke an offer, use a capture window, gas mode, or set the Client telemetry policy to "always" (≥ 10 min) through its dashboard; do not disable production Wi-Fi. Expect the first durable offer `durable_queued_refused_until_verified`, the next one `durable_verified_ack`, the Client cursor advancing once, and the record in **Received data** with the Client's capture time.
+- **E. Recovery.** Reboot the Gateway between the two offers; drop ACKs by shielding the Client briefly; reboot the Client before its cursor saves; check that the outbox still has exactly one entry per record and that the Client resumes after the Gateway reboot (session floor).
+- **F. Scheduling.** With two or more Clients, compare FRESHNESS and ROTATION under identical traffic and PHY (record delivery gaps, contact ages, airtime deferrals, heap).
+- **G. Soak.** 24 h and 72 h runs with dashboard polling; stop on a watchdog reset, allocation failure, early cursor advance, duplicate outbox entry or unauthorized RF setting. Not performed.
+
+## 13. Known limitations and risks
+
+- Hardware behaviour (TCXO start-up, BUSY, DIO1 latency, RSSI/SNR, range, Wi-Fi coexistence on the S3) is unmeasured; REQUIRES HARDWARE VERIFICATION.
+- Each durable record costs at least two Client turns (refuse-then-duplicate). At high registry sizes this halves durable throughput; acceptable for 10 checkpoints/day or 24 gas hours/day per Client.
+- A conflicting immutable record (same identity, different bytes) is refused forever; the Client keeps retrying and the dashboard shows `durable_conflict_refused`. This needs an operator decision; the Client is not stopped.
+- The outbox refuses new durable records when 2048 unexported records are retained; export regularly.
+- FRESHNESS cold-start coverage in very large registries (§7).
+- RAM: 154 kB static plus the heap runtime object; runtime heap margins must be measured on the board.
+
+## 14. Rollback
+
+Source: with a clean worktree, `git switch backup-main` (or `git switch --detach 01a9c9a5a1d4e244f223d72a0f0ba671aa0a945f`) returns to the original ESP32-C3 gateway; `git switch LoraExperimentalv0.1.0` returns here. Neither command deletes anything or changes `main`. Device: flash the `heltec_v3` image to return to wire v1 on the Heltec; the `alora_nvs` partition and `/alora/outbox.bin` are ignored by that image and stay intact. Never use a full-chip erase or `uploadfs` on a gateway whose outbox has unexported records.
+
+## 15. Ringkasan (Bahasa Indonesia)
+
+Gateway kini memakai Heltec WiFi LoRa 32 V3.4 (sama dengan Client). Build `heltec_v3_adaptive` (FRESHNESS) dan `heltec_v3_adaptive_rotation` (ROTATION) menjalankan Gateway Adaptive-LoRa wire v7 / schedule 4 yang kompatibel dengan Client `LoraExperimentalv0.1.0`, memakai kode protokol upstream dan codec aplikasi Client secara byte-identik. Record durable (checkpoint daya, gas per jam) hanya di-ACK setelah ditulis dan dibaca ulang dari flash; percobaan pertama dilaporkan ke Client sebagai MISSING dan diterima pada percobaan berikutnya. Uji host Client↔Gateway (PTP dan PTMP hingga 32 Client, ACK hilang, restart Gateway/Client) lulus 495/495 untuk kedua scheduler. Bukti perangkat keras dan database belum ada; ikuti prosedur §12.

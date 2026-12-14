@@ -7,10 +7,10 @@
 | Component | Pin | Role / license |
 |---|---|---|
 | PlatformIO Core | 6.1.19 (build host) | Build orchestration |
-| pioarduino espressif32 | 55.03.311 release URL | C3 board/SDK integration |
+| pioarduino espressif32 | 55.03.311 release URL | Heltec V3.4 (ESP32-S3) board/SDK integration |
 | Arduino-ESP32 | 3.3.11 (platform pin) | Framework, LGPL-2.1-or-later |
 | ESP-IDF | 5.5.5 (framework libs baseline) | ESP runtime, Apache-2.0 |
-| RISC-V GCC | esp-14.2.0_20260121 | C3 compiler, GPL with runtime exception |
+| Xtensa GCC | esp-14.2.0_20260121 | ESP32-S3 compiler, GPL with runtime exception |
 | RadioLib | 7.8.1 | Matches node dependency; MIT |
 | ArduinoJson | 7.3.1 | Bounded API JSON; MIT |
 | React / React DOM | 18.3.1 | Local dashboard; MIT |
@@ -23,13 +23,13 @@ No node_modules, `.pio`, toolchain archives, reference cache, production credent
 
 The CI workflow provides current build and native-test evidence. Compiled release files are generated artifacts and are intentionally excluded from Git; do not treat an old release manifest as evidence for a newer source commit. Runtime heap/stack watermarks, flash power-fail behavior and RF performance need the hardware acceptance procedure.
 
-## Release hygiene (gateway ESP32-C3)
+## Release hygiene (gateway Heltec V3.4)
 
 The gateway release generator now packages tracked source and verified flash images, including VS Code project settings and the PlatformIO root configuration. It excludes `.elf` debugger output, which can contain build-machine paths, and reports actual SHA256 hashes instead of old hardcoded software test counts. The pinned upstream node package contract is documented in `docs/upstream-package-lock.json`. CI rechecks this record, source and wiring diagrams, native tests, React bundle parity, ESP32-C3 firmware build, filesystem size and flash partitions. Packaging does not flash or modify any hardware.
 
 <details><summary><b>Version alignment overview</b></summary>
 
-| Gateway target | ESP32-C3-DevKitM-1, standard `firmware/src` + `include` |
+| Gateway target | Heltec WiFi LoRa 32 V3.4, standard `firmware/src` + `include`; vendored `firmware/lib/AdaptiveLoRa` (c95ee94) and `firmware/lib/StationContract` (Client 6a9ad29) |
 | --- | --- |
 | Meter node target | ESP32-S3-DevKitC-1, separate firmware binary |
 | Shared platform | pioarduino 55.03.311 |

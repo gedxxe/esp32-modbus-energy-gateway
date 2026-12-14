@@ -1,8 +1,8 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="190" /></p>
 
-![PlatformIO](assets/badges/platformio.svg) ![ESP32-C3](assets/badges/board.svg) ![C++17](assets/badges/cplusplus.svg) ![RadioLib](assets/badges/radiolib.svg)
+![PlatformIO](assets/badges/platformio.svg) ![Heltec V3.4](assets/badges/board.svg) ![C++17](assets/badges/cplusplus.svg) ![RadioLib](assets/badges/radiolib.svg)
 
-# Open this ESP32-C3 gateway in PlatformIO / VS Code
+# Open this Heltec V3.4 gateway in PlatformIO / VS Code
 
 **Open `esp32-modbus-energy-gateway/firmware/` as the Visual Studio Code folder.** The `platformio.ini` is in that folder, the same project organization used by the ESP32-S3 meter-node repository. Do not use the repository root as the PlatformIO project. There is a real `src/` folder: PlatformIO automatically discovers C++ files under its nested folders.
 
@@ -16,8 +16,8 @@
 ```text
 esp32-modbus-energy-gateway/           Git repository root (tools/docs/dashboard)
 └── firmware/                         OPEN THIS DIRECTORY IN VS CODE
-    ├── platformio.ini                platformio environment: esp32c3
-    ├── partitions.csv                C3 4 MB flash layout
+    ├── platformio.ini                environments: heltec_v3, heltec_v3_adaptive, heltec_v3_adaptive_rotation
+    ├── partitions.csv                Heltec V3.4 8 MB flash layout
     ├── .vscode/                     recommended extensions and IntelliSense
     ├── src/
     │   ├── main.cpp                 Arduino setup()/loop()
@@ -38,33 +38,33 @@ PlatformIO's default `src_dir = src` and `include_dir = include` are intentional
 <details>
 <summary><b>Step 2 · Install extensions and build</b></summary>
 
-Install **PlatformIO IDE** in VS Code. The embedded `.vscode/extensions.json` recommends PlatformIO and Microsoft C/C++ tools. Select `esp32c3` under **PROJECT TASKS → esp32c3 → General → Build**.
+Install **PlatformIO IDE** in VS Code. The embedded `.vscode/extensions.json` recommends PlatformIO and Microsoft C/C++ tools. Select `heltec_v3` (or an Adaptive environment) under **PROJECT TASKS → heltec_v3 → General → Build**.
 
 | Build parameter | Pinned value |
 | --- | --- |
 | Platform | pioarduino `55.03.311` |
 | Framework | Arduino ESP32 |
-| Board ID | `esp32-c3-devkitm-1` |
+| Board ID | `heltec_wifi_lora_32_V3` |
 | Toolchain language | C++17 |
 | RadioLib | `7.8.1` |
 | ArduinoJson | `7.3.1` |
 | Serial Monitor | 115200 baud |
-| GPIO | See [Ra-01SH wiring netlist](HARDWARE.md) |
+| GPIO | Onboard SX1262; see [Heltec V3.4 radio nets](HARDWARE.md) |
 
 ```powershell
 # Terminal inside firmware/:
-python -m platformio run -e esp32c3
+python -m platformio run -e heltec_v3
 python -m platformio device list
 python -m platformio device monitor --baud 115200
 
 # From the Git repository root:
-python -m platformio run --project-dir firmware -e esp32c3
+python -m platformio run --project-dir firmware -e heltec_v3
 python tools/check_compatibility.py
 python tools/check_wiring.py
 python tools/test_native.py
 ```
 
-When uploading, identify the actual serial port and verify the correct physical board. Do not flash an ESP32-S3 firmware image onto an ESP32-C3.
+When uploading, identify the actual serial port and verify the correct physical board. Gateway and Client use the same Heltec board: label them and check the serial port before flashing so a Client is never overwritten with gateway firmware.
 
 </details>
 
@@ -81,7 +81,7 @@ npm run build
 npm test
 cd ..
 
-python -m platformio run --project-dir firmware -e esp32c3
+python -m platformio run --project-dir firmware -e heltec_v3
 ```
 
 CI fails if regenerating the React bundle changes the committed `assets.h` unexpectedly. The generated JavaScript and CSS are served offline by the gateway and do not require a CDN.
@@ -103,7 +103,7 @@ The gateway uses a fixed **factory app** instead of OTA. The `tools/pio_flash_gu
 Do not run `uploadfs` as part of a routine firmware update; that erases the archive partition. The first-provisioning filesystem can be **built without uploading**:
 
 ```powershell
-python -m platformio run --project-dir firmware -e esp32c3 -t buildfs
+python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
 python tools/check_flash_layout.py
 python tools/package.py
 python tools/package.py --verify

@@ -1,12 +1,12 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![SX1262](assets/badges/radio.svg) ![C3](assets/badges/board.svg) ![PTMP](assets/badges/protocol.svg)
+![SX1262](assets/badges/radio.svg) ![Heltec V3.4](assets/badges/board.svg) ![PTMP](assets/badges/protocol.svg)
 
 # Radio parameters, antenna gain and regional reference
 
-[← README](../README.md) · [Hardware](HARDWARE.md) · [Collision control](COLLISION_CONTROL.md) · [Wiring](assets/wiring-c3.svg)
+[← README](../README.md) · [Hardware](HARDWARE.md) · [Collision control](COLLISION_CONTROL.md) · [Wiring](assets/wiring-heltec-v3.svg)
 
-Both ESP32-S3 node and ESP32-C3 gateway ship with an **unchanged 915 MHz software default**. Each firmware initially configures its SX1262 at **14 dBm TX power** with 125 kHz bandwidth, SF7, CR4/5, preamble 8 and sync 0x12. These defaults are identical for protocol interoperability. They do not certify any specific antenna, country-specific band or final emitted field strength.
+Both the Energy Station Client and the Heltec V3.4 gateway ship with an **unchanged 915 MHz software default**. Each firmware initially configures its SX1262 at **14 dBm TX power** with 125 kHz bandwidth, SF7, CR4/5, preamble 8 and sync 0x12. These defaults are identical for protocol interoperability. They do not certify any specific antenna, country-specific band or final emitted field strength.
 
 <details open>
 <summary><b>RF power and your Moxon antenna</b></summary>
