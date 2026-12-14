@@ -112,6 +112,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   d["radioRestarts"] = s.radioRestarts;
   d["radioInitAttempts"] = s.radioInitAttempts;
   d["rebootRequired"] = s.rebootRequired;
+  d["accessConfigured"] = accessStored;  // false: open AP, first setup
   d["uptimeMs"] = now / 1000;
   d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
   JsonObject c = d["config"].to<JsonObject>();
@@ -380,6 +381,8 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     return pairingCommand(req, adaptive::PairingAction::UNASSIGN, d);
   } else if (!strcmp(kind, "download_client")) {
     return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
+  } else if (!strcmp(kind, "access")) {
+    id = adaptive::saveAccess(d["password"] | "", d["code"] | "", error);
   } else if (!strcmp(kind, "consume")) {
     id = adaptive::consume(d["upTo"] | 0u, error);
   } else if (!strcmp(kind, "reboot")) {

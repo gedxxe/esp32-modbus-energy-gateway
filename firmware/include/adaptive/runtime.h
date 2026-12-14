@@ -110,6 +110,9 @@ enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD };
 struct PairingReply;
 PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation = 0);
 uint32_t consume(uint32_t upTo, const char *&error);
+// Queues a verified NVS write of the owner's AP password and access code
+// (8-63 printable characters each). Applied at the next boot.
+uint32_t saveAccess(const char *ap, const char *code, const char *&error);
 bool lastResult(CommandResult &out);
 // Records with sequence > after, oldest first, at most kRecordPage.
 bool records(uint32_t after, RecordPage &out);

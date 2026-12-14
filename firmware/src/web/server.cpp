@@ -5,6 +5,8 @@
 #include <esp_http_server.h>
 #include <ArduinoJson.h>
 #include <esp_system.h>
+#include <Preferences.h>
+#include "core/access_settings.h"
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
@@ -15,7 +17,8 @@
 namespace gw {
 namespace {
 httpd_handle_t server = nullptr;
-char accessCode[33]{};
+char accessCode[access::kMaxLength + 1]{};
+bool accessStored = false;
 uint32_t commandId = 0;
 #if !defined(GATEWAY_STACK_ADAPTIVE)
 View view;
@@ -34,11 +37,15 @@ esp_err_t text(httpd_req_t *req, int status, const char *body) {
   return httpd_resp_sendstr(req, body);
 }
 bool authorized(httpd_req_t *req) {
-  char token[40]{};
-  if (httpd_req_get_hdr_value_len(req, "X-Commissioning-Token") != 32 ||
+  char token[access::kMaxLength + 2]{};
+  // First-setup mode (nothing saved yet): no access code, like the open AP.
+  if (!accessStored)
+    return true;
+  const size_t expected = strlen(accessCode);
+  if (!expected || httpd_req_get_hdr_value_len(req, "X-Commissioning-Token") != expected ||
       httpd_req_get_hdr_value_str(req, "X-Commissioning-Token", token, sizeof(token)) != ESP_OK ||
       !equal(reinterpret_cast<const uint8_t *>(token),
-             reinterpret_cast<const uint8_t *>(accessCode), 32)) {
+             reinterpret_cast<const uint8_t *>(accessCode), expected)) {
     text(req, 401, "Commissioning access code required");
     return false;
   }
@@ -464,29 +471,74 @@ esp_err_t archiveRecord(httpd_req_t *req) {
 #endif
 } // namespace
 void startWeb() {
-  // Enable RF entropy before generating boot commissioning credentials.
   WiFi.mode(WIFI_AP);
   WiFi.setSleep(false);
-  uint8_t entropy[40];
+  uint8_t entropy[4];
   esp_fill_random(entropy, sizeof(entropy));
-  char password[17];
-  constexpr char alphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
-  for (unsigned i = 0; i < 16; i++) {
-    password[i] = alphabet[entropy[i] % (sizeof(alphabet) - 1)];
-    snprintf(accessCode + 2 * i, 3, "%02x", entropy[i + 16]);
+  commandId = u32(entropy);
+  // Owner-set access (dashboard > Access). Until it is saved the AP is open
+  // and the dashboard needs no code (first setup). Holding the PRG button
+  // (GPIO0) for 3 s while powering up clears it and returns to first setup.
+  char password[access::kMaxLength + 1]{};
+  {
+    Preferences prefs;
+    pinMode(0, INPUT_PULLUP);
+    const uint32_t held = millis();
+    while (digitalRead(0) == LOW && millis() - held < 3000) delay(10);
+    const bool reset = digitalRead(0) == LOW && millis() - held >= 3000;
+    if (reset && prefs.begin(access::kNamespace, false)) {
+      prefs.clear();
+      prefs.end();
+      Serial.println("OUTPUT: PRG held at power-up: saved Wi-Fi password and access code cleared (first setup)");
+    } else if (prefs.begin(access::kNamespace, true)) {
+      uint8_t record[access::kRecordMax];
+      const size_t n = prefs.isKey(access::kKey) ? prefs.getBytes(access::kKey, record, sizeof(record)) : 0;
+      prefs.end();
+      access::Settings saved;
+      if (n && access::decode(record, n, saved)) {
+        memcpy(password, saved.ap, sizeof(saved.ap));
+        memcpy(accessCode, saved.code, sizeof(saved.code));
+        accessStored = true;
+      }
+      wipe(record, sizeof(record));
+      wipe(&saved, sizeof(saved));
+    }
   }
-  password[16] = 0;
-  commandId = u32(entropy + 32);
-  wipe(entropy, sizeof(entropy));
-  char ssid[32];
-  snprintf(ssid, sizeof(ssid), "Energy-Gateway-%04x", unsigned(ESP.getEfuseMac() & 0xffff));
-  if (!WiFi.softAP(ssid, password, 1, false, 2)) {
+#if !defined(GATEWAY_STACK_ADAPTIVE)
+  // The wire-v1 image has no Access form: never run it open. Without saved
+  // values it keeps the previous random per-boot password and access code.
+  bool randomAccess = false;
+  if (!accessStored) {
+    uint8_t random[32];
+    esp_fill_random(random, sizeof(random));
+    constexpr char alphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
+    for (unsigned i = 0; i < 16; i++) {
+      password[i] = alphabet[random[i] % (sizeof(alphabet) - 1)];
+      snprintf(accessCode + 2 * i, 3, "%02x", random[i + 16]);
+    }
+    wipe(random, sizeof(random));
+    accessStored = randomAccess = true;
+  }
+#endif
+  char ssid[33];
+  snprintf(ssid, sizeof(ssid), "Midea-Gateway-%04X", unsigned(ESP.getEfuseMac() & 0xffff));
+  if (!WiFi.softAP(ssid, accessStored ? password : nullptr, 1, false, 2)) {
     Serial.println("OUTPUT: AP startup failed");
     return;
   }
-  Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: AP password (this boot): %s\nOUTPUT: Open "
-                "http://192.168.4.1\nOUTPUT: Commissioning access code (this boot): %s\n",
-                ssid, password, accessCode);
+#if !defined(GATEWAY_STACK_ADAPTIVE)
+  if (randomAccess)
+    Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: AP password (this boot): %s\nOUTPUT: Open "
+                  "http://192.168.4.1\nOUTPUT: Commissioning access code (this boot): %s\n",
+                  ssid, password, accessCode);
+  else
+#endif
+  if (accessStored)
+    Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: Wi-Fi password and access code: saved from the dashboard "
+                  "(hold PRG for 3 s while powering up to clear them)\nOUTPUT: Open http://192.168.4.1\n", ssid);
+  else
+    Serial.printf("OUTPUT: AP SSID: %s (OPEN, first setup: no password)\nOUTPUT: Open http://192.168.4.1 "
+                  "and set a Wi-Fi password and access code under Access\n", ssid);
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.stack_size = 12288;
