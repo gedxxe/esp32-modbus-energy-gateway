@@ -49,6 +49,8 @@ def main():
     parser.add_argument("--mbedtls")
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--json", type=Path, help="write a machine-readable summary")
+    parser.add_argument("--investigate-sweep", action="store_true",
+                        help="also run the upstream seed-228 128-Client sweep under both schedulers")
     args = parser.parse_args()
     for repo, commit in ((args.upstream_repo, UPSTREAM_COMMIT), (args.client_repo, CLIENT_COMMIT)):
         subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"], check=True)
@@ -87,6 +89,15 @@ def main():
                                     "seconds": round(time.monotonic() - started, 1),
                                     "result": result.stdout.strip().splitlines()[-1] if result.stdout else ""})
             failed |= result.returncode != 0
+            if args.investigate_sweep:
+                probe = tmp / f"sweep-{rule}"
+                subprocess.run(["g++", *flags, *includes, str(ROOT / "tests/adaptive/test_upstream_sweep.cpp"),
+                                *map(str, sources), *map(str, objects), "-o", str(probe)], check=True)
+                sweep = subprocess.run([str(probe)], capture_output=True, text=True)
+                print(sweep.stdout, end="")
+                summary["runs"].append({"scheduler": name, "probe": "upstream_seed228_sweep", "exit": sweep.returncode,
+                                        "result": sweep.stdout.strip().splitlines()[0] if sweep.stdout else ""})
+                failed |= sweep.returncode != 0
     summary["pass"] = not failed
     if args.json:
         args.json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
