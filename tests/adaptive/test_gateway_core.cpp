@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Native tests of the Adaptive Gateway application layer: the Client codec as
+// vendored (StationContract), the durable outbox, the sink ACK policy and the
+// provisioning gate. Built by tools/test_adaptive_gateway.py.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+#include "adaptive/gateway_provisioning.h"
+#include "adaptive/outbox.h"
+#include "adaptive/station_sink.h"
+
+using namespace gw::adaptive;
+namespace app = fort::lora_app;
+using adaptive_lora::SinkResult;
+
+static int failures = 0, checks = 0;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); } } while (0)
+
+// ---------------------------------------------------------------- backends
+struct MemoryFile final : OutboxFile {
+  std::vector<uint8_t> data;
+  bool exists = false, failWrite = false, corruptWrite = false, failCursor = false;
+  uint32_t cursor = 0;
+  bool cursorExists = false;
+  size_t open() override { return exists ? data.size() : 0; }
+  bool create(size_t bytes) override { data.assign(bytes, 0); exists = true; return true; }
+  bool read(size_t off, uint8_t *b, size_t n) override {
+    if (off + n > data.size()) return false;
+    memcpy(b, data.data() + off, n); return true;
+  }
+  bool write(size_t off, const uint8_t *b, size_t n) override {
+    if (failWrite || off + n > data.size()) return false;
+    memcpy(data.data() + off, b, n);
+    if (corruptWrite) data[off + 30] ^= 0x40;  // Torn/bit-flipped write that still "succeeds".
+    return true;
+  }
+  bool readCursor(uint32_t &v) override { v = cursorExists ? cursor : 0; return true; }
+  bool writeCursor(uint32_t v) override { if (failCursor) return false; cursor = v; cursorExists = true; return true; }
+};
+
+// --------------------------------------------------------------- fixtures
+// Values the Client encoder produces (lora_app::encode is the Client's code).
+static app::Record checkpoint(uint32_t day, uint8_t index, double energy, uint8_t profile = 0) {
+  app::Record r; r.kind = app::POWER_CHECKPOINT; r.profile = profile; r.index = index; r.key = day;
+  const uint32_t target = fort::captureTarget(day, index);
+  r.started = target + 1; r.captured = target + 2; r.energy = energy;
+  return r;
+}
+static app::Record gas(uint32_t day, uint8_t hour, double total) {
+  app::Record r; r.kind = app::GAS_HOURLY; r.profile = app::GAS_PROFILE; r.index = hour; r.key = day;
+  const uint32_t target = fort::flow_meter::hourAt(day, hour);
+  r.started = target + 1; r.captured = target + 2;
+  r.gas.total = total; r.gas.temperature = 28.5f; r.gas.pressure = 101.3f; r.gas.actual = 12.25f; r.gas.standard = 11.75f;
+  return r;
+}
+static app::Record telemetry(uint32_t key, uint32_t seq, uint32_t captured, double energy, bool current, float amps = 0) {
+  app::Record r; r.kind = app::POWER_TELEMETRY; r.profile = 0; r.key = key; r.sequence = seq; r.captured = captured;
+  r.energy = energy; r.currentPresent = current; r.currentA = amps;
+  return r;
+}
+static std::vector<uint8_t> bytes(const app::Record &r) {
+  uint8_t out[app::MAX_BYTES];
+  const size_t n = app::encode(r, out);
+  return std::vector<uint8_t>(out, out + n);
+}
+static constexpr uint32_t DAY = 20430;  // A WIB day number inside the Client's valid clock range.
+
+// ---------------------------------------------------------- codec contract
+static void codecContract() {
+  const auto cp = bytes(checkpoint(DAY, 3, 412691.125, 7));
+  const auto tl = bytes(telemetry(0x80001234u, 5, 1796145327u, 54321.125, false));
+  const auto tc = bytes(telemetry(0x80001234u, 6, 1796145387u, 54321.5, true, 12.5f));
+  const auto gs = bytes(gas(DAY, 23, 98765.4321));
+  CHECK(cp.size() == 17 && tl.size() == 25 && tc.size() == 29 && gs.size() == 32);
+  CHECK(cp[0] == 0x4D && cp[1] == 1 && cp[2] == 1 && cp[3] == 7 && cp[4] == 3);
+  CHECK(gs[0] == 0x4D && gs[2] == 3 && gs[3] == 23);
+  // Byte-level golden fields: little-endian day key and IEEE-754 double energy.
+  CHECK(cp[5] == uint8_t(DAY) && cp[6] == uint8_t(DAY >> 8) && cp[7] == 1 && cp[8] == 2);
+  double energy; uint64_t raw = 0;
+  for (int i = 0; i < 8; ++i) raw |= uint64_t(cp[9 + i]) << (8 * i);
+  memcpy(&energy, &raw, 8);
+  CHECK(energy == 412691.125);
+  app::Record d;
+  CHECK(app::decode(tc.data(), tc.size(), d) && d.currentPresent && d.currentA == 12.5f && d.sequence == 6);
+  CHECK(app::decode(tl.data(), tl.size(), d) && !d.currentPresent);
+  CHECK(app::decode(gs.data(), gs.size(), d) && d.gas.total == 98765.4321 && d.gas.standard == 11.75f);
+  // Rejections that the Client codec defines.
+  auto bad = cp; bad[0] = 0x4E; CHECK(!app::decode(bad.data(), bad.size(), d));
+  bad = cp; bad[1] = 2; CHECK(!app::decode(bad.data(), bad.size(), d));
+  bad = cp; bad[2] = 9; CHECK(!app::decode(bad.data(), bad.size(), d));
+  bad = cp; bad[4] = 10; CHECK(!app::decode(bad.data(), bad.size(), d));        // checkpoint index
+  bad = cp; bad[3] = 200; CHECK(!app::decode(bad.data(), bad.size(), d));       // profile
+  bad = gs; bad[3] = 24; CHECK(!app::decode(bad.data(), bad.size(), d));        // hour index
+  bad = tl; bad[4] = 2; CHECK(!app::decode(bad.data(), bad.size(), d));         // current flag
+  bad = tc; bad[4] = 0; CHECK(!app::decode(bad.data(), bad.size(), d));         // flag/length mismatch
+  CHECK(!app::decode(cp.data(), cp.size() - 1, d) && !app::decode(gs.data(), 31, d));
+  uint8_t big[33] = {}; memcpy(big, gs.data(), 32); CHECK(!app::decode(big, 33, d));
+  bad = cp; bad[5] = 0; bad[6] = 0; CHECK(!app::decode(bad.data(), bad.size(), d));  // day outside clock range
+  bad = gs; for (int i = 8; i < 16; ++i) bad[i] = 0xFF; CHECK(!app::decode(bad.data(), bad.size(), d));  // NaN total
+  bad = cp; bad[7] = 250; CHECK(!app::decode(bad.data(), bad.size(), d));       // start offset outside window
+}
+
+// ---------------------------------------------------------- outbox
+static StoredRecord stored(uint16_t client, const std::vector<uint8_t> &b, uint32_t generation = 0xA1B2C3D4) {
+  StoredRecord r; r.client = client; r.generation = generation; r.session = 7; r.uptimeS = 99;
+  r.length = uint8_t(b.size()); memcpy(r.bytes, b.data(), b.size());
+  return r;
+}
+static app::Record decodeOrDie(const std::vector<uint8_t> &b) { app::Record r; if (!app::decode(b.data(), b.size(), r)) std::abort(); return r; }
+
+static void outboxTests() {
+  static Outbox box;  // 32 KB index; static like the firmware object.
+  MemoryFile f;
+  CHECK(box.begin(f, 4) == nullptr && f.data.size() == 4 * kSlotBytes && box.stored() == 0);
+  const auto a = bytes(checkpoint(DAY, 0, 100.5)), b = bytes(gas(DAY, 1, 5.25));
+  const auto c = bytes(checkpoint(DAY, 1, 101.0)), e = bytes(checkpoint(DAY, 2, 102.0)), g = bytes(checkpoint(DAY, 3, 103.0));
+  CHECK(box.admit(stored(2, a)) == Admit::STORED && box.lastSequence() == 1);
+  CHECK(box.admit(stored(2, a)) == Admit::ALREADY && box.stored() == 1);
+  auto conflict = checkpoint(DAY, 0, 999.0);
+  CHECK(box.admit(stored(2, bytes(conflict))) == Admit::CONFLICT);
+  CHECK(box.admit(stored(3, a)) == Admit::STORED);  // Same timestamp, different Client: distinct record.
+  CHECK(box.admit(stored(2, a, 0x11111100)) == Admit::STORED);  // Reprovisioned generation: distinct.
+  CHECK(box.admit(stored(2, b)) == Admit::STORED && box.stored() == 4);
+  CHECK(box.admit(stored(2, c)) == Admit::FULL);  // Nothing exported yet: never overwrite.
+  CHECK(box.admit(stored(2, bytes(telemetry(1, 1, 1796145327u, 1, false)))) == Admit::INVALID);
+  StoredRecord r;
+  CHECK(box.read(1, r) && r.client == 2 && r.length == 17 && !memcmp(r.bytes, a.data(), 17));
+  CHECK(box.consume(2) && box.consumed() == 2 && box.unconsumed() == 2);
+  CHECK(!box.consume(99));
+  CHECK(box.admit(stored(2, c)) == Admit::STORED && box.lastSequence() == 5);  // Reuses slot of seq 1.
+  CHECK(!box.read(1, r));
+  // Restart: the index is rebuilt from flash only.
+  static Outbox again;
+  CHECK(again.begin(f, 4) == nullptr && again.stored() == 4 && again.lastSequence() == 5 && again.consumed() == 2);
+  const auto key = recordKey(2, 0xA1B2C3D4, decodeOrDie(c));
+  CHECK(again.lookup(key, crc32(c.data(), c.size())) == Lookup::SAME);
+  CHECK(again.lookup(key, crc32(e.data(), e.size())) == Lookup::CONFLICT);
+  // A failed or silently corrupted write is never reported stored.
+  CHECK(again.admit(stored(2, e)) == Admit::STORED);  // seq 6 into slot of seq 2 (consumed)
+  f.corruptWrite = true;
+  CHECK(again.admit(stored(2, g)) == Admit::FULL);   // seq 7 would hit unconsumed seq 3
+  CHECK(again.consume(6));
+  CHECK(again.admit(stored(2, g)) == Admit::IO_ERROR && again.ioErrors() == 1);
+  f.corruptWrite = false;
+  static Outbox third;
+  CHECK(third.begin(f, 4) == nullptr && third.corrupt() == 1);  // Torn slot freed, not trusted.
+  CHECK(third.lookup(recordKey(2, 0xA1B2C3D4, decodeOrDie(g)), crc32(g.data(), g.size())) == Lookup::NONE);
+  CHECK(third.admit(stored(2, g)) == Admit::STORED);
+  // Wrong-size file is left alone; cursor failure is reported.
+  MemoryFile wrong; wrong.create(100);
+  static Outbox offline;
+  CHECK(offline.begin(wrong, 4) && !offline.online() && wrong.data.size() == 100);
+  CHECK(offline.admit(stored(2, a)) == Admit::OFFLINE);
+  f.failCursor = true; CHECK(!third.consume(third.lastSequence())); f.failCursor = false;
+}
+
+// ---------------------------------------------------------- sink policy
+struct Harness {
+  Outbox box;
+  MemoryFile file;
+  std::vector<PendingWrite> queue;
+  size_t queueLimit = 4;
+  bool indexBusy = false;
+  StationSink sink;
+  static bool lookup(void *self, uint64_t key, uint32_t crc, Lookup &out) {
+    auto &h = *static_cast<Harness *>(self);
+    if (h.indexBusy || !h.box.online()) return false;
+    out = h.box.lookup(key, crc); return true;
+  }
+  static bool enqueue(void *self, const PendingWrite &w) {
+    auto &h = *static_cast<Harness *>(self);
+    if (h.queue.size() >= h.queueLimit) return false;
+    h.queue.push_back(w); return true;
+  }
+  void begin(uint16_t population = 4) {
+    box.begin(file, 64);
+    sink.configure(1, population, 0xA1B2C3D4, {lookup, enqueue, this});
+  }
+  // Storage owner: write everything queued and report back.
+  void drain() {
+    for (const auto &w : queue) sink.completed(w.key, box.admit(w.record));
+    queue.clear();
+  }
+  SinkResult offer(uint16_t source, const std::vector<uint8_t> &b) {
+    adaptive_lora::PayloadDelivery p;
+    p.source = source; p.bytes = b.data(); p.size = uint8_t(b.size());
+    return StationSink::deliver(&sink, p);
+  }
+};
+
+static void sinkTests() {
+  static Harness h;
+  h.begin();
+  const auto cp = bytes(checkpoint(DAY, 4, 777.75));
+  // Durable: refused until verified, then the identical retry gets the ACK.
+  CHECK(h.offer(2, cp) == SinkResult::REFUSED && h.queue.size() == 1);
+  CHECK(h.offer(2, cp) == SinkResult::REFUSED && h.queue.size() == 1);  // pending: not queued twice
+  CHECK(!adaptive_lora::sinkAcknowledges(SinkResult::REFUSED));
+  h.drain();
+  CHECK(h.box.stored() == 1 && h.sink.counters().durableStored == 1);
+  const SinkResult second = h.offer(2, cp);
+  CHECK(second == SinkResult::DUPLICATE && adaptive_lora::sinkAcknowledges(second));
+  CHECK(h.offer(2, cp) == SinkResult::DUPLICATE && h.box.stored() == 1);  // lost ACK: still one record
+  // Conflicting immutable record with the same identity is refused, never stored.
+  CHECK(h.offer(2, bytes(checkpoint(DAY, 4, 1.0))) == SinkResult::REFUSED && h.queue.empty());
+  CHECK(h.sink.client(0).conflicts == 1);
+  // Same timestamp from a different Client is a different record.
+  CHECK(h.offer(3, cp) == SinkResult::REFUSED && h.queue.size() == 1);
+  h.drain();
+  CHECK(h.offer(3, cp) == SinkResult::DUPLICATE && h.box.stored() == 2);
+  // Gas and power from different stations.
+  const auto gs = bytes(gas(DAY, 7, 4321.5));
+  CHECK(h.offer(4, gs) == SinkResult::REFUSED); h.drain();
+  CHECK(h.offer(4, gs) == SinkResult::DUPLICATE);
+  CHECK(h.sink.client(2).hasGas && h.sink.client(2).gas.standard == 11.75f && h.sink.client(2).gas.hour == 7);
+  // Gateway restart: index from flash, identical retransmission is acknowledged.
+  static Outbox rebooted;
+  CHECK(rebooted.begin(h.file, 64) == nullptr && rebooted.stored() == 3);
+  CHECK(rebooted.lookup(recordKey(2, 0xA1B2C3D4, decodeOrDie(cp)), crc32(cp.data(), cp.size())) == Lookup::SAME);
+  // Store failure: the record stays un-ACKed and is queued again on the next offer.
+  h.file.failWrite = true;
+  const auto cp2 = bytes(checkpoint(DAY, 5, 778.0));
+  CHECK(h.offer(2, cp2) == SinkResult::REFUSED); h.drain();
+  CHECK(h.sink.counters().storeFailed == 1 && h.offer(2, cp2) == SinkResult::REFUSED && h.queue.size() == 1);
+  h.file.failWrite = false; h.drain();
+  CHECK(h.offer(2, cp2) == SinkResult::DUPLICATE);
+  // Queue full and index busy refuse without fabricating an ACK.
+  h.queueLimit = 0;
+  CHECK(h.offer(2, bytes(checkpoint(DAY, 6, 779.0))) == SinkResult::REFUSED && h.sink.counters().queueFull == 1);
+  h.queueLimit = 4; h.indexBusy = true;
+  CHECK(h.offer(2, bytes(checkpoint(DAY, 6, 779.0))) == SinkResult::REFUSED && h.sink.counters().indexBusy == 1);
+  h.indexBusy = false;
+  // Telemetry: ephemeral, never in the outbox, never replaced by an older one.
+  const size_t storedBefore = h.box.stored();
+  CHECK(h.offer(2, bytes(telemetry(0x80000001u, 10, 1796145400u, 500.0, false))) == SinkResult::ACCEPTED);
+  CHECK(h.queue.empty() && h.box.stored() == storedBefore);
+  CHECK(std::isnan(h.sink.client(0).live.current) && !h.sink.client(0).live.currentPresent);  // missing current is not zero
+  CHECK(h.offer(2, bytes(telemetry(0x80000001u, 10, 1796145400u, 500.0, false))) == SinkResult::DUPLICATE);
+  CHECK(h.offer(2, bytes(telemetry(0x80000001u, 9, 1796145300u, 499.0, false))) == SinkResult::ACCEPTED);
+  CHECK(h.sink.client(0).live.sequence == 10 && h.sink.client(0).live.energy == 500.0 && h.sink.client(0).stale == 1);
+  CHECK(h.offer(2, bytes(telemetry(0x80000002u, 1, 1796145200u, 498.0, true, 3.5f))) == SinkResult::ACCEPTED);
+  CHECK(h.sink.client(0).live.key == 0x80000001u);  // new boot key, older capture: kept newer
+  CHECK(h.offer(2, bytes(telemetry(0x80000002u, 2, 1796145500u, 501.0, true, 3.5f))) == SinkResult::ACCEPTED);
+  CHECK(h.sink.client(0).live.current == 3.5f && h.sink.client(0).live.energy == 501.0);
+  // Invalid bytes and an unregistered source are refused.
+  const uint8_t junk[] = {0x4D, 1, 9, 0};
+  adaptive_lora::PayloadDelivery p; p.source = 2; p.bytes = junk; p.size = sizeof(junk);
+  CHECK(StationSink::deliver(&h.sink, p) == SinkResult::REFUSED && h.sink.client(0).invalid == 1);
+  CHECK(h.offer(9, cp) == SinkResult::REFUSED && h.sink.counters().unregistered == 1);
+  CHECK(h.offer(1, cp) == SinkResult::REFUSED);  // The Gateway's own ID is never a Client.
+  // Registry IDs skip the Gateway ID.
+  CHECK(h.sink.client(0).id == 2 && h.sink.client(3).id == 5);
+}
+
+// ---------------------------------------------------------- provisioning
+static std::string hex(const uint8_t *b, size_t n) {
+  static const char *d = "0123456789abcdef"; std::string s;
+  for (size_t i = 0; i < n; ++i) { s += d[b[i] >> 4]; s += d[b[i] & 15]; }
+  return s;
+}
+// Synthetic, public test credential: a fixed private scalar, never for an installation.
+static std::string gatewayCsv(uint16_t clients, uint8_t ceiling = 32, bool bound = true, uint8_t role = 1,
+                              const char *floor = nullptr, int digestFlip = -1) {
+  using namespace adaptive_lora;
+  DeviceConfig c; c.role = DeviceRole::GATEWAY; c.networkId = 7; c.gatewayId = 1; c.nodeId = 1;
+  c.payloadCeiling = ceiling; c.workload = Workload::APPLICATION;
+  c.site.profile = regulatory::ProfileId::US_FCC_15_249;
+  c.site.revision = regulatory::find(c.site.profile)->revision;
+  c.site.antennaGainDdbi = regulatory::kMinAntennaGainDdbi; c.site.feederLossDdb = regulatory::kMaxFeederLossDdb;
+  uint8_t device[kConfigBlobSize];
+  if (!encodeConfig(c, device, sizeof(device))) std::abort();
+  std::vector<uint8_t> rec;
+  const char *magic = bound ? "AL08" : "AL07";
+  rec.insert(rec.end(), magic, magic + 4);
+  rec.push_back(role); rec.push_back(7); rec.push_back(0); rec.push_back(1); rec.push_back(0);
+  rec.push_back(1); rec.push_back(0); rec.push_back(uint8_t(clients));
+  for (int i = 0; i < 16; ++i) rec.push_back(uint8_t(0x30 + i));  // generation
+  for (int i = 0; i < 32; ++i) rec.push_back(uint8_t(i == 31 ? 7 : 0x11));  // valid P-256 scalar (test only)
+  for (uint16_t k = 0; k < clients; ++k) for (int i = 0; i < 16; ++i) rec.push_back(uint8_t(k * 17 + i + 1));
+  if (bound) {
+    uint8_t digest[32]; networkProfileDigest(c, digest);
+    if (digestFlip >= 0) digest[digestFlip] ^= 1;
+    rec.insert(rec.end(), digest, digest + 32);
+  }
+  std::string s = "key,type,encoding,value\r\nalora_v7cfg,namespace,,\r\ndevice,data,hex2bin," + hex(device, sizeof(device)) +
+      "\r\nalora_sec,namespace,,\r\nv7,data,hex2bin," + hex(rec.data(), rec.size()) + "\r\n";
+  if (floor) s += std::string("alora_ses,namespace,,\r\ngateway,data,hex2bin,") + floor + "\r\n";
+  return s;
+}
+static int entropy(void *, unsigned char *b, size_t n) { for (size_t i = 0; i < n; ++i) b[i] = uint8_t(i * 29 + 3); return 0; }
+
+static void provisioningTests() {
+  static GatewayBundle b;
+  std::string csv = gatewayCsv(4, 32, true, 1, "05000000");
+  CHECK(parseGatewayCsv(csv.data(), csv.size(), b) == nullptr);
+  CHECK(b.clients == 4 && b.hasFloor && b.floor == 5 && b.recordSize == gatewayRecordSize(4));
+  static adaptive_lora::SecureLink link;
+  BundleStorage storage(b);
+  const char *loaded = link.load(storage, b.config, entropy);
+  CHECK(loaded == nullptr && link.population() == 4 && link.profileBound());
+  csv = gatewayCsv(4, 31); CHECK(!strcmp(parseGatewayCsv(csv.data(), csv.size(), b), "gateway_payload_ceiling_must_be_32"));
+  csv = gatewayCsv(4, 32, false); CHECK(!strcmp(parseGatewayCsv(csv.data(), csv.size(), b), "gateway_requires_al08_credential"));
+  csv = gatewayCsv(4, 32, true, 2); CHECK(!strcmp(parseGatewayCsv(csv.data(), csv.size(), b), "credential_role_not_gateway"));
+  csv = gatewayCsv(4, 32, true, 1, nullptr, 0); CHECK(!strcmp(parseGatewayCsv(csv.data(), csv.size(), b), "security_profile_mismatch"));
+  csv = gatewayCsv(128); CHECK(parseGatewayCsv(csv.data(), csv.size(), b) == nullptr && b.clients == 128);
+  csv = gatewayCsv(4); csv.replace(csv.find("device,"), 7, "devicx,");
+  CHECK(parseGatewayCsv(csv.data(), csv.size(), b) != nullptr);
+  csv = gatewayCsv(4); csv.insert(csv.find("v7,"), "v7,data,hex2bin,00\r\n");
+  CHECK(parseGatewayCsv(csv.data(), csv.size(), b) != nullptr);
+  const char clientCsv[] = "key,type,encoding,value\nalora_v7cfg,namespace,,\ndevice,data,hex2bin,00\n";
+  CHECK(parseGatewayCsv(clientCsv, sizeof(clientCsv) - 1, b) != nullptr);
+}
+
+int main() {
+  codecContract();
+  outboxTests();
+  sinkTests();
+  provisioningTests();
+  std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
+  return failures ? 1 : 0;
+}
