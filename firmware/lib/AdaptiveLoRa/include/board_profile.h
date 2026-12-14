@@ -5,9 +5,12 @@
 
 // Board profile: every value that depends on the board and its RF variant.
 // The build environment selects the profile, and only the radio adapter and
-// configuration validation read it. Heltec WiFi LoRa 32 V3.4, 902-928 MHz
-// variant. The owner confirms the V3.2 wiring and pin map. Electrical
-// reference: Heltec V3.2 schematic and Arduino V3 variant.
+// configuration validation read it. Heltec WiFi LoRa 32 V3.4 HF variant,
+// 863-928 MHz (Heltec datasheet). The owner confirms the V3.2 wiring and pin
+// map. Electrical reference: Heltec V3.2 schematic and Arduino V3 variant.
+// LOCAL PATCH (owner decision, 2026-12-14): upstream c95ee94 limited the band
+// to 902 MHz; the owner opened it to 863 MHz for EU_868_SRD. Regional profiles
+// still bound every channel, power and duty value.
 namespace adaptive_lora::pins {
 constexpr int sck = 9;
 constexpr int miso = 11;
@@ -26,7 +29,7 @@ constexpr bool useRegulatorLdo = false;     // V3.2 populates the SX1262 DC-DC n
 constexpr float txCurrentLimitMa = 140.0f;  // SX1262 high-power PA OCP setting.
 // The RF variant's matching network covers this band. A channel fits it
 // with its whole bandwidth, so the centre keeps half a channel from each edge.
-constexpr uint32_t bandLowKhz = 902000;
+constexpr uint32_t bandLowKhz = 863000;
 constexpr uint32_t bandHighKhz = 928000;
 constexpr uint32_t halfChannelKhz = (uint32_t(phy::bandwidthKhz * 1000.0f) + 1999) / 2000;  // Rounded up.
 constexpr uint32_t minFrequencyKhz = bandLowKhz + halfChannelKhz;
