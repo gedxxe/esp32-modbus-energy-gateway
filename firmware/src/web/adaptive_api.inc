@@ -200,7 +200,7 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
       httpd_query_key_value(query, "after", value, sizeof(value)) == ESP_OK)
     after = strtoul(value, nullptr, 10);
   static adaptive::RecordPage page;
-  if (!adaptive::records(after, page)) return text(req, 503, "Storage owner busy");
+  if (!adaptive::records(after, page)) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   streamHeaders(req);
   char head[160];
   snprintf(head, sizeof(head), "{\"online\":%s,\"lastSequence\":%lu,\"consumed\":%lu,\"oldest\":%lu,\"records\":[",
@@ -244,7 +244,7 @@ esp_err_t adaptivePairing(httpd_req_t *req) {
   if (!authorized(req)) return ESP_OK;
   std::unique_ptr<adaptive::PairingReply> reply(
       adaptive::pairingRequest(adaptive::PairingAction::INVENTORY, 0, nullptr));
-  if (!reply) return text(req, 503, "Storage owner busy");
+  if (!reply) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   if (reply->error) return text(req, 503, reply->error);
   streamHeaders(req);
   if (sendRaw(req, "{\"profiles\":[") != ESP_OK) return ESP_FAIL;
@@ -311,7 +311,7 @@ esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonD
     return text(req, 400, "Client position required");
   std::unique_ptr<adaptive::PairingReply> reply(
       adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>()));
-  if (!reply) return text(req, 503, "Storage owner busy");
+  if (!reply) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   if (reply->error) return text(req, 400, reply->error);
   if (action == adaptive::PairingAction::DOWNLOAD) {
     char filename[64];

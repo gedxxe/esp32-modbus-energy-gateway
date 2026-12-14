@@ -596,11 +596,19 @@ void storageTask(void *) {
         }
         case JobType::PAIRING: {
           std::unique_ptr<PairingJob> request(job.pairing);
-          if (mono() >= request->deadline) break;
+          if (mono() >= request->deadline) {
+            Serial.println("[Pairing] request expired in the storage queue");
+            break;
+          }
+          const uint64_t pairingStart = mono();
           auto *reply = new (std::nothrow) PairingReply;
           if (!reply) break;
           reply->id = job.id;
           reply->error = pairingJob(*request, *reply);
+          if (request->action != PairingAction::INVENTORY)
+            Serial.printf("[Pairing] action=%u position=%u took=%lu ms result=%s\n", unsigned(request->action),
+                          unsigned(request->position), (unsigned long)(mono() - pairingStart),
+                          reply->error ? reply->error : "ok");
           xSemaphoreTake(provisionMutex, portMAX_DELAY);
           const bool sent = mono() < request->deadline && xQueueSend(pairingQ, &reply, 0) == pdTRUE;
           xSemaphoreGive(provisionMutex);
@@ -1024,7 +1032,12 @@ PairingReply *pairingRequest(PairingAction action, uint16_t position, const char
   // timed-out reply, including secrets, instead of serving it to a later request.
   if (!pairingQ) return nullptr;
   PairingReply *reply;
-  const uint64_t deadline = mono() + 1500;
+  // A Client file needs NVS reads, one software P-256 point multiplication
+  // (no ECC accelerator on the ESP32-S3) and a verified NVS write, and the
+  // storage owner may first finish an outbox write. 1.5 s was too short and
+  // the reply was dropped ("Storage owner busy"). Stay below the browser's
+  // 12 s request timeout and httpd's 8 s send timeout.
+  const uint64_t deadline = mono() + 7000;
   auto request = std::unique_ptr<PairingJob>(new (std::nothrow) PairingJob);
   if (request) {
     request->action = action;
@@ -1059,10 +1072,10 @@ bool records(uint32_t after, RecordPage &out) {
   job.type = JobType::READ;
   job.value = after;
   if (xQueueSend(storageQ, &job, 0) != pdTRUE) return false;
-  return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(1500)) == pdTRUE;
+  return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "de92d0f68a25d999083f7ef6c44ce8d09fa64b4e"; }
+const char *clientCommit() { return "7eecbac9c49e7fef1498b67a3c55c5b0e347a333"; }
 
 } // namespace adaptive
 } // namespace gw

@@ -25,7 +25,7 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "de92d0f68a25d999083f7ef6c44ce8d09fa64b4e"
+CLIENT_COMMIT = "7eecbac9c49e7fef1498b67a3c55c5b0e347a333"
 LEDGER_PATH = "firmware/include/airtime_ledger.h"
 LEDGER_SHA256 = "4b1e50b7c59399230eff4aa63c359114a5428e414f92f8dbecf9df1248617df6"
 LOCAL_FILES = {".gitattributes", "PROVENANCE.md", "provenance.json", "library.json"}
@@ -83,9 +83,16 @@ def compare_with_checkouts(upstream=None, client=None):
     adaptive = verify_adaptive()
     station = verify_station()
     verify_ledger((ROOT / LEDGER_PATH).read_bytes())
+    # Owner-approved local patches are listed in provenance.json with the hash
+    # of the upstream blob they replace; every other file must equal upstream.
+    patches = _manifest(ADAPTIVE, UPSTREAM_REPOSITORY, UPSTREAM_COMMIT)[0].get("local_patches", {})
     if upstream:
         for name in adaptive:
-            if _blob(upstream, UPSTREAM_COMMIT, name) != (ADAPTIVE / name).read_bytes():
+            blob = _blob(upstream, UPSTREAM_COMMIT, name)
+            if name in patches:
+                if hashlib.sha256(blob).hexdigest() != patches[name]["upstream_sha256"]:
+                    raise ValueError(f"AdaptiveLoRa/{name}: recorded upstream hash of the local patch is stale")
+            elif blob != (ADAPTIVE / name).read_bytes():
                 raise ValueError(f"AdaptiveLoRa/{name} differs from upstream {UPSTREAM_COMMIT[:7]}")
     if client:
         for name in adaptive:

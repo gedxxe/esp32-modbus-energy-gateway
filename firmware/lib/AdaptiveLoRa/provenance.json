@@ -3,7 +3,7 @@
   "commit": "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe",
   "files": {
     "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-    "include/board_profile.h": "e4a0ad24aebafce32dbf9d9667e70ed8b6532989614e7e9f3f25e3285c129e41",
+    "include/board_profile.h": "6239255c256cb4dfdac40584767d053dbb2f4ec5bc2b5363da08471cd075a6a6",
     "include/lora_airtime.h": "d73313c90fae6d9a44a69475de679aae78c5895f78ef452cd2013342a2f793fc",
     "include/project_config.h": "fe304a962f25571d7ae72bc7742e571ef9d29847fded4971c4127f66d2597147",
     "include/radio_config.h": "49c80b0241d0994f4c5ef4450f7b57ac3d8d610f50ebd4c3e9e71dce5a788d94",
@@ -44,5 +44,11 @@
     "src/common/radio/radio_transport.h": "db60ac54bbbef9461e575d34d103535f9df8803f04be0d39b4b7b0ca84dee065",
     "src/common/radio/sx1262_hardware.cpp": "b6f9a0858b7ac15d64edb467ce4fdc035ce5de9d8bb5d4dc0a2cbd6172fe4ca2",
     "src/common/radio/sx1262_hardware.h": "41be6a5f9da3b052075079351fd28d5349e7dcf7766e2214b26771b02a876b71"
+  },
+  "local_patches": {
+    "include/board_profile.h": {
+      "upstream_sha256": "e4a0ad24aebafce32dbf9d9667e70ed8b6532989614e7e9f3f25e3285c129e41",
+      "reason": "Owner decision 2026-12-14: Heltec V3.4 HF band opened from 902-928 MHz to 863-928 MHz (bandLowKhz 902000 -> 863000) so EU_868_SRD can be provisioned. Applied identically in the Gateway and the Client."
+    }
   }
 }

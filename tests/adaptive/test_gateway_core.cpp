@@ -11,6 +11,7 @@
 #include <vector>
 #include "adaptive/gateway_provisioning.h"
 #include "core/access_settings.h"
+#include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
 
@@ -319,6 +320,33 @@ static void provisioningTests() {
   CHECK(parseGatewayCsv(clientCsv, sizeof(clientCsv) - 1, b) != nullptr);
 }
 
+static void europeTests() {
+  using namespace adaptive_lora;
+  // Owner patch: the Heltec V3.4 HF band is 863-928 MHz.
+  CHECK(board::validFrequency(868100) && board::validFrequency(915000) && !board::validFrequency(862000));
+  gw::adaptive::PairingSettings eu;
+  eu.profile = regulatory::ProfileId::EU_868_SRD;
+  eu.frequency = 868100;
+  eu.power = 10;
+  eu.antenna = 30;
+  eu.feeder = 3;
+  eu.capacity = 2;
+  DeviceConfig c;
+  const char *error = gw::adaptive::wizardConfig(eu, c);
+  if (error) std::printf("EU_868_SRD 868.100 MHz refused: %s\n", error);
+  CHECK(error == nullptr);
+  eu.frequency = 867000;                                     // outside the EU_868_SRD channel
+  CHECK(gw::adaptive::wizardConfig(eu, c) != nullptr);
+  eu.frequency = 868100;
+  eu.power = 22;                                             // above the 16.1 dBm EIRP limit
+  CHECK(gw::adaptive::wizardConfig(eu, c) != nullptr);
+  gw::adaptive::PairingSettings us;                          // existing profiles unchanged
+  us.profile = regulatory::ProfileId::US_FCC_15_249;
+  us.frequency = 915000;
+  us.power = -9;
+  CHECK(gw::adaptive::wizardConfig(us, c) == nullptr);
+}
+
 static void accessTests() {
   namespace ac = gw::access;
   CHECK(!ac::valid("short") && !ac::valid("has space1") && !ac::valid(nullptr));
@@ -347,6 +375,7 @@ int main() {
   sinkTests();
   provisioningTests();
   accessTests();
+  europeTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }
