@@ -234,4 +234,3 @@ Gateway kini memakai Heltec WiFi LoRa 32 V3.4 (sama dengan Client). Build `helte
 - The vendored `board_profile.h` accepts 863-928 MHz (Heltec V3.4 HF variant, owner decision), recorded as a local patch in `firmware/lib/AdaptiveLoRa/provenance.json` and identical in the Client. `EU_868_SRD` (868.0-868.6 MHz, 16.1 dBm EIRP, 1 % per hour) can now be created in the wizard; both peers need firmware with this patch. `tools/check_vendor.py` checks the recorded upstream hash of every local patch and byte equality for all other files.
 - `US_FCC_15_247_FHSS` stays unavailable: the link transmits on one channel and has no hopping schedule.
 - Downloading a Client file failed after a reboot because the HTTP handler waited only 1.5 s for the storage owner (NVS reads, a software P-256 point multiplication and a verified NVS write). It now waits up to 7 s, and Serial prints `[Pairing] action=… took=… ms result=…` for every pairing action.
-
