@@ -71,7 +71,7 @@ jobs:
         run: python tools/security_audit.py --history
       - name: Current node package and LoRa wire compatibility (read-only)
         run: python tools/check_compatibility.py --node-platformio .peer/firmware/platformio.ini
-      - name: ESP32-C3 GPIO and wiring-diagram integrity
+      - name: Heltec V3.4 SX1262 GPIO and wiring-diagram integrity
         run: python tools/check_wiring.py
       - name: Standard PlatformIO folder and include resolution
         run: python tools/check_layout.py
@@ -85,6 +85,18 @@ jobs:
         run: python tools/test_peer_wire.py .peer-legacy
       - name: Native radio, scheduler and persistence regression
         run: python tools/test_native.py
+      - name: Vendored Adaptive-LoRa and Client contract hashes
+        run: python tools/check_vendor.py --self-test
+      - name: Check out Adaptive-LoRa c95ee94 and Client 6a9ad29 (read-only, full history)
+        run: |
+          git clone --filter=blob:none https://github.com/gedxxe/Adaptive-LoRa.git .peer-adaptive
+          git clone --filter=blob:none --branch LoraExperimentalv0.1.0 https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
+      - name: Adaptive Gateway core and Client-Gateway compatibility (both schedulers)
+        run: |
+          export ADAPTIVE_LORA_MBEDTLS_DIR="$RUNNER_TEMP/mbedtls"
+          git clone --depth 1 --branch mbedtls-3.6.6 https://github.com/Mbed-TLS/mbedtls.git "$ADAPTIVE_LORA_MBEDTLS_DIR"
+          python tools/test_adaptive_gateway.py
+          python tools/test_client_gateway_compatibility.py --client-repo .peer-client --upstream-repo .peer-adaptive
       - name: Build offline dashboard and run DOM tests
         working-directory: dashboard
         run: |
@@ -95,10 +107,13 @@ jobs:
         run: git diff --exit-code -- firmware/include/web/assets.h
       - name: Install pinned PlatformIO Core
         run: python -m pip install platformio==6.1.19
-      - name: Build reference ESP32-C3 firmware with pinned pioarduino
-        run: python -m platformio run --project-dir firmware -e esp32c3
+      - name: Build Heltec V3.4 wire-v1 and Adaptive FRESHNESS/ROTATION firmware
+        run: |
+          python -m platformio run --project-dir firmware -e heltec_v3
+          python -m platformio run --project-dir firmware -e heltec_v3_adaptive
+          python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
       - name: Generate first-provisioning filesystem image without uploading
-        run: python -m platformio run --project-dir firmware -e esp32c3 -t buildfs
+        run: python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
       - name: Verify flash layout, reserved sequence ledger and archive offsets
         run: python tools/check_flash_layout.py
       - name: Create and verify a source + safe flash-image release
@@ -108,7 +123,7 @@ jobs:
       - name: Publish audited gateway release as a workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: gateway-esp32c3-audit
+          name: gateway-heltec-v3-audit
           path: |
             release/*.zip
             release/manifest.json

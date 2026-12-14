@@ -11,7 +11,7 @@ sources=sorted((root/'firmware/src/core').glob('*.cpp'))+sorted((root/'firmware/
 cmd=['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-Ifirmware/include','-Ifirmware/include/app','-Ifirmware/include/core','-Ifirmware/include/storage','-Ifirmware/include/web','tests/native.cpp',*[str(p) for p in sources],'-o',str(binary)]
 if sanitize:
     # The quality gate must detect undefined C++ behavior (not only compile).
-    # Host-only instrumentation: never included in ESP32-C3 production firmware.
+    # Host-only instrumentation: never included in the Heltec V3.4 production firmware.
     cmd.extend(['-fsanitize=undefined', '-fno-sanitize-recover=all',
                 '-fno-omit-frame-pointer', '-g'])
 print('Compiling production core with native g++' +

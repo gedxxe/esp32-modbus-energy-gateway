@@ -1,72 +1,54 @@
 # ESP32 Modbus Energy — Gateway LoRa
 
-Firmware gateway **ESP32-C3 + SX1262** untuk menerima data power meter dari [firmware node ESP32-S3](https://github.com/gedxxe/esp32-modbus-energy).
+Firmware gateway untuk **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, SX1262 onboard, 902–928 MHz) yang menerima data power meter dan flow meter gas dari [firmware Client Energy Station](https://github.com/gedxxe/esp32-modbus-energy) yang berjalan di board Heltec yang sama.
 
-Repository ini saat ini menyediakan **access point Wi-Fi lokal dan dashboard**. Belum ada koneksi Wi-Fi STA, pengiriman ke PostgreSQL, atau integrasi ke website Midea. Heltec ESP32-S3 SX1262 V3 juga belum menjadi target build gateway ini.
+Gateway menyediakan **access point Wi-Fi dan dashboard lokal**. Gateway **tidak** terhubung sebagai Wi-Fi station, tidak mengunggah ke database dan tidak mengirim ke website Midea; record yang diterima disimpan di outbox durable lokal dan diekspor dari dashboard sebagai CSV.
 
-## Alur data
+## Dua stack radio, satu pemilik per image
 
-```text
-Power meter → RS485/Modbus → Node ESP32-S3 → SX1262 LoRa
-           → Gateway ESP32-C3 → Wi-Fi AP lokal → Browser
-```
+| Environment build | Protokol radio | Status |
+| --- | --- | --- |
+| `heltec_v3` (default) | Energy Station wire v1 (HMAC, POLL/TELEMETRY, checkpoint) | Perilaku gateway sebelumnya, dipindah dari ESP32-C3 ke Heltec V3.4 |
+| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, scheduler **FRESHNESS** | Branch eksperimen `LoraExperimentalv0.1.0`, cocok dengan Client `LoraExperimentalv0.1.0` |
+| `heltec_v3_adaptive_rotation` | Stack wire v7 yang sama, scheduler **ROTATION** | Build kontrol untuk perbandingan scheduler |
 
-Node membaca dan menghitung nilai kWh berdasarkan konfigurasi meter. Gateway memverifikasi paket LoRa, menangani session, mengirim ACK, menampilkan data terakhir, dan menyimpan checkpoint yang diminta ke LittleFS. **Gateway tidak mengalikan CT/PT lagi.**
+Gateway Adaptive mengautentikasi seluruh pertukaran Beacon/Request/Grant/DATA/ACK (AES-CCM, tanda tangan P-256, kredensial AL08 terikat profil), mendukung satu Client (point-to-point) atau hingga 128 Client terdaftar (point-to-multipoint), men-decode record aplikasi Client 17/25/29/32 byte dengan codec Client itu sendiri, dan hanya meng-ACK checkpoint daya atau record gas per jam setelah record ditulis dan dibaca ulang dari flash. Dashboard menampilkan Client yang terhubung, data yang diterima beserta waktu capture Client (WIB) dan umur penerimaan di gateway, serta gauge flow meter dengan geometri yang sama dengan firmware Client.
 
-[Diagram topologi](docs/assets/ptmp-topology.svg) · [Protokol radio](docs/NODE_COMPATIBILITY.md) · [Arsitektur firmware](docs/ARCHITECTURE.md)
+[Catatan engineering Adaptive](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md)
 
-## Build
+## Build dan uji
 
-Buka folder **`firmware/`** melalui VS Code dengan PlatformIO, bukan folder root repository.
-
-| Parameter | Firmware saat ini |
-| --- | --- |
-| Board | `esp32-c3-devkitm-1` (ESP32-C3, flash 4 MB) |
-| Radio | SX1262 / Ra-01SH V1.1 |
-| Platform | pioarduino `55.03.311` |
-| RadioLib / ArduinoJson | `7.8.1` / `7.3.1` |
-| Protokol LoRa | Energy Station v1 |
-| PHY default | 915 MHz, BW125, SF7, CR4/5, preamble 8, sync 0x12, TX 14 dBm |
-| Inventori | Maksimal 16 entri node; bukan jaminan kapasitas RF |
-
-Dari root repository:
+Buka folder **`firmware/`** di VS Code dengan PlatformIO. Jalankan satu build PlatformIO dalam satu waktu. Perintah terminal komputer dari root repository:
 
 ```powershell
-python -m platformio run --project-dir firmware -e esp32c3
-python tools/test_native.py
-python tools/check_compatibility.py
+cd dashboard; npm ci; npm run build; npm test; cd ..
+python -m platformio run --project-dir firmware -e heltec_v3
+python -m platformio run --project-dir firmware -e heltec_v3_adaptive
+python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
+python tools/check_vendor.py --self-test
 ```
 
-Source dashboard berada di folder `dashboard/`. Jika UI diubah, buat ulang aset yang disematkan ke firmware **sebelum** build:
+Uji native butuh g++ 9+ POSIX (WSL di Windows) dan source Mbed TLS 3.6.6:
 
-```powershell
-cd dashboard
-npm ci
-npm run build
-npm test
+```bash
+python3 tools/test_adaptive_gateway.py --mbedtls <mbedtls-3.6.6>
+python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-energy> \
+    --upstream-repo <Adaptive-LoRa> --mbedtls <mbedtls-3.6.6>
 ```
 
-Lihat [panduan PlatformIO](docs/PLATFORMIO_VSCODE.md) dan [pengaturan gateway](docs/COMMISSIONING.md) untuk proses upload dan konfigurasi awal.
+## Cara pakai Gateway Adaptive
 
-## Cara penggunaan
+1. Buat kredensial Gateway dan Client yang cocok dengan `tools/secure_provision.py` upstream (schema 3, AL08, workload `application`, payload ceiling 32, frekuensi/daya/profil regional yang sudah ditinjau).
+2. Flash `heltec_v3_adaptive`, hubungkan ke AP gateway (password dan kode akses tercetak di Serial Monitor 115200 baud), buka **Provisioning**, tempel `gateway-<id>.csv`, pilih **Verifikasi dan simpan**, lalu **Reboot gateway**.
+3. Pasang `client-<id>.csv` melalui dashboard Client dan pilih stack Adaptive-LoRa di sana; reboot Client.
+4. Pantau **Client terhubung** dan **Data diterima**. Ekspor dengan **Unduh CSV** lalu tandai record sebagai terekspor agar slot outbox bisa dipakai ulang.
 
-1. Hubungkan laptop atau HP ke Wi-Fi AP gateway. Password dan kode akses tampil di Serial Monitor (115200 baud) saat boot.
-2. Tambahkan setiap node dengan Network ID, Node ID, dan kunci 32-byte yang cocok. Samakan parameter radio dengan node, lalu aktifkan gateway.
-3. Pastikan session node sudah terkonfirmasi. **Request live** meminta pengukuran terakhir yang tersedia pada node, bukan memicu pembacaan Modbus baru.
-4. Gunakan **Request checkpoint** untuk meminta arsip tanggal tertentu. ACK berarti paket diterima, **bukan** bukti penulisan flash berhasil.
+## Batasan penting
 
-Nilai kWh valid terakhir tetap dapat terlihat ketika paket berikutnya tidak valid atau belum diterima. Periksa umur datanya; data hilang bukan berarti nol.
+- Satu kanal LoRa half-duplex bersama. Scheduler mengoordinasikan Client yang terdengar, tetapi itu bukan bukti kapasitas fisik; performa RF multi-Client belum diukur.
+- Record durable baru di-ACK pada giliran berikutnya (ditolak sampai terverifikasi, lalu DUPLICATE). Percobaan pertama memang dilaporkan ke Client sebagai MISSING.
+- Outbox menampung 2048 record durable. Record yang belum diekspor tidak ditimpa; record durable baru ditolak sampai Anda mengekspor, dan Client tetap menyimpannya.
+- Default 915 MHz adalah setelan software, **bukan** izin memancar di lokasi instalasi.
+- Build firmware dan simulasi host hanya bukti software. Lihat [catatan engineering](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) untuk prosedur commissioning di bench.
 
-## Batas sistem
-
-- Semua node berbagi satu kanal LoRa half-duplex. CAD dan random backoff mengurangi risiko collision tertentu, tetapi tidak menjamin bebas collision.
-- Gateway memakai pembatasan TX airtime 1% per boot. Jumlah node dan interval pengiriman yang rapat dapat menyebabkan antrean ACK.
-- Penyimpanan lokal maksimal **64 record checkpoint per gateway**, tanpa penghapusan otomatis.
-- Ledger sequence POLL maksimal **64 identitas node/session**. Jika penuh atau rusak, POLL ditolak. Jangan menghapus ledger untuk melewati perlindungan replay.
-- Saat update aplikasi, partisi `gw_nvs` dan arsip harus tetap utuh. **Jangan jalankan `uploadfs` pada perangkat yang memiliki arsip penting.**
-- HMAC digunakan untuk autentikasi, bukan enkripsi. Dashboard HTTP lokal tidak ditujukan untuk akses Internet publik.
-- Frekuensi 915 MHz adalah default firmware, bukan izin penggunaan frekuensi di lokasi pemasangan.
-
-CI saat ini menguji build gateway serta revisi client yang dipin. Hasil tersebut bukan bukti kompatibilitas dengan semua commit client terbaru atau performa radio di pabrik. Lihat [status pengembangan](WORK_STATUS.md), [pengujian](docs/VERIFICATION.md), [mekanisme LoRa](docs/COLLISION_CONTROL.md), dan [referensi RF](docs/RF_COMPLIANCE_ID.md).
-
-[English README](README.md) · [Lisensi](LICENSE)
+[README English](README.md) · [Lisensi](LICENSE)

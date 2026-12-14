@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+// Heltec V3.4 Adaptive-LoRa Gateway runtime (GATEWAY_STACK_ADAPTIVE builds).
+//
+// Ownership:
+//  * radio worker (core 1, priority 5): SX1262/SPI/DIO1, SecureLink,
+//    MulticlientLink with the FRESHNESS or ROTATION scheduler, the application
+//    sink and the alora_ses Gateway session number (written once per session,
+//    verified, before the first Beacon of that session).
+//  * storage owner (core 0, priority 2): LittleFS outbox writes/reads, the
+//    consumed cursor and credential provisioning writes to the alora_nvs
+//    partition with readback.
+//  * HTTP server task: copies published snapshots and enqueues bounded
+//    commands. It never touches the radio or flash.
+#include <stddef.h>
+#include <stdint.h>
+#include "adaptive/outbox.h"
+#include "adaptive/station_sink.h"
+
+namespace gw { namespace adaptive {
+
+// Operator-facing state of the radio worker.
+enum class State : uint8_t {
+  STARTING, NO_VALID_CREDENTIALS, RADIO_INITIALIZING, RADIO_RECOVERY, WAITING_FOR_AIRTIME,
+  BEACONING_NO_CLIENT_YET, ONLINE, STALE
+};
+const char *stateName(State s);
+
+struct LinkCounters {
+  uint32_t frame = 0, session = 0, rxPackets = 0, authenticated = 0, data = 0, accepted = 0, refused = 0,
+           duplicates = 0, retries = 0, authDrops = 0, cryptoLate = 0, radioErrors = 0, airtimeDeferrals = 0,
+           recordDuplicates = 0, worstSinkUs = 0, worstCryptoTxUs = 0, worstCryptoRxUs = 0, retunes = 0,
+           logDropped = 0;
+  uint16_t unreachable = 0, firstUnreachable = 0;
+  uint8_t lastDataSf = 0;
+  bool airtimeWaiting = false, bitmapSeen = false;
+  uint32_t bitmapFrame = 0;
+  uint8_t bitmapAccepted = 0, bitmapRound = 0;
+};
+
+struct StorageStatus {
+  bool mounted = false, online = false;
+  char error[40] = {};
+  uint32_t capacity = 0, stored = 0, unconsumed = 0, lastSequence = 0, consumed = 0, corrupt = 0, ioErrors = 0;
+  uint32_t writes = 0, writeFailures = 0, worstWriteUs = 0, stackMin = 0;
+  uint32_t fsUsed = 0, fsTotal = 0;
+};
+
+// Regional airtime budget of the Gateway (RadioDriver's AirtimeAccountant).
+// A duty-limited profile charges the whole window at every boot, so the
+// Gateway stays silent until bootChargeClearsUs (upstream conservative restart).
+struct AirtimeStatus {
+  bool limited = false;
+  uint64_t availableUs = 0, usedUs = 0, limitUs = 0, windowUs = 0, bootChargeClearsUs = 0, txUs = 0;
+  uint32_t transmissions = 0, refused = 0, framesDeferred = 0;
+};
+
+struct GatewayStatus {
+  bool runtimeStarted = false, configured = false, profileBound = false, rebootRequired = false;
+  State state = State::STARTING;
+  char error[48] = {};
+  int16_t radioCode = 0;
+  uint32_t radioRestarts = 0, radioInitAttempts = 0;
+  uint16_t network = 0, gateway = 0, population = 0;
+  uint32_t generationTag = 0;
+  uint32_t frequencyKhz = 0;
+  int8_t txPowerDbm = 0;
+  uint8_t payloadCeiling = 0;
+  char region[32] = {};
+  char scheduler[12] = {};
+  LinkCounters link{};
+  SinkCounters sink{};
+  uint32_t pendingWrites = 0;
+  StorageStatus storage{};
+  uint64_t uptimeUs = 0;
+  uint32_t freeInternal = 0, largestInternal = 0, minimumInternal = 0, radioStackMin = 0;
+  AirtimeStatus airtime{};
+  char resetReason[20] = {};
+  uint32_t bootCount = 0;   // Since power-on (RTC no-init memory); 1 after a cold start.
+  bool psram = false;       // Always false on the Heltec V3.4 (ESP32-S3FN8 has no PSRAM).
+};
+
+struct CommandResult {
+  uint32_t id = 0;
+  bool done = false, ok = false;
+  char message[96] = {};
+};
+
+constexpr size_t kRecordPage = 16;
+struct RecordPage {
+  bool ok = false;
+  uint32_t lastSequence = 0, consumed = 0, oldest = 0;
+  size_t count = 0;
+  StoredRecord records[kRecordPage];
+};
+
+// Starts the storage owner and the radio worker. Call after Wi-Fi is up so the
+// hardware RNG has RF entropy (esp_fill_random).
+bool start();
+bool status(GatewayStatus &out);
+// Copies one registry position under the snapshot lock.
+bool client(uint16_t position, ClientState &out);
+// Copies the CSV (bounded) and queues verification + NVS write. Returns the id.
+uint32_t provision(const char *csv, size_t size, const char *&error);
+uint32_t consume(uint32_t upTo, const char *&error);
+bool lastResult(CommandResult &out);
+// Records with sequence > after, oldest first, at most kRecordPage.
+bool records(uint32_t after, RecordPage &out);
+const char *upstreamCommit();
+const char *clientCommit();
+
+}} // namespace gw::adaptive

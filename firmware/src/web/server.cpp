@@ -5,12 +5,21 @@
 #include <esp_http_server.h>
 #include <ArduinoJson.h>
 #include <esp_system.h>
+#if defined(GATEWAY_STACK_ADAPTIVE)
+#include <cmath>
+#include <esp_timer.h>
+#include "adaptive/gateway_provisioning.h"
+#include "adaptive/runtime.h"
+#include "board/reference.h"
+#endif
 namespace gw {
 namespace {
 httpd_handle_t server = nullptr;
 char accessCode[33]{};
 uint32_t commandId = 0;
+#if !defined(GATEWAY_STACK_ADAPTIVE)
 View view;
+#endif
 bool webReady = false;
 esp_err_t text(httpd_req_t *req, int status, const char *body) {
   httpd_resp_set_status(req, status == 401   ? "401 Unauthorized"
@@ -59,6 +68,7 @@ esp_err_t index(httpd_req_t *req) {
       "'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   return httpd_resp_send(req, reinterpret_cast<const char *>(DashboardGzip), DashboardSize);
 }
+#if !defined(GATEWAY_STACK_ADAPTIVE)
 esp_err_t status(httpd_req_t *req) {
   if (!authorized(req))
     return ESP_OK;
@@ -359,6 +369,7 @@ esp_err_t command(httpd_req_t *req) {
   r["state"] = "queued";
   return json(req, r, 202);
 }
+#endif
 esp_err_t logs(httpd_req_t *req) {
   if (!authorized(req))
     return ESP_OK;
@@ -367,6 +378,7 @@ esp_err_t logs(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, s.c_str(), s.length());
 }
+#if !defined(GATEWAY_STACK_ADAPTIVE)
 esp_err_t archiveList(httpd_req_t *req) {
   if (!authorized(req))
     return ESP_OK;
@@ -447,6 +459,9 @@ esp_err_t archiveRecord(httpd_req_t *req) {
   }
   return json(req, d);
 }
+#else
+#include "adaptive_api.inc"
+#endif
 } // namespace
 void startWeb() {
   // Enable RF entropy before generating boot commissioning credentials.
@@ -486,12 +501,20 @@ void startWeb() {
     Serial.println("OUTPUT: HTTP startup failed");
     return;
   }
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  httpd_uri_t routes[] = {{"/", HTTP_GET, index, nullptr},
+                          {"/api/status", HTTP_GET, adaptiveStatus, nullptr},
+                          {"/api/command", HTTP_POST, adaptiveCommand, nullptr},
+                          {"/api/logs", HTTP_GET, logs, nullptr},
+                          {"/api/records", HTTP_GET, adaptiveRecords, nullptr}};
+#else
   httpd_uri_t routes[] = {{"/", HTTP_GET, index, nullptr},
                           {"/api/status", HTTP_GET, status, nullptr},
                           {"/api/command", HTTP_POST, command, nullptr},
                           {"/api/logs", HTTP_GET, logs, nullptr},
                           {"/api/archives", HTTP_GET, archiveList, nullptr},
                           {"/api/archive", HTTP_GET, archiveRecord, nullptr}};
+#endif
   for (auto &route : routes)
     httpd_register_uri_handler(server, &route);
   webReady = true;
@@ -507,6 +530,9 @@ void serviceWeb() {
         Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help. Configure using "
                        "authorized local dashboard buttons.");
       else if (!strcmp(line, "status")) {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+        adaptiveSerialStatus();
+#else
         StatusSummary v;
         if (snapshotSummary(v))
           Serial.printf("OUTPUT: phase=%s initialized=%d driver=%d accepted=%lu auth=%lu "
@@ -514,6 +540,7 @@ void serviceWeb() {
                         v.phase, v.initialized, v.radioCode, (unsigned long)v.counters.accepted,
                         (unsigned long)v.counters.auth, (unsigned long)v.counters.replay,
                         unsigned(v.archiveCount));
+#endif
       }
       used = 0;
     } else if (used < 31)

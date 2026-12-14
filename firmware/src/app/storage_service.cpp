@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#if !defined(GATEWAY_STACK_ADAPTIVE)  // Energy Station wire v1 gateway only.
 #include "internal.h"
 #include "storage/sequences.h"
 #include <Preferences.h>
@@ -176,3 +177,4 @@ void storageTask(void *) {
   }
 }
 } // namespace gw
+#endif

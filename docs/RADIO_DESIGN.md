@@ -1,6 +1,6 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![C3](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
+![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
 # Radio architecture and refresh scheduling
@@ -17,7 +17,7 @@ This document describes the current LoRa application protocol and the gateway sc
 Power meter -- Modbus RTU / RS485 --> ESP32-S3 node
           --> validation and PT/CT scaling
           --> authenticated TELEMETRY over SX1262 LoRa
-          --> ESP32-C3 gateway (HMAC, replay checks, receiver)
+          --> Heltec V3.4 gateway (HMAC, replay checks, receiver)
           --> last-valid snapshot / checkpoint archive
           --> local HTTP API
           --> Midea Engineering dashboard
@@ -53,7 +53,7 @@ Software tests prove codec and scheduling behavior under modeled inputs. They do
 
 ## Nonblocking CAD for gateway-initiated POLLs
 
-The current C3 gateway also performs SX1262 Channel Activity Detection before a discretionary POLL transmission. It uses the pinned RadioLib 7.8.1 interrupt-driven API rather than a blocking scan, and defers a POLL when LoRa activity is detected using a bounded randomized contention window. A deferred frame retains the same sequence number already reserved durably in the gateway; the system cannot accidentally allocate a second sequence for the same request. ACKs bypass CAD to keep response latency low, while remaining subject to the gateway's transmit airtime budget. Channel-busy, channel-clear, deferral and error counters are available in the status API. This addresses one avoidable source of downlink interference but **does not protect against hidden nodes or simultaneous node uplinks**. Full state-machine and acceptance details: [Collision control](COLLISION_CONTROL.md).
+The wire-v1 gateway also performs SX1262 Channel Activity Detection before a discretionary POLL transmission. It uses the pinned RadioLib 7.8.1 interrupt-driven API rather than a blocking scan, and defers a POLL when LoRa activity is detected using a bounded randomized contention window. A deferred frame retains the same sequence number already reserved durably in the gateway; the system cannot accidentally allocate a second sequence for the same request. ACKs bypass CAD to keep response latency low, while remaining subject to the gateway's transmit airtime budget. Channel-busy, channel-clear, deferral and error counters are available in the status API. This addresses one avoidable source of downlink interference but **does not protect against hidden nodes or simultaneous node uplinks**. Full state-machine and acceptance details: [Collision control](COLLISION_CONTROL.md).
 
 ![Request / radio channel access sequence](assets/poll-sequence.svg)
 

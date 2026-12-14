@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adaptive-LoRa Gateway HTTP API. Included by server.cpp inside gw::{anon}.
+// Handlers copy published snapshots and enqueue bounded commands only. Large
+// responses are streamed one Client or record at a time in small chunks.
+
+constexpr size_t kChunk = 2048;
+
+void setNumber(JsonObject o, const char *key, double value) {
+  if (std::isfinite(value)) o[key] = value;
+  else o[key] = nullptr;  // A missing measurement is never a numeric zero.
+}
+uint64_t ageMs(uint64_t nowUs, uint64_t atUs) { return nowUs >= atUs ? (nowUs - atUs) / 1000 : 0; }
+
+esp_err_t sendDoc(httpd_req_t *req, JsonDocument &doc, bool comma) {
+  static char buffer[kChunk];  // httpd runs one handler at a time (single server task).
+  size_t n = 0;
+  if (comma) buffer[n++] = ',';
+  const size_t written = serializeJson(doc, buffer + n, sizeof(buffer) - n);
+  if (!written || written >= sizeof(buffer) - n) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, buffer, n + written);
+}
+esp_err_t sendRaw(httpd_req_t *req, const char *text) { return httpd_resp_send_chunk(req, text, strlen(text)); }
+void streamHeaders(httpd_req_t *req) {
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+}
+
+const char *kindName(uint8_t kind) {
+  switch (kind) {
+    case fort::lora_app::POWER_CHECKPOINT: return "power_checkpoint";
+    case fort::lora_app::POWER_TELEMETRY: return "power_telemetry";
+    case fort::lora_app::GAS_HOURLY: return "gas_hourly";
+  }
+  return "none";
+}
+void profileFields(JsonObject o, uint8_t profile) {
+  o["profile"] = profile;
+  if (profile == fort::lora_app::GAS_PROFILE) { o["profileKey"] = "gas-turbine"; o["profileName"] = "Gas flow meter"; }
+  else if (fort::profiles::valid(profile)) {
+    o["profileKey"] = fort::profiles::get(profile).key;
+    o["profileName"] = fort::profiles::get(profile).name;
+  }
+}
+
+void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c, uint64_t nowUs) {
+  o["position"] = position;
+  o["id"] = c.id;
+  o["contact"] = c.contact;
+  if (c.contact) {
+    o["contactAgeMs"] = ageMs(nowUs, c.contactUs);
+    if (c.metrics) { setNumber(o, "rssi", c.rssi); setNumber(o, "snr", c.snr); }
+  }
+  if (c.dataSf) o["dataSf"] = c.dataSf;
+  if (c.offers) o["dataAgeMs"] = ageMs(nowUs, c.dataUs);
+  o["lastKind"] = kindName(c.lastKind);
+  o["lastReason"] = adaptive::sinkReasonName(c.lastReason);
+  JsonObject n = o["counts"].to<JsonObject>();
+  n["offers"] = c.offers; n["acknowledged"] = c.acknowledged; n["refused"] = c.refused;
+  n["durableStored"] = c.durableStored; n["duplicates"] = c.duplicates; n["conflicts"] = c.conflicts;
+  n["invalid"] = c.invalid; n["telemetry"] = c.telemetry; n["stale"] = c.stale;
+  if (c.hasTelemetry) {
+    JsonObject t = o["telemetry"].to<JsonObject>();
+    profileFields(t, c.live.profile);
+    t["boot"] = c.live.key; t["sequence"] = c.live.sequence; t["captured"] = c.live.captured;
+    setNumber(t, "energyKwh", c.live.energy);
+    if (c.live.currentPresent) setNumber(t, "currentA", c.live.current);
+    else t["currentA"] = nullptr;
+    t["ageMs"] = ageMs(nowUs, c.live.receivedUs);
+  }
+  if (c.hasCheckpoint) {
+    JsonObject k = o["checkpoint"].to<JsonObject>();
+    profileFields(k, c.checkpoint.profile);
+    k["day"] = c.checkpoint.day; k["index"] = c.checkpoint.index;
+    k["target"] = fort::captureTarget(c.checkpoint.day, c.checkpoint.index);
+    k["started"] = c.checkpoint.started; k["captured"] = c.checkpoint.captured;
+    setNumber(k, "energyKwh", c.checkpoint.energy);
+    k["ageMs"] = ageMs(nowUs, c.checkpoint.receivedUs);
+  }
+  if (c.hasGas) {
+    JsonObject g = o["gas"].to<JsonObject>();
+    g["day"] = c.gas.day; g["hour"] = c.gas.hour; g["hourStart"] = fort::flow_meter::hourAt(c.gas.day, c.gas.hour);
+    g["started"] = c.gas.started; g["captured"] = c.gas.captured;
+    setNumber(g, "totalNm3", c.gas.total); setNumber(g, "temperatureC", c.gas.temperature);
+    setNumber(g, "pressureKpa", c.gas.pressure); setNumber(g, "actualM3h", c.gas.actual);
+    setNumber(g, "standardNm3h", c.gas.standard);
+    g["ageMs"] = ageMs(nowUs, c.gas.receivedUs);
+  }
+}
+
+esp_err_t adaptiveStatus(httpd_req_t *req) {
+  if (!authorized(req)) return ESP_OK;
+  static adaptive::GatewayStatus s;  // Large; the single httpd task owns it.
+  if (!adaptive::status(s)) return text(req, 503, "Gateway starting");
+  adaptive::CommandResult r;
+  adaptive::lastResult(r);
+  const uint64_t now = uint64_t(esp_timer_get_time());
+  streamHeaders(req);
+  JsonDocument d;
+  d["stack"] = "adaptive";
+  d["board"] = board::name;
+  d["firmware"] = "0.4.0-adaptive.1";
+  d["adaptiveLoRa"] = adaptive_lora::kFirmwareVersion;
+  d["upstreamCommit"] = adaptive::upstreamCommit();
+  d["clientCommit"] = adaptive::clientCommit();
+  d["wire"] = adaptive_lora::multiclient::kWireVersion;
+  d["schedule"] = adaptive_lora::multiclient::kScheduleVersion;
+  d["scheduler"] = s.scheduler;
+  d["state"] = adaptive::stateName(s.state);
+  d["error"] = s.error;
+  d["radioCode"] = s.radioCode;
+  d["radioRestarts"] = s.radioRestarts;
+  d["radioInitAttempts"] = s.radioInitAttempts;
+  d["rebootRequired"] = s.rebootRequired;
+  d["uptimeMs"] = now / 1000;
+  d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
+  JsonObject c = d["config"].to<JsonObject>();
+  c["configured"] = s.configured; c["profileBound"] = s.profileBound; c["network"] = s.network;
+  c["gateway"] = s.gateway; c["population"] = s.population;
+  char tag[9];
+  snprintf(tag, sizeof(tag), "%08lx", (unsigned long)s.generationTag);
+  c["generation"] = s.configured ? tag : "";
+  c["frequencyKhz"] = s.frequencyKhz; c["txPowerDbm"] = s.txPowerDbm; c["payloadCeiling"] = s.payloadCeiling;
+  c["region"] = s.region;
+  c["bandwidthKhz"] = adaptive_lora::phy::bandwidthKhz; c["controlSf"] = adaptive_lora::multiclient::kControlSf;
+  c["syncWord"] = adaptive_lora::phy::privateSyncWord; c["preamble"] = adaptive_lora::phy::preambleSymbols;
+  c["dataSfMin"] = adaptive_lora::phy::dataSf; c["dataSfMax"] = adaptive_lora::phy::maxDataSf;
+  c["codingRate"] = adaptive_lora::phy::codingRateDenominator;
+  JsonObject l = d["link"].to<JsonObject>();
+  const auto &k = s.link;
+  l["frame"] = k.frame; l["session"] = k.session; l["rxPackets"] = k.rxPackets; l["authenticated"] = k.authenticated;
+  l["data"] = k.data; l["applicationAccepted"] = k.accepted; l["applicationRefused"] = k.refused;
+  l["duplicates"] = k.duplicates; l["retries"] = k.retries; l["authDrops"] = k.authDrops; l["cryptoLate"] = k.cryptoLate;
+  l["radioErrors"] = k.radioErrors; l["airtimeDeferrals"] = k.airtimeDeferrals; l["airtimeWaiting"] = k.airtimeWaiting;
+  l["recordDuplicates"] = k.recordDuplicates; l["worstSinkUs"] = k.worstSinkUs; l["worstCryptoTxUs"] = k.worstCryptoTxUs;
+  l["worstCryptoRxUs"] = k.worstCryptoRxUs; l["retunes"] = k.retunes; l["unreachable"] = k.unreachable;
+  l["firstUnreachable"] = k.firstUnreachable; l["lastDataSf"] = k.lastDataSf; l["logDropped"] = k.logDropped;
+  if (k.bitmapSeen) { l["bitmapFrame"] = k.bitmapFrame; l["bitmapAccepted"] = k.bitmapAccepted; l["bitmapRound"] = k.bitmapRound; }
+  JsonObject a = d["sink"].to<JsonObject>();
+  const auto &q = s.sink;
+  a["offers"] = q.offers; a["acknowledged"] = q.acknowledged; a["refused"] = q.refused; a["queued"] = q.queued;
+  a["durableStored"] = q.durableStored; a["durableDuplicates"] = q.durableDuplicates; a["conflicts"] = q.conflicts;
+  a["invalid"] = q.invalid; a["queueFull"] = q.queueFull; a["indexBusy"] = q.indexBusy; a["storeFailed"] = q.storeFailed;
+  a["telemetry"] = q.telemetry; a["unregistered"] = q.unregistered; a["pendingExpired"] = q.pendingExpired; a["pendingWrites"] = s.pendingWrites;
+  JsonObject o = d["storage"].to<JsonObject>();
+  const auto &st = s.storage;
+  o["mounted"] = st.mounted; o["online"] = st.online; o["error"] = st.error; o["capacity"] = st.capacity;
+  o["stored"] = st.stored; o["unconsumed"] = st.unconsumed; o["lastSequence"] = st.lastSequence;
+  o["consumed"] = st.consumed; o["corrupt"] = st.corrupt; o["ioErrors"] = st.ioErrors; o["writes"] = st.writes;
+  o["writeFailures"] = st.writeFailures; o["worstWriteUs"] = st.worstWriteUs; o["fsUsed"] = st.fsUsed;
+  o["fsTotal"] = st.fsTotal; o["stackMin"] = st.stackMin;
+  JsonObject m = d["resources"].to<JsonObject>();
+  m["freeInternal"] = s.freeInternal; m["largestInternal"] = s.largestInternal; m["minimumInternal"] = s.minimumInternal;
+  m["radioStackMin"] = s.radioStackMin; m["httpStackMin"] = uxTaskGetStackHighWaterMark(nullptr);
+  m["psram"] = s.psram; m["resetReason"] = s.resetReason; m["bootCount"] = s.bootCount;
+  JsonObject air = d["airtime"].to<JsonObject>();
+  air["limited"] = s.airtime.limited;
+  if (s.airtime.limited) {
+    air["windowS"] = s.airtime.windowUs / 1000000ULL;
+    air["limitMs"] = s.airtime.limitUs / 1000ULL;
+    air["usedMs"] = s.airtime.usedUs / 1000ULL;
+    air["availableMs"] = s.airtime.availableUs / 1000ULL;
+    air["bootChargeClearsInMs"] = s.airtime.bootChargeClearsUs > now ? (s.airtime.bootChargeClearsUs - now) / 1000ULL : 0;
+  }
+  air["txMs"] = s.airtime.txUs / 1000ULL; air["transmissions"] = s.airtime.transmissions;
+  air["refused"] = s.airtime.refused; air["framesDeferred"] = s.airtime.framesDeferred;
+  JsonObject res = d["result"].to<JsonObject>();
+  res["id"] = r.id; res["done"] = r.done; res["ok"] = r.ok; res["message"] = r.message;
+  // Stream: the object without its closing brace, then each Client.
+  String head;
+  serializeJson(d, head);
+  head.remove(head.length() - 1);
+  head += ",\"clients\":[";
+  if (httpd_resp_send_chunk(req, head.c_str(), head.length()) != ESP_OK) return ESP_FAIL;
+  head = String();
+  adaptive::ClientState client;
+  for (uint16_t i = 0; i < s.population && i < adaptive::kRegistryLimit; ++i) {
+    if (!adaptive::client(i, client)) break;
+    JsonDocument one;
+    clientJson(one.to<JsonObject>(), i, client, now);
+    if (sendDoc(req, one, i != 0) != ESP_OK) return ESP_FAIL;
+  }
+  if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+esp_err_t adaptiveRecords(httpd_req_t *req) {
+  if (!authorized(req)) return ESP_OK;
+  char query[48]{}, value[16]{};
+  uint32_t after = 0;
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+      httpd_query_key_value(query, "after", value, sizeof(value)) == ESP_OK)
+    after = strtoul(value, nullptr, 10);
+  static adaptive::RecordPage page;
+  if (!adaptive::records(after, page)) return text(req, 503, "Storage owner busy");
+  streamHeaders(req);
+  char head[160];
+  snprintf(head, sizeof(head), "{\"online\":%s,\"lastSequence\":%lu,\"consumed\":%lu,\"oldest\":%lu,\"records\":[",
+           page.ok ? "true" : "false", (unsigned long)page.lastSequence, (unsigned long)page.consumed,
+           (unsigned long)page.oldest);
+  if (sendRaw(req, head) != ESP_OK) return ESP_FAIL;
+  for (size_t i = 0; i < page.count; ++i) {
+    const auto &r = page.records[i];
+    JsonDocument one;
+    JsonObject o = one.to<JsonObject>();
+    o["sequence"] = r.sequence; o["client"] = r.client; o["session"] = r.session; o["uptimeS"] = r.uptimeS;
+    char hex[2 * adaptive::kRecordBytes + 1];
+    for (size_t b = 0; b < r.length; ++b) snprintf(hex + 2 * b, 3, "%02x", r.bytes[b]);
+    hex[2 * r.length] = 0;
+    o["bytes"] = hex;
+    fort::lora_app::Record app;
+    if (fort::lora_app::decode(r.bytes, r.length, app)) {
+      o["kind"] = kindName(app.kind);
+      o["day"] = app.key; o["index"] = app.index; o["started"] = app.started; o["captured"] = app.captured;
+      if (app.kind == fort::lora_app::GAS_HOURLY) {
+        o["hourStart"] = fort::flow_meter::hourAt(app.key, app.index);
+        setNumber(o, "totalNm3", app.gas.total); setNumber(o, "temperatureC", app.gas.temperature);
+        setNumber(o, "pressureKpa", app.gas.pressure); setNumber(o, "actualM3h", app.gas.actual);
+        setNumber(o, "standardNm3h", app.gas.standard);
+      } else {
+        profileFields(o, app.profile);
+        o["target"] = fort::captureTarget(app.key, app.index);
+        setNumber(o, "energyKwh", app.energy);
+      }
+    } else o["kind"] = "undecodable";
+    if (sendDoc(req, one, i != 0) != ESP_OK) return ESP_FAIL;
+  }
+  if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+void restartLater(void *) { esp_restart(); }
+
+esp_err_t adaptiveCommand(httpd_req_t *req) {
+  if (!authorized(req)) return ESP_OK;
+  constexpr size_t limit = adaptive::kMaxProvisioningCsv + 512;
+  if (req->content_len == 0 || req->content_len > limit) return text(req, 413, "Command body limit is 8704 bytes");
+  char type[48]{};
+  if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
+      strncmp(type, "application/json", 16))
+    return text(req, 400, "JSON required");
+  char *body = static_cast<char *>(malloc(req->content_len + 1));
+  if (!body) return text(req, 503, "Insufficient memory");
+  size_t pos = 0;
+  const uint64_t started = mono();
+  while (pos < req->content_len) {
+    int n = httpd_req_recv(req, body + pos, req->content_len - pos);
+    if (n <= 0 || mono() - started > 4000) { wipe(body, req->content_len); free(body); return text(req, 400, "Incomplete command"); }
+    pos += size_t(n);
+  }
+  JsonDocument d;
+  const DeserializationError e = deserializeJson(d, body, pos, DeserializationOption::NestingLimit(2));
+  // The body may hold a private Gateway key: wipe it on every exit path.
+  struct Wipe {
+    char *p; size_t n;
+    ~Wipe() { wipe(p, n); free(p); }
+  } guard{body, req->content_len + 1};
+  if (e) return text(req, 400, "Invalid JSON");
+  const char *kind = d["type"] | "";
+  const char *error = nullptr;
+  uint32_t id = 0;
+  if (!strcmp(kind, "provision")) {
+    const char *csv = d["csv"] | "";
+    id = adaptive::provision(csv, strlen(csv), error);
+    // The private Gateway key passed through this document; clear it.
+    if (d["csv"].is<const char *>()) wipe(const_cast<char *>(csv), strlen(csv));
+  } else if (!strcmp(kind, "consume")) {
+    id = adaptive::consume(d["upTo"] | 0u, error);
+  } else if (!strcmp(kind, "reboot")) {
+    logEvent("Operator reboot requested from the dashboard");
+    static esp_timer_handle_t timer = nullptr;
+    esp_timer_create_args_t args{};
+    args.callback = restartLater;
+    args.name = "reboot";
+    if (!timer && esp_timer_create(&args, &timer) != ESP_OK) return text(req, 503, "Reboot timer unavailable");
+    esp_timer_start_once(timer, 800000);
+    JsonDocument r;
+    r["id"] = 0; r["message"] = "Rebooting in 0.8 s";
+    return json(req, r, 202);
+  } else {
+    return text(req, 400, "Unknown command type");
+  }
+  if (!id) return text(req, 503, error ? error : "Command rejected");
+  JsonDocument r;
+  r["id"] = id;
+  return json(req, r, 202);
+}
+
+void adaptiveSerialStatus() {
+  static adaptive::GatewayStatus s;
+  if (!adaptive::status(s)) { Serial.println("OUTPUT: runtime starting"); return; }
+  Serial.printf("OUTPUT: stack=adaptive scheduler=%s state=%s error=%s population=%u frame=%lu session=%lu "
+                "rx=%lu auth=%lu data=%lu app_ack=%lu stored=%lu unconsumed=%lu free=%lu min=%lu\n",
+                s.scheduler, adaptive::stateName(s.state), s.error, unsigned(s.population),
+                (unsigned long)s.link.frame, (unsigned long)s.link.session, (unsigned long)s.link.rxPackets,
+                (unsigned long)s.link.authenticated, (unsigned long)s.link.data, (unsigned long)s.sink.acknowledged,
+                (unsigned long)s.storage.stored, (unsigned long)s.storage.unconsumed,
+                (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
+}

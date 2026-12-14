@@ -1,4 +1,6 @@
-"""Build a release from the exact tracked source and compiled ESP32-C3 images.
+"""Build a release from the exact tracked source and compiled Heltec V3.4 (ESP32-S3) images.
+
+    python tools/package.py [--env heltec_v3|heltec_v3_adaptive|heltec_v3_adaptive_rotation]
 
 ELF/debug symbols are deliberately excluded: they may contain absolute paths
 from the machine that built them. The packaged LittleFS image is for INITIAL
@@ -17,16 +19,17 @@ import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-BUILD = ROOT / "firmware/.pio/build/esp32c3"
+ENV = os.environ.get("GATEWAY_RELEASE_ENV", "heltec_v3")
+BUILD = ROOT / "firmware/.pio/build" / ENV
 RELEASE = ROOT / "release"
-VERSION = "0.3.0-rc1"
-ARCHIVE = RELEASE / f"midea-engineering-gateway-c3-{VERSION}.zip"
+VERSION = "0.4.0-rc1"
+ARCHIVE = RELEASE / f"midea-engineering-gateway-{ENV}-{VERSION}.zip"
 MANIFEST = RELEASE / "manifest.json"
 BINARIES = (
     ("bootloader.bin", "0x0"),
     ("partitions.bin", "0x8000"),
     ("firmware.bin", "0x20000"),
-    ("littlefs.bin", "0x220000"),
+    ("littlefs.bin", "0x320000"),
 )
 
 def digest(data: bytes) -> str:
@@ -78,7 +81,7 @@ def verify() -> None:
             assert digest(z.read(row["path"])) == row["sha256"], row["path"]
         assert z.read("release/manifest.json") == MANIFEST.read_bytes()
         assert not any(name.endswith((".elf", ".map", ".pem", ".key")) for name in z.namelist())
-    print(f"PASS: {len(obj['source'])} tracked sources and {len(obj['artifacts'])} C3 flash-image hashes")
+    print(f"PASS: {len(obj['source'])} tracked sources and {len(obj['artifacts'])} Heltec V3.4 flash-image hashes")
 
 def create() -> None:
     RELEASE.mkdir(exist_ok=True)
@@ -91,11 +94,11 @@ def create() -> None:
         data = p.read_bytes()
         if name in ("bootloader.bin", "firmware.bin"):
             assert data and data[0] == 0xE9, f"{name} is not an ESP32 image"
-            assert struct.unpack_from("<H", data, 12)[0] == 5, "Expected ESP32-C3 chip ID"
+            assert struct.unpack_from("<H", data, 12)[0] == 9, "Expected ESP32-S3 chip ID"
         if name == "firmware.bin":
-            assert len(data) <= 0x200000, "Application exceeds factory partition"
+            assert len(data) <= 0x300000, "Application exceeds factory partition"
         if name == "littlefs.bin":
-            assert len(data) == 0x1E0000, "Incorrect archive filesystem partition size"
+            assert len(data) == 0x4E0000, "Incorrect archive filesystem partition size"
         target = RELEASE / name
         target.write_bytes(data)
         obj["artifacts"].append({"path": path_string(target), "bytes": len(data),

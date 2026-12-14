@@ -5,7 +5,7 @@ Updated: 2026-11-10. This file describes the source, not the status of installed
 ## Current gateway baseline
 
 - Gateway `main`: `8f95c0e542bb4a198256cf235ce86c9bb8824efd` (merged PR #6, 2026-11-07).
-- PlatformIO target: `esp32-c3-devkitm-1` + SX1262 Ra-01SH; firmware version label `0.3.0-rc1`.
+- PlatformIO target (2026-12-14): `heltec_wifi_lora_32_V3` (Heltec WiFi LoRa 32 V3.4, ESP32-S3, onboard SX1262); environments `heltec_v3`, `heltec_v3_adaptive`, `heltec_v3_adaptive_rotation`. The earlier ESP32-C3 + Ra-01SH target is retired (`backup-main`).
 - LoRa: Energy Station v1, per-node HMAC keys, session/replay checks, ACK scheduling, CAD before POLL, and bounded queues.
 - Storage: local config/sequence banks, up to 64 immutable checkpoint records, and 64 retained node/session sequence entries.
 - Dashboard: local ESP32 Wi-Fi AP + HTTP server. No gateway Wi-Fi STA, PostgreSQL uplink, or Midea website API is implemented.
@@ -34,3 +34,7 @@ Open work:
 5. Implement Heltec board support and website uplink only as separately reviewed changes; neither exists in this baseline.
 
 Documentation cleanup is separate from firmware fixes. Do not merge a wording-only change with radio, storage, or board modifications.
+
+## Adaptive-LoRa Gateway experiment (2026-12-14, branch `LoraExperimentalv0.1.0`)
+
+Board retargeted to the Heltec WiFi LoRa 32 V3.4 (ESP32-S3, onboard SX1262); `backup-main` = `main` = `01a9c9a` keeps the ESP32-C3 baseline. New images `heltec_v3_adaptive` (FRESHNESS) and `heltec_v3_adaptive_rotation` (ROTATION) implement the wire-v7 Gateway for Client `LoraExperimentalv0.1.0` (6a9ad29) with Adaptive-LoRa c95ee94, a verified durable outbox and a dashboard of connected Clients, received records and flow gauges. Software evidence: native 93/93, Client-Gateway host state machine 495/495 per scheduler, all three firmware builds. Hardware, RF and heap measurements are open. Details: [engineering record](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md).

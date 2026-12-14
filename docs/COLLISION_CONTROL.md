@@ -12,9 +12,9 @@
 
 ## Architecture
 
-<a href="assets/ptmp-topology.svg"><img src="assets/ptmp-topology.svg" width="100%" alt="Four independent ESP32-S3 nodes and a single ESP32-C3 gateway" /></a>
+<a href="assets/ptmp-topology.svg"><img src="assets/ptmp-topology.svg" width="100%" alt="Four independent ESP32-S3 nodes and a single Heltec V3.4 (ESP32-S3) gateway" /></a>
 
-| Layer | Gateway ESP32-C3 | Node ESP32-S3 |
+| Layer | Gateway Heltec V3.4 (ESP32-S3) | Node ESP32-S3 |
 | --- | --- | --- |
 | Radio owner | One FreeRTOS task owns SX1262 SPI / RX / CAD / TX | One FreeRTOS radio task on its supported application core |
 | Uplink scheduling | Listens to independent node uplinks | Autonomous HELLO, TELEMETRY, CHECKPOINT |

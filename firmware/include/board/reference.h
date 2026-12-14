@@ -1,11 +1,17 @@
 #pragma once
-// Reference: ESP32-C3-DevKitM-1 / 4 MB / no PSRAM. GPIO labels, not header ordinal.
-// Ra-01SH V1.1 crystal + DIO2 internal RF switch. Verify purchased circuit first.
+// Gateway board: Heltec WiFi LoRa 32 V3.4 (ESP32-S3FN8, 8 MB flash, no PSRAM),
+// onboard high-band SX1262, 902-928 MHz variant. The owner confirmed that V3.4
+// uses the V3.2 wiring, so the map below is the V3.2 schematic / Arduino
+// heltec_wifi_lora_32_V3 variant, the same map the Energy Station Client and
+// the vendored Adaptive-LoRa board_profile.h use. The radio is soldered on the
+// board: there are no user wires between the ESP32-S3 and the SX1262.
+// GPIO numbers, not header pin ordinals.
 namespace gw {
 namespace board {
-constexpr int sck = 4, miso = 5, mosi = 6, cs = 7, reset = 10, busy = 3, dio1 = 1;
-constexpr bool dio2RfSwitch = true;
-constexpr float tcxoVoltage = 0.0f;
-constexpr const char *name = "ESP32-C3-DevKitM-1 + Ra-01SH V1.1";
+constexpr int sck = 9, miso = 11, mosi = 10, cs = 8, reset = 12, busy = 13, dio1 = 14;
+constexpr bool dio2RfSwitch = true;   // DIO2 drives the onboard RF switch.
+constexpr float tcxoVoltage = 1.8f;   // DIO3 supplies the onboard 1.8 V TCXO.
+constexpr int userButton = 0, whiteLed = 35, vext = 36;  // Not used by the radio path.
+constexpr const char *name = "Heltec WiFi LoRa 32 V3.4 (ESP32-S3, SX1262 915 MHz)";
 } // namespace board
 } // namespace gw

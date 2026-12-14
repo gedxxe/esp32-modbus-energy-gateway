@@ -1,6 +1,6 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![C3](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
+![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
 # Node compatibility record
@@ -46,11 +46,11 @@ See `PROTOCOL_LIMITATIONS.md` for source reproductions and possible coordinated 
 
 ## PlatformIO and package compatibility matrix
 
-The CI-pinned node at SHA `a0e48ba9c1756e655318168d01ffaed10c151ec7` uses the **ESP32-S3 DevKitC** environment while this gateway uses **ESP32-C3 DevKitM-1**. Both projects pin the same pioarduino `55.03.311`, RadioLib `7.8.1` and ArduinoJson `7.3.1`; the gateway does not need the node's OLED/RTC libraries. The gateway `firmware/platformio.ini` uses standard `src/` and `include/` directories, exactly as the node project does. The current pinned reference and checks are recorded in [upstream-package-lock.json](upstream-package-lock.json) and can be reproduced with `python tools/check_compatibility.py`. The current node's CAD update preserves LoRa wire v1; firmware version `3.5.0` must not be confused with protocol version `1`.
+The CI-pinned node at SHA `a0e48ba9c1756e655318168d01ffaed10c151ec7` uses the **ESP32-S3 DevKitC** environment while this gateway now uses the **Heltec WiFi LoRa 32 V3.4 (ESP32-S3)**. Both projects pin the same pioarduino `55.03.311`, RadioLib `7.8.1` and ArduinoJson `7.3.1`; the gateway does not need the node's OLED/RTC libraries. The gateway `firmware/platformio.ini` uses standard `src/` and `include/` directories, exactly as the node project does. The current pinned reference and checks are recorded in [upstream-package-lock.json](upstream-package-lock.json) and can be reproduced with `python tools/check_compatibility.py`. The current node's CAD update preserves LoRa wire v1; firmware version `3.5.0` must not be confused with protocol version `1`.
 
 <details><summary><b>Independent node/gateway project files</b></summary>
 
-- Gateway: `firmware/platformio.ini`, board `esp32-c3-devkitm-1`, source `firmware/src/`.
+- Gateway: `firmware/platformio.ini`, board `heltec_wifi_lora_32_V3`, source `firmware/src/`.
 - Node: `firmware/platformio.ini`, board `esp32-s3-devkitc-1`, source `firmware/src/`.
 - Shared: pioarduino 55.03.311, RadioLib 7.8.1, ArduinoJson 7.3.1, wire protocol v1, initial PHY 915 MHz and 14 dBm TX.
 - Different: power meter and OLED on the node versus Wi-Fi receiver dashboard and archive on the gateway.

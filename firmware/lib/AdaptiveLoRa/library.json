@@ -1,0 +1,10 @@
+{
+  "name": "AdaptiveLoRa",
+  "version": "0.3.0-alpha.1",
+  "license": "GPL-3.0-only",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include",
+    "flags": ["-I src"]
+  }
+}

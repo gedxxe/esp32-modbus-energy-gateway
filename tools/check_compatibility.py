@@ -19,7 +19,7 @@ def read_ini(path: Path) -> configparser.ConfigParser:
     return ini
 
 def dependencies(ini: configparser.ConfigParser, section: str) -> dict[str, str]:
-    lines = ini.get(section, "lib_deps").strip().splitlines()
+    lines = option(ini, section, "lib_deps").strip().splitlines()
     found: dict[str, str] = {}
     for line in lines:
         entry = line.strip()
@@ -31,23 +31,38 @@ def dependencies(ini: configparser.ConfigParser, section: str) -> dict[str, str]
         found[name] = version
     return found
 
+def option(cfg, section, key, fallback=None):
+    """Read a PlatformIO option, following `extends` (configparser does not)."""
+    seen = set()
+    while section and section not in seen:
+        seen.add(section)
+        if cfg.has_option(section, key):
+            return cfg.get(section, key)
+        parent = cfg.get(section, "extends", fallback="").strip()
+        section = parent if parent.startswith("env:") or cfg.has_section(parent) else ("env:" + parent if parent else "")
+    if fallback is not None:
+        return fallback
+    raise KeyError(f"{key} not found")
+
+
 def validate(node_platformio: Path | None = None) -> None:
     lock = json.loads((ROOT / "docs/upstream-package-lock.json").read_text(encoding="utf-8"))
     gateway = read_ini(ROOT / "firmware/platformio.ini")
-    env = "env:esp32c3"
-    assert gateway.get("platformio", "default_envs") == "esp32c3"
+    env = "env:heltec_v3"
+    assert gateway.get("platformio", "default_envs") == "heltec_v3"
     assert gateway.get("platformio", "src_dir", fallback="src") == "src"
     assert gateway.get("platformio", "include_dir", fallback="include") == "include"
-    assert gateway.get(env, "board") == lock["gateway_board"]
-    assert gateway.get(env, "framework") == lock["framework"]
-    assert gateway.get(env, "platform") == lock["platform"]
-    assert gateway.get(env, "board_build.partitions") == "partitions.csv"
-    assert gateway.get(env, "board_build.filesystem") == "littlefs"
-    assert gateway.get(env, "board_upload.maximum_size") == "2097152"
+    assert option(gateway, env, "board") == lock["gateway_board"]
+    assert option(gateway, env, "framework") == lock["framework"]
+    assert option(gateway, env, "platform") == lock["platform"]
+    assert option(gateway, env, "board_build.partitions") == "partitions.csv"
+    assert option(gateway, env, "board_build.filesystem") == "littlefs"
+    assert option(gateway, env, "board_upload.maximum_size") == "3145728"
     got = dependencies(gateway, env)
     for name, expected in lock["shared_libraries"].items():
         assert got.get(name) == expected, f"Shared library mismatch: {name}"
-    assert "GATEWAY_BOARD_C3_DEVKITM" in gateway.get(env, "build_flags")
+    assert "${gateway.base_flags}" in option(gateway, env, "build_flags")
+    assert "GATEWAY_BOARD_HELTEC_V3" in gateway.get("gateway", "base_flags")
     if node_platformio:
         node = read_ini(node_platformio)
         upstream = "env:esp32s3"
@@ -72,7 +87,7 @@ def validate(node_platformio: Path | None = None) -> None:
     assert "int8_t dbm = 14" in config_text
     assert not (ROOT / "platformio.ini").exists(), "Open firmware/ as the PlatformIO project"
     print("INFO: both endpoints retain their 915 MHz default software carrier; confirm RF authorization and EIRP before deployment.")
-    print("PASS: gateway ESP32-C3 PlatformIO packages, wire contract and vector agree "
+    print("PASS: gateway Heltec V3.4 (ESP32-S3) PlatformIO packages, wire contract and vector agree "
           "with pinned read-only S3 node reference")
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+{
+  "name": "StationContract",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "headers": ["lora_app_payload.h"],
+  "build": {
+    "includeDir": "include"
+  }
+}
