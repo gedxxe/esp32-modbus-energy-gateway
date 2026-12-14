@@ -57,10 +57,11 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 
 ## Using the Adaptive Gateway
 
-1. Generate matching Gateway and Client credentials with upstream `tools/secure_provision.py` (schema 3, AL08, workload `application`, payload ceiling 32, the reviewed frequency/power/regional profile).
-2. Flash `heltec_v3_adaptive`, connect to the gateway AP (password and access code are printed on the Serial Monitor at 115200 baud), open **Provisioning**, paste `gateway-<id>.csv`, select **Verify and save**, then **Reboot gateway**.
-3. Install `client-<id>.csv` through the Client dashboard and select the Adaptive-LoRa stack there; reboot the Client.
-4. Watch **Connected clients** and **Received data**. Export with **Download CSV** and mark the records as exported so the outbox can reuse their slots.
+1. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in desktop Chrome or Edge. Flash the Gateway, then flash each Client with the Client image.
+2. Join the Gateway Wi-Fi and open its dashboard. Under **Provisioning**, choose **Create network**, select the site's RF profile and capacity, then **Add Client** and download its file. Reboot the Gateway to activate the network.
+3. In the Client dashboard's LoRa panel, upload that file, select Adaptive-LoRa, save and reboot. Delete the downloaded file. Leave both boards powered while they wait for airtime. On a new Indonesian-profile network, allow about 61 minutes after the last board boots.
+
+To pair another Client later, use **Add Client** again. See the [commissioning guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing) for the local flasher and Advanced CSV workflows.
 
 ## Limits that matter
 

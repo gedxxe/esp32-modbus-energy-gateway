@@ -18,6 +18,8 @@
 #include "adaptive/station_sink.h"
 
 namespace gw { namespace adaptive {
+struct PairingSettings;
+struct PairingAssignments;
 
 // Operator-facing state of the radio worker.
 enum class State : uint8_t {
@@ -44,6 +46,7 @@ struct StorageStatus {
   uint32_t capacity = 0, stored = 0, unconsumed = 0, lastSequence = 0, consumed = 0, corrupt = 0, ioErrors = 0;
   uint32_t writes = 0, writeFailures = 0, worstWriteUs = 0, stackMin = 0;
   uint32_t fsUsed = 0, fsTotal = 0;
+  uint32_t pairingStackMin = 0, pairingHeapBefore = 0, pairingHeapMin = 0, pairingKeygenMs = 0;
 };
 
 // Radio-worker snapshot of the regional airtime budget and verified flash lease.
@@ -102,6 +105,10 @@ bool status(GatewayStatus &out);
 bool client(uint16_t position, ClientState &out);
 // Copies the CSV (bounded) and queues verification + NVS write. Returns the id.
 uint32_t provision(const char *csv, size_t size, const char *&error);
+uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const char *&error);
+enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD };
+struct PairingReply;
+PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation = 0);
 uint32_t consume(uint32_t upTo, const char *&error);
 bool lastResult(CommandResult &out);
 // Records with sequence > after, oldest first, at most kRecordPage.

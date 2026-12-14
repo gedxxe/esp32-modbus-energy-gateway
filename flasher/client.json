@@ -1,0 +1,16 @@
+{
+  "name": "Midea Energy Station Client · LoraExperimentalv0.1.0 FRESHNESS",
+  "version": "de92d0f",
+  "new_install_prompt_erase": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        { "path": "firmware/client/bootloader.bin", "offset": 0 },
+        { "path": "firmware/client/partitions.bin", "offset": 32768 },
+        { "path": "firmware/client/boot_app0.bin", "offset": 57344 },
+        { "path": "firmware/client/firmware.bin", "offset": 65536 }
+      ]
+    }
+  ]
+}

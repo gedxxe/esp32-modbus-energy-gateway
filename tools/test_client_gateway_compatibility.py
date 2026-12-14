@@ -46,6 +46,54 @@ def export(repo, commit, target, paths=()):
     archive.unlink()
 
 
+def wizard_credentials(tmp, upstream, includes, flags, sources, objects):
+    binary = tmp / "pairing-wizard"
+    subprocess.run(["g++", *flags, *includes, str(ROOT / "tests/adaptive/test_pairing_wizard.cpp"),
+                    *map(str, sources), *map(str, objects), "-o", str(binary)], check=True)
+    generated = tmp / "wizard"
+    subprocess.run([str(binary), str(generated)], check=True)
+    sys.path.insert(0, str(upstream / "tools"))
+    import secure_provision as reference
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    golden = tmp / "golden"
+    golden.mkdir()
+    private = (7).to_bytes(32, "big")
+    public = ec.derive_private_key(7, ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    generation = bytes(range(16, 32))
+    pairs = [bytes(range(32 + i * 16, 48 + i * 16)) for i in range(8)]
+    credentials = {}
+    for profile, frequency, power, band_filter in (
+        ("ID_920_923", 922000, 10, True), ("US_FCC_15_249", 915000, -9, False)
+    ):
+        radio = dict(rf_profile=profile, frequency_khz=frequency, tx_power_dbm=power, antenna_gain_ddbi=20,
+                     feeder_loss_ddb=5, payload_bytes=32, workload="application", band_filter=band_filter)
+        digest = reference.network_profile_digest(dict(
+            frequency_khz=frequency, tx_power_dbm=power, payload_bytes=32,
+            regional_profile_id=reference.regional_profiles.PROFILES[profile]["id"]))
+        for capacity in (1, 2, 8):
+            name = f"{profile}-{capacity}"
+            (golden / name).mkdir()
+            entries = [("gateway-1.csv", 1, 1, private + b"".join(pairs[:capacity]))]
+            entries.extend((f"client-{node}.csv", 2, node, public + pair)
+                           for node, pair in enumerate(pairs[:capacity], 2))
+            for filename, role, node, keys in entries:
+                expected = golden / name / filename
+                reference.write_board(expected, reference.config_blob(role, 7, node, 1, 3000, **radio),
+                                      reference.credential_blob(role, 7, node, 1, capacity, generation,
+                                                                keys, profile_digest=digest))
+                if (generated / name / filename).read_bytes() != expected.read_bytes():
+                    raise ValueError(f"wizard CSV diverged from upstream: {name}/{filename}")
+            print(f"PASS byte-identical upstream and wizard CSV: {profile} capacity={capacity}", flush=True)
+        credentials[f"wizard_{profile}_incremental"] = [
+            str(generated / f"{profile}-8" / filename)
+            for filename in ("gateway-1.csv", "client-2.csv", "client-3.csv")
+        ] + ["incremental"]
+    return credentials
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--client-repo", type=Path, required=True)
@@ -55,6 +103,7 @@ def main():
     parser.add_argument("--json", type=Path, help="write a machine-readable summary")
     parser.add_argument("--investigate-sweep", action="store_true",
                         help="also run the upstream seed-228 128-Client sweep under both schedulers")
+    parser.add_argument("--wizard", action="store_true", help="verify golden CSVs and run incremental pairing")
     args = parser.parse_args()
     for repo, commit in ((args.upstream_repo, UPSTREAM_COMMIT), (args.client_repo, CLIENT_COMMIT)):
         subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"], check=True)
@@ -96,6 +145,8 @@ def main():
                            check=True, capture_output=True, text=True)
             credentials[label] = [str(out / name) for name in ("gateway-1.csv", "client-2.csv", "client-3.csv")]
         print(f"Generated real AL08 credential sets with upstream secure_provision.py: {', '.join(credentials)}")
+        if args.wizard:
+            credentials.update(wizard_credentials(tmp, upstream, includes, cxx_flags(args.sanitize), sources, objects))
         for rule, name in ((1, "FRESHNESS"), (0, "ROTATION")):
             binary = tmp / f"cross-{rule}"
             flags = cxx_flags(args.sanitize) + ["-O2", f"-DADAPTIVE_LORA_SCHEDULER={rule}", f"-DCROSS_RULE={rule}",

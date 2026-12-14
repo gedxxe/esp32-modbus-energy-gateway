@@ -77,6 +77,119 @@ const records = [
   },
 ];
 
+test("pairing wizard enforces filter and CONFIRM, assigns a Client and streams its file", async () => {
+  const status = adaptiveStatus();
+  status.config.configured = false;
+  status.config.population = 0;
+  status.clients = [];
+  const profiles = [
+    { id: 1, name: "ID_920_923", low: 920063, high: 922937, minPower: -9, maxPower: 22,
+      allowance: 10, eirp: 200, conducted: 1000, capacity: 128, capacityReason: "registry_limit", filter: true },
+    { id: 2, name: "US_FCC_15_249", low: 902063, high: 927937, minPower: -9, maxPower: 22,
+      allowance: 10, eirp: -13, conducted: 1000, capacity: 128, capacityReason: "registry_limit", filter: false },
+  ];
+  const positions = [];
+  const calls = [];
+  const downloads = [];
+  const publicToken = "0123456789abcdef0123456789abcdef";
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.TextEncoder = TextEncoder;
+      w.URL.createObjectURL = () => "blob:pairing-test";
+      w.URL.revokeObjectURL = () => {};
+      w.HTMLAnchorElement.prototype.click = function () { downloads.push(this.download); };
+      w.fetch = async (path, options) => {
+        assert.equal(options.headers["X-Commissioning-Token"], publicToken);
+        let body = status;
+        if (path === "/api/pairing") body = { profiles, positions: [...positions], generation: 123, replacement: positions.length > 0 };
+        if (path === "/api/command") {
+          const command = JSON.parse(options.body);
+          calls.push(command);
+          if (command.type === "create_network") {
+            status.result = { id: 29, done: true, ok: true };
+            status.rebootRequired = true;
+            for (let i = 0; i < command.capacity; i++) positions.push({ position: i, id: i + 2, assigned: false });
+            body = { id: 29 };
+          } else if (command.type === "add_client") {
+            positions[0] = { ...positions[0], assigned: true, label: command.label };
+            body = { position: 0 };
+          } else if (command.type === "download_client") {
+            return { ok: true, blob: async () => new w.Blob(["public-fixture-credential"]) };
+          }
+        }
+        return { ok: true, json: async () => body };
+      };
+    },
+  });
+  try {
+    const w = dom.window;
+    const d = w.document;
+    await wait();
+    const setInput = (input, value) => {
+      Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, "value").set.call(input, value);
+      input.dispatchEvent(new w.Event("input", { bubbles: true }));
+    };
+    setInput(d.querySelector("input"), publicToken);
+    d.querySelector("form").dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+    await wait();
+    [...d.querySelectorAll("nav button")].find((b) => b.textContent.includes("Provisioning")).click();
+    await wait();
+    const button = (label) => [...d.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+    const field = (label, kind) => [...d.querySelectorAll("label")].find((l) => l.textContent.startsWith(label)).querySelector(kind);
+    const choose = (element, value) => {
+      element.value = value;
+      element.dispatchEvent(new w.Event("change", { bubbles: true }));
+    };
+    assert.equal(field("Regional profile", "select").value, "1");
+    assert.equal(field("Frequency", "select").selectedOptions[0].textContent, "922.000 MHz");
+    assert.equal(field("Antenna", "select").value, "30");
+    assert.equal(field("Feeder", "select").value, "3");
+    assert.equal(field("Client capacity", "select").value, "8");
+    assert.equal(d.querySelector('input[type="checkbox"]').checked, false);
+    assert.equal(button("Create network").disabled, true);
+    choose(field("Regional profile", "select"), "2");
+    await wait();
+    assert.equal(field("Frequency", "select").value, "915000");
+    assert.deepEqual([...field("TX power", "select").options].map((option) => option.value), ["-9", "-8", "-7", "-6", "-5"]);
+    choose(field("Regional profile", "select"), "1");
+    await wait();
+    d.querySelector('input[type="checkbox"]').click();
+    await wait();
+    button("Create network").click();
+    await wait(1400);
+    assert.equal(calls[0].capacity, 8);
+    assert.equal(calls[0].filter, true);
+    assert.equal(calls[0].network, null);
+    assert.match(d.getElementById("root").textContent, /Free \(not paired\)/);
+    setInput(field("Client label", "input"), "Panel A");
+    await wait();
+    button("Add Client").click();
+    await wait();
+    button("Download Client file · client-2.csv").click();
+    await wait();
+    assert.deepEqual(downloads, ["client-2.csv"]);
+    assert.deepEqual(calls[2], { type: "download_client", position: 0, generation: 123 });
+    button("Create network").click();
+    await wait();
+    d.querySelector('input[type="checkbox"]').click();
+    const confirm = field("CONFIRM", "input");
+    setInput(confirm, "confirm");
+    await wait();
+    assert.equal(button("Create network").disabled, true);
+    setInput(confirm, "CONFIRM");
+    await wait();
+    assert.equal(button("Create network").disabled, false);
+    const stored = Object.keys(w.localStorage).map((key) => w.localStorage.getItem(key)).join(" ");
+    assert.doesNotMatch(stored, /public-fixture-credential|Panel A|0123456789abcdef/);
+    console.log("PASS pairing wizard DOM: defaults, RF filter, assignment, download, CONFIRM, and localStorage hygiene");
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("adaptive console lists connected Clients, data timestamps and the Client-style flow gauge", async () => {
   const errors = [];
   const calls = [];

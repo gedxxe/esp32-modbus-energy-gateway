@@ -19,9 +19,10 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <atomic>
+#include <ctime>
 #include <new>
 #include <optional>
-#include "adaptive/gateway_provisioning.h"
+#include "adaptive/pairing_assignments.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
 #include <esp_system.h>
@@ -203,18 +204,28 @@ class FsOutboxFile final : public OutboxFile {
 };
 
 // ----------------------------------------------------------------- shared
-enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ };
+enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ, CREATE, PAIRING };
+struct PairingJob {
+  PairingSettings settings;
+  bool confirmed = false;
+  PairingAction action = PairingAction::INVENTORY;
+  uint16_t position = 0;
+  uint32_t generation = 0;
+  uint64_t deadline = 0;
+  char label[PairingAssignments::kLabel]{};
+};
 struct StorageJob {
   JobType type = JobType::WRITE;
   uint32_t id = 0, value = 0;
   PendingWrite write{};
+  PairingJob *pairing = nullptr;
 };
 struct Completion {
   uint64_t key = 0;
   Admit result = Admit::IO_ERROR;
 };
 
-QueueHandle_t storageQ = nullptr, completionQ = nullptr, pageQ = nullptr;
+QueueHandle_t storageQ = nullptr, completionQ = nullptr, pageQ = nullptr, pairingQ = nullptr;
 SemaphoreHandle_t indexMutex = nullptr, viewMutex = nullptr, provisionMutex = nullptr;
 std::atomic<bool> started{false};
 std::atomic<uint32_t> nextCommand{1};
@@ -265,6 +276,22 @@ int entropy(void *, unsigned char *bytes, size_t size) {
   return -1;
 }
 
+class PairingRandom {
+ public:
+  PairingRandom() { mbedtls_ctr_drbg_init(&ctx); }
+  ~PairingRandom() { mbedtls_ctr_drbg_free(&ctx); }
+  bool seed() {
+    static const unsigned char purpose[] = "Gateway pairing";
+    return mbedtls_ctr_drbg_seed(&ctx, checkedEntropy, nullptr, purpose, sizeof(purpose) - 1) == 0;
+  }
+  mbedtls_ctr_drbg_context ctx;
+ private:
+  static int checkedEntropy(void *, unsigned char *bytes, size_t size) {
+    return entropy(nullptr, bytes, size) || !secure::entropyHealthy(bytes, size) ?
+        MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED : 0;
+  }
+};
+
 // -------------------------------------------------------------- storage
 bool partitionErased(const esp_partition_t *p) {
   uint8_t block[512];
@@ -301,32 +328,34 @@ const char *prepareNvs() {
   return nvs_flash_init_partition(kNvsPartition) == ESP_OK ? nullptr : "alora_nvs_init_failed";
 }
 
-void provisionJob(uint32_t id) {
-  static GatewayBundle bundle;  // ~2.2 KB, storage task only.
-  static SecureLink check;      // Full SecureLink::load on the copy before any write.
-  const char *error = nullptr;
-  if (xSemaphoreTake(provisionMutex, pdMS_TO_TICKS(100)) != pdTRUE) { setResult(id, false, "provisioning_busy"); return; }
-  error = provisionCsv ? parseGatewayCsv(provisionCsv, provisionSize, bundle) : "provisioning_missing";
-  if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
-  provisionSize = 0;
-  provisionBusy = false;
-  xSemaphoreGive(provisionMutex);
-  if (!error) {
-    BundleStorage copy(bundle);
-    error = check.load(copy, bundle.config, entropy);
-  }
-  if (!error) error = prepareNvs();
-  if (!error) {
+const char *checkBundle(const GatewayBundle &bundle) {
+  // SecureLink's destructor frees the mbedTLS key. Zero the backing storage
+  // too, including pair keys and a scalar from any failed validation.
+  auto memory = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[sizeof(SecureLink)]);
+  if (!memory) return "provisioning_out_of_memory";
+  SecretGuard guard{memory.get(), sizeof(SecureLink)};
+  auto *check = new (memory.get()) SecureLink;
+  BundleStorage copy(bundle);
+  const char *error = check->load(copy, bundle.config, entropy);
+  check->~SecureLink();
+  return error;
+}
+
+const char *saveBundle(const GatewayBundle &bundle) {
+    if (const char *error = prepareNvs()) return error;
     Preferences p;
-    uint8_t verify[kMaxGatewayRecord];
+    auto buffer = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bundle.recordSize]);
+    if (!buffer) return "provisioning_out_of_memory";
+    uint8_t *verify = buffer.get();
+    SecretGuard guard{verify, bundle.recordSize};
     bool ok = p.begin(kConfigNamespace, false, kNvsPartition) &&
               p.putBytes(kConfigKey, bundle.device, sizeof(bundle.device)) == sizeof(bundle.device) &&
-              p.getBytes(kConfigKey, verify, sizeof(verify)) == sizeof(bundle.device) &&
+              p.getBytes(kConfigKey, verify, bundle.recordSize) == sizeof(bundle.device) &&
               !memcmp(verify, bundle.device, sizeof(bundle.device));
     p.end();
     ok = ok && p.begin(kCredentialNamespace, false, kNvsPartition) &&
          p.putBytes(kCredentialKey, bundle.record, bundle.recordSize) == bundle.recordSize &&
-         p.getBytes(kCredentialKey, verify, sizeof(verify)) == bundle.recordSize &&
+         p.getBytes(kCredentialKey, verify, bundle.recordSize) == bundle.recordSize &&
          !memcmp(verify, bundle.record, bundle.recordSize);
     p.end();
     if (ok && bundle.hasFloor) {
@@ -335,7 +364,10 @@ void provisionJob(uint32_t id) {
       uint8_t b[4] = {};
       ok = p.begin(kSessionNamespace, false, kNvsPartition);
       uint32_t stored = 0;
-      if (ok && p.isKey(kSessionKey) && p.getBytes(kSessionKey, b, 4) == 4) stored = get32(b);
+      if (ok && p.isKey(kSessionKey)) {
+        ok = p.getBytes(kSessionKey, b, 4) == 4;
+        if (ok) stored = get32(b);
+      }
       if (ok && bundle.floor > stored) {
         put32(b, bundle.floor);
         uint8_t back[4] = {};
@@ -343,15 +375,181 @@ void provisionJob(uint32_t id) {
       }
       p.end();
     }
-    memset(verify, 0, sizeof(verify));
-    error = ok ? nullptr : "nvs_write_or_readback_failed";
+    return ok ? nullptr : "nvs_write_or_readback_failed";
+}
+
+void markRebootRequired() {
+  if (xSemaphoreTake(viewMutex, portMAX_DELAY) == pdTRUE) { view.rebootRequired = true; xSemaphoreGive(viewMutex); }
+  logEvent("Gateway credentials verified and saved; reboot to activate");
+}
+
+void provisionJob(uint32_t id) {
+  auto bundle = std::unique_ptr<GatewayBundle>(new (std::nothrow) GatewayBundle);
+  const char *error = "provisioning_out_of_memory";
+  xSemaphoreTake(provisionMutex, portMAX_DELAY);
+  if (bundle) error = provisionCsv ? parseGatewayCsv(provisionCsv, provisionSize, *bundle) : "provisioning_missing";
+  if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
+  provisionSize = 0;
+  provisionBusy = false;
+  xSemaphoreGive(provisionMutex);
+  if (bundle) {
+    SecretGuard guard{bundle.get(), sizeof(*bundle)};
+    if (!error) error = checkBundle(*bundle);
+    if (!error) error = saveBundle(*bundle);
   }
-  memset(&bundle, 0, sizeof(bundle));
-  if (!error) {
-    if (xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) == pdTRUE) { view.rebootRequired = true; xSemaphoreGive(viewMutex); }
-    logEvent("Gateway credentials verified and saved; reboot to activate");
-  }
+  if (!error) markRebootRequired();
   setResult(id, !error, error ? error : "Gateway credentials verified and saved. Reboot to activate.");
+}
+
+constexpr char kPairingNamespace[] = "gw_pairing", kAssignmentsKey[] = "positions";
+constexpr const char *kEnrollmentKeys[] = {"enrolled0", "enrolled1"};
+
+const char *verifyReplacement(bool confirmed) {
+  // Check on the owner, including provisioned credentials awaiting reboot.
+  const esp_err_t init = nvs_flash_init_partition(kNvsPartition);
+  if (init == ESP_ERR_NVS_NO_FREE_PAGES || init == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    return replacementError(true, confirmed);
+  if (init != ESP_OK) return "alora_nvs_init_failed";
+  nvs_handle_t handle;
+  esp_err_t result = nvs_open_from_partition(kNvsPartition, kCredentialNamespace, NVS_READONLY, &handle);
+  if (result == ESP_ERR_NVS_NOT_FOUND) return nullptr;
+  if (result != ESP_OK) return "alora_nvs_read_failed";
+  size_t bytes = 0;
+  result = nvs_get_blob(handle, kCredentialKey, nullptr, &bytes);
+  nvs_close(handle);
+  return replacementError(result != ESP_ERR_NVS_NOT_FOUND, confirmed);
+}
+
+bool readBundle(GatewayBundle &b) {
+  NvsStorage storage;
+  if (!storage.begin(kConfigNamespace, true)) return false;
+  const size_t n = storage.getBytes(kConfigKey, b.device, sizeof(b.device));
+  storage.end();
+  if (n != sizeof(b.device) || !storage.begin(kCredentialNamespace, true)) return false;
+  b.recordSize = storage.getBytes(kCredentialKey, b.record, sizeof(b.record));
+  storage.end();
+  return !validateGatewayBundle(b);
+}
+
+bool enrolled(Preferences &p, const char *key, const GatewayBundle &bundle) {
+  PairingEnrollment marker;
+  return p.isKey(key) && p.getBytes(key, marker.bytes, sizeof(marker.bytes)) == sizeof(marker.bytes) &&
+      marker.matches(bundle);
+}
+
+const char *stageEnrollment(const GatewayBundle &bundle) {
+  if (const char *error = prepareNvs()) return error;
+  unsigned slot = 0;
+  {
+    auto current = std::unique_ptr<GatewayBundle>(new (std::nothrow) GatewayBundle);
+    if (!current) return "pairing_out_of_memory";
+    SecretGuard guard{current.get(), sizeof(*current)};
+    Preferences p;
+    if (readBundle(*current) && p.begin(kPairingNamespace, true, kNvsPartition) &&
+        enrolled(p, kEnrollmentKeys[0], *current)) slot = 1;
+  }
+  // Preserve the active enrollment until the new AL08 record is committed.
+  PairingEnrollment marker;
+  marker.start(bundle);
+  Preferences p;
+  const char *key = kEnrollmentKeys[slot];
+  const bool ok = p.begin(kPairingNamespace, false, kNvsPartition) &&
+      p.putBytes(key, marker.bytes, sizeof(marker.bytes)) == sizeof(marker.bytes) && enrolled(p, key, bundle);
+  return ok ? nullptr : "pairing_enrollment_write_or_readback_failed";
+}
+
+const char *saveAssignments(PairingAssignments &table) {
+  const size_t length = table.size();
+  auto verify = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[length]);
+  if (!verify) return "pairing_out_of_memory";
+  table.seal();
+  Preferences p;
+  const bool ok = p.begin(kPairingNamespace, false, kNvsPartition) &&
+      p.putBytes(kAssignmentsKey, table.bytes, length) == length &&
+      p.getBytes(kAssignmentsKey, verify.get(), length) == length &&
+      !memcmp(verify.get(), table.bytes, length);
+  return ok ? nullptr : "pairing_write_or_readback_failed";
+}
+
+const char *createNetworkJob(const PairingJob &job, StorageStatus &s) {
+  if (const char *error = verifyReplacement(job.confirmed)) return error;
+  auto bundle = std::unique_ptr<GatewayBundle>(new (std::nothrow) GatewayBundle);
+  if (!bundle) return "pairing_out_of_memory";
+  SecretGuard bundleGuard{bundle.get(), sizeof(*bundle)};
+  {
+    auto csv = std::unique_ptr<char[]>(new (std::nothrow) char[kGatewayCsvBytes]);
+    if (!csv) return "pairing_out_of_memory";
+    SecretGuard csvGuard{csv.get(), kGatewayCsvBytes};
+    PairingRandom random;
+    const uint64_t start = nowUs();
+    s.pairingHeapBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const bool measuring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+    const char *error = random.seed() ?
+        generateGateway(job.settings, mbedtls_ctr_drbg_random, &random.ctx, *bundle) : "pairing_entropy_failed";
+    if (!error) {
+      const size_t size = writeBoardCsv(csv.get(), bundle->device, bundle->record, bundle->recordSize);
+      error = parseGatewayCsv(csv.get(), size, *bundle);
+    }
+    if (!error) error = checkBundle(*bundle);
+    s.pairingStackMin = uxTaskGetStackHighWaterMark(nullptr);
+    s.pairingHeapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (measuring) heap_caps_monitor_local_minimum_free_size_stop();
+    s.pairingKeygenMs = uint32_t((nowUs() - start + 999) / 1000);
+    if (error) return error;
+  }
+  if (const char *error = stageEnrollment(*bundle)) return error;
+  if (const char *error = saveBundle(*bundle)) return error;
+  markRebootRequired();
+  return nullptr;
+}
+
+const char *pairingJob(const PairingJob &job, PairingReply &reply) {
+  if (job.action == PairingAction::INVENTORY) reply.replacement = verifyReplacement(false) != nullptr;
+  auto bundle = std::unique_ptr<GatewayBundle>(new (std::nothrow) GatewayBundle);
+  auto table = std::unique_ptr<PairingAssignments>(new (std::nothrow) PairingAssignments);
+  if (!bundle || !table) return "pairing_out_of_memory";
+  SecretGuard guard{bundle.get(), sizeof(*bundle)};
+  Preferences p;
+  if (!readBundle(*bundle) || !p.begin(kPairingNamespace, true, kNvsPartition) ||
+      (!enrolled(p, kEnrollmentKeys[0], *bundle) && !enrolled(p, kEnrollmentKeys[1], *bundle))) {
+    return job.action == PairingAction::INVENTORY ? nullptr : "pairing_network_required";
+  }
+  const bool present = p.isKey(kAssignmentsKey);
+  const size_t size = present ? p.getBytes(kAssignmentsKey, table->bytes, sizeof(table->bytes)) : 0;
+  p.end();
+  if (present && !table->valid(size)) return "pairing_inventory_corrupt";
+  if (!present || !table->matches(*bundle)) table->start(*bundle);
+  if (job.action == PairingAction::INVENTORY) {
+    reply.inventory = std::move(table);
+    return nullptr;
+  }
+  if (job.generation != table->generationTag()) return "pairing_network_changed";
+  uint16_t pos = job.position;
+  if (job.action == PairingAction::ADD) {
+    // A retry after a lost HTTP reply must not consume another position.
+    // A second operator with stale inventory has to refresh before adding.
+    if (pos >= table->capacity()) return "pairing_capacity_full";
+    if (table->assigned(pos)) {
+      reply.position = pos;
+      return strcmp(table->label(pos), job.label) ? "pairing_position_changed" : nullptr;
+    }
+    if (pos != table->nextFree()) return "pairing_position_changed";
+    table->add(job.label);
+  } else if (pos >= table->capacity() || !table->assigned(pos)) {
+    return "pairing_position_unassigned";
+  }
+  if (job.action == PairingAction::UNASSIGN) table->unassign(pos);
+  if (job.action == PairingAction::DOWNLOAD) {
+    PairingRandom random;
+    if (!random.seed()) return "pairing_entropy_failed";
+    if (const char *error = clientCsv(*bundle, pos, mbedtls_ctr_drbg_random, &random.ctx, reply.csv, reply.csvSize))
+      return error;
+    const time_t utc = time(nullptr);
+    table->downloaded(pos, utc >= 1704067200 && uint64_t(utc) <= UINT32_MAX ? uint32_t(utc) : 0,
+                      uint32_t(nowUs() / 1000000), bootCounter);
+  }
+  reply.position = pos;
+  return saveAssignments(*table);
 }
 
 void storageTask(void *) {
@@ -388,6 +586,25 @@ void storageTask(void *) {
           break;
         }
         case JobType::PROVISION: provisionJob(job.id); break;
+        case JobType::CREATE: {
+          std::unique_ptr<PairingJob> request(job.pairing);
+          const char *error = createNetworkJob(*request, s);
+          setResult(job.id, !error, error ? error : "Network saved. Reboot to activate.");
+          break;
+        }
+        case JobType::PAIRING: {
+          std::unique_ptr<PairingJob> request(job.pairing);
+          if (mono() >= request->deadline) break;
+          auto *reply = new (std::nothrow) PairingReply;
+          if (!reply) break;
+          reply->id = job.id;
+          reply->error = pairingJob(*request, *reply);
+          xSemaphoreTake(provisionMutex, portMAX_DELAY);
+          const bool sent = mono() < request->deadline && xQueueSend(pairingQ, &reply, 0) == pdTRUE;
+          xSemaphoreGive(provisionMutex);
+          if (!sent) delete reply;
+          break;
+        }
         case JobType::CONSUME: {
           const bool ok = outbox.consume(job.value);
           setResult(job.id, ok, ok ? "Exported records released for reuse" : "consume_failed_or_beyond_last");
@@ -652,7 +869,9 @@ bool start() {
   storageQ = xQueueCreate(6, sizeof(StorageJob));
   completionQ = xQueueCreate(8, sizeof(Completion));
   pageQ = xQueueCreate(1, sizeof(RecordPage));
-  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !storageQ || !completionQ || !pageQ) return false;
+  pairingQ = xQueueCreate(1, sizeof(PairingReply *));
+  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !storageQ || !completionQ || !pageQ || !pairingQ)
+    return false;
   local.runtimeStarted = true;
   if (bootMagic != 0x4757424Fu || esp_reset_reason() == ESP_RST_POWERON) { bootMagic = 0x4757424Fu; bootCounter = 0; }
   local.bootCount = ++bootCounter;
@@ -717,7 +936,7 @@ uint32_t provision(const char *csv, size_t size, const char *&error) {
   job.type = JobType::PROVISION;
   job.id = nextCommand.fetch_add(1);
   if (xQueueSend(storageQ, &job, 0) != pdTRUE) {
-    xSemaphoreTake(provisionMutex, pdMS_TO_TICKS(100));
+    xSemaphoreTake(provisionMutex, portMAX_DELAY);
     if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
     provisionSize = 0; provisionBusy = false;
     xSemaphoreGive(provisionMutex);
@@ -734,6 +953,56 @@ uint32_t consume(uint32_t upTo, const char *&error) {
   job.id = nextCommand.fetch_add(1);
   if (!storageQ || xQueueSend(storageQ, &job, 0) != pdTRUE) { error = "storage_queue_full"; return 0; }
   return job.id;
+}
+
+uint32_t queuePairing(JobType type, std::unique_ptr<PairingJob> request, const char *&error) {
+  error = nullptr;
+  if (!request) { error = "pairing_out_of_memory"; return 0; }
+  StorageJob job;
+  job.type = type;
+  job.id = nextCommand.fetch_add(1);
+  job.pairing = request.release();
+  if (!started.load() || xQueueSend(storageQ, &job, 0) != pdTRUE) {
+    delete job.pairing;
+    error = "storage_queue_full";
+    return 0;
+  }
+  return job.id;
+}
+
+uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const char *&error) {
+  DeviceConfig config;
+  if ((error = wizardConfig(settings, config))) return 0;
+  auto request = std::unique_ptr<PairingJob>(new (std::nothrow) PairingJob);
+  if (request) { request->settings = settings; request->confirmed = confirmed; }
+  return queuePairing(JobType::CREATE, std::move(request), error);
+}
+
+PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation) {
+  // The single HTTP task issues at most one request at a time. Discard any
+  // timed-out reply, including secrets, instead of serving it to a later request.
+  if (!pairingQ) return nullptr;
+  PairingReply *reply;
+  const uint64_t deadline = mono() + 1500;
+  auto request = std::unique_ptr<PairingJob>(new (std::nothrow) PairingJob);
+  if (request) {
+    request->action = action;
+    request->position = position;
+    request->generation = generation;
+    request->deadline = deadline;
+    if (label) snprintf(request->label, sizeof(request->label), "%s", label);
+  }
+  const char *error;
+  const uint32_t id = queuePairing(JobType::PAIRING, std::move(request), error);
+  while (id && mono() < deadline) {
+    if (xQueueReceive(pairingQ, &reply, pdMS_TO_TICKS(20)) != pdTRUE) continue;
+    if (reply->id == id) return reply;
+    delete reply;
+  }
+  xSemaphoreTake(provisionMutex, portMAX_DELAY);
+  while (xQueueReceive(pairingQ, &reply, 0) == pdTRUE) delete reply;
+  xSemaphoreGive(provisionMutex);
+  return nullptr;
 }
 bool lastResult(CommandResult &out) {
   if (!viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;

@@ -8,7 +8,7 @@
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
-#include "adaptive/gateway_provisioning.h"
+#include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "board/reference.h"
 #endif
@@ -505,6 +505,7 @@ void startWeb() {
   httpd_uri_t routes[] = {{"/", HTTP_GET, index, nullptr},
                           {"/api/status", HTTP_GET, adaptiveStatus, nullptr},
                           {"/api/command", HTTP_POST, adaptiveCommand, nullptr},
+                          {"/api/pairing", HTTP_GET, adaptivePairing, nullptr},
                           {"/api/logs", HTTP_GET, logs, nullptr},
                           {"/api/records", HTTP_GET, adaptiveRecords, nullptr}};
 #else
