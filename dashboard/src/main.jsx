@@ -7,6 +7,7 @@ import { NodeGrid, CheckpointForm, nodeWords } from "./NodeCards.jsx";
 import { newNodeDraft } from "./inventory.js";
 import { RadioForm } from "./RadioForm.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
+import { AdaptiveConsole } from "./Adaptive.jsx";
 
 const copy = {
   en: {
@@ -182,8 +183,8 @@ function App() {
       <main className="login">
         <div className="login-brand"><MideaBrand /></div>
         <form onSubmit={login}>
-          <span className="eyebrow">{t.commissioning} · ESP32-C3</span>
-          <h1>{lang === "id" ? "Monitoring daya melalui LoRa" : "LoRa power monitoring"}</h1>
+          <span className="eyebrow">{t.commissioning} · Heltec V3.4</span>
+          <h1>{lang === "id" ? "Monitoring energi melalui LoRa" : "LoRa energy monitoring"}</h1>
           <p>{t.intro}</p>
           <Field label={t.code}>
             <input
@@ -203,7 +204,7 @@ function App() {
           <button className="primary">
             {t.connect} <span>↗</span>
           </button>
-          <small>ESP32-C3 · SX1262 · Energy Station protocol v1</small>
+          <small>Heltec WiFi LoRa 32 V3.4 · ESP32-S3 · SX1262 915 MHz · Energy Station v1 or Adaptive-LoRa v7</small>
         </form>
         <div className="login-footer">
           <span>Midea Engineering · Local commissioning</span>
@@ -214,6 +215,28 @@ function App() {
       </main>
     );
   if (!view) return <main>Loading gateway…</main>;
+  if (view.stack === "adaptive")
+    return (
+      <>
+        {error && (
+          <div className="alert error floating" role="alert">
+            {error}
+            <button onClick={() => setError("")}>×</button>
+          </div>
+        )}
+        <AdaptiveConsole
+          view={view}
+          token={token}
+          lang={lang}
+          setLang={setLang}
+          onError={setError}
+          onLock={() => {
+            setToken("");
+            setView(null);
+          }}
+        />
+      </>
+    );
   const elapsed = Math.max(0, clock - receivedAt);
   const nodes = view.nodes.map((n) => ({
       ...n,
@@ -251,7 +274,7 @@ function App() {
         </nav>
         <div className="side-bottom">
           <div className="device-dot" />
-          <b>ESP32-C3</b>
+          <b>Heltec V3.4</b>
           <small>
             LoRa gateway · Protocol v1
             <br />
