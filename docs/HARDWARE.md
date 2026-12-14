@@ -1,59 +1,56 @@
 <p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
 
-![C3](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
+![Board](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
+# Gateway hardware: Heltec WiFi LoRa 32 V3.4
 
-# ESP32-C3 reference hardware / SX1262 wiring
+The gateway runs on the same board as the Energy Station Client: a **Heltec WiFi LoRa 32 V3.4** with an ESP32-S3FN8 (dual-core Xtensa LX7 at 240 MHz, 8 MB QIO flash, no PSRAM) and an onboard high-band SX1262 for 902–928 MHz. The owner confirmed on 2026-12-14 that V3.4 uses the V3.2 wiring, so the pin map is the V3.2 schematic and the pinned Arduino `heltec_wifi_lora_32_V3` variant. The earlier ESP32-C3-DevKitM-1 + Ra-01SH reference target has been retired from this repository; its history remains in Git (`backup-main`).
 
-The owner corrected the first target to **ESP32-C3**. The actual development-board model has not been supplied. This implementation selects **Espressif ESP32-C3-DevKitM-1**, 160 MHz single application core, 4 MB flash, no PSRAM. It uses the onboard USB-to-UART bridge for upload/115200-baud diagnostics. Native USB pins GPIO18/19 are preserved. GPIO20/21 UART, GPIO8 LED, strapping GPIO2/8/9 and flash GPIO12–17 are not used by the radio adapter. GPIO4–7 can no longer be used for external pad JTAG when wired to the radio.
+Board choice and pin map are compile-time facts in two places that `python tools/check_wiring.py` keeps identical: `firmware/include/board/reference.h` (Energy Station wire-v1 radio path) and the vendored `firmware/lib/AdaptiveLoRa/include/board_profile.h` (Adaptive-LoRa path, unmodified upstream file shared byte-for-byte with the Client).
 
-Board basis: [Espressif user guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c3/esp32-c3-devkitm-1/user_guide.html). The installed pinned PlatformIO board definition was inspected; it agrees on MCU, 4 MB flash and 160 MHz. Arduino-ESP32 3.3.11 and RadioLib 7.8.1 are compiled for C3; runtime electrical/RF support still requires commissioning.
+## Radio nets (onboard, no user wiring)
 
-## Wiring
+The SX1262 is soldered on the Heltec board. There are no wires to make between the ESP32-S3 and the radio; the table documents the traces so that a firmware or board-revision change can be reviewed against it. GPIO numbers are not header pin ordinals.
 
-GPIO labels below are **not header pin ordinals**. This reference must be checked against the purchased board before enabling radio. Edit only `firmware/include/board/reference.h` for a different board and add/verify its build environment. Protocol/inventory/application code has no pin constants.
+| ESP32-S3 | SX1262 | Use |
+|---|---|---|
+| GPIO8 | NSS | SPI chip select (FSPI) |
+| GPIO9 | SCK | SPI clock |
+| GPIO10 | MOSI | SPI data to the radio |
+| GPIO11 | MISO | SPI data from the radio |
+| GPIO12 | NRESET | Radio reset |
+| GPIO13 | BUSY | Busy input; RadioLib waits are bounded |
+| GPIO14 | DIO1 | IRQ; the ISR only latches a timestamp |
+| — | DIO2 | Onboard RF switch, `setDio2AsRfSwitch(true)` |
+| — | DIO3 | Onboard 1.8 V TCXO supply |
+| — | RF out | IPEX/U.FL antenna connector |
 
-| DevKitM-1 signal | Ra-01SH pad | Net | Direction from C3 |
-|---|---|---|---|
-| GPIO4 | 12 | SCK | Output |
-| GPIO6 | 14 | MOSI | Output |
-| GPIO5 | 13 | MISO | Input |
-| GPIO7 | 15 | NSS/CS | Output |
-| GPIO10 | 4 | RESET | Output |
-| GPIO3 | 10 | BUSY | Input |
-| GPIO1 | 6 | DIO1 | Input / interrupt |
-| Regulated 3.3 V | 3 | 3V3 | Supply |
-| Common GND | 2, 9, 16 | GND | Connect all ground pads |
-| Matched antenna | 1 / fitted IPEX | ANT | 50-ohm RF connection |
+![Heltec V3.4 onboard radio nets](assets/wiring-heltec-v3.svg)
 
-![ESP32-C3 wiring with explicit radio pad and GPIO references](assets/wiring-c3.svg)
+Machine-readable companion: [wiring-heltec-v3.csv](wiring-heltec-v3.csv). Not used by either radio path: GPIO0 (PRG button, strapping pin, keep released during reset), GPIO35 (white LED) and GPIO36 (Vext for the OLED rail). USB programming goes through the onboard CP2102 on UART0; `ARDUINO_USB_CDC_ON_BOOT=0`.
 
-The exported visual netlist and CSV are checked by `python tools/check_wiring.py` in CI; the radio adapter values in `firmware/include/board/reference.h` are the compile-time source of truth. The diagram does not identify your particular clone's physical header-pin order.
+## Precautions
 
-Machine-readable companion: [wiring-c3.csv](wiring-c3.csv). Drawing is a logical net diagram, not the physical module orientation. Use the manual's pad diagram for assembly. Radio SPI is 2 MHz mode 0.
+- **Never transmit without an antenna.** Fit a 902–928 MHz antenna (or a suitable 50-ohm load/attenuator for bench work) on the IPEX connector before power-up. The SX1262 can be damaged by full-power TX into an open port.
+- **Use the 915 MHz hardware variant only.** The 863–870 MHz V3 variant has a different matching network. The vendored board profile rejects frequencies outside 902–928 MHz.
+- **Radio settings must be identical on both ends.** Frequency, TX power, regional profile and the 32-byte payload ceiling are part of the AL08 profile digest. A one-sided change makes SecureLink refuse the credentials (`security_profile_mismatch`); this is intentional.
+- **Regional authorization is the operator's responsibility.** The software default carrier is 915.000 MHz. Confirm the Indonesian frequency plan, EIRP, antenna gain and feeder loss (see [RF_COMPLIANCE_ID.md](RF_COMPLIANCE_ID.md)) before provisioning; a profile without a valid regional record keeps the radio off.
+- **Power.** Use a stable 5 V USB supply or the Heltec battery input. Wi-Fi bursts plus LoRa TX at high power draw several hundred mA; weak USB hubs cause brownouts that look like radio faults.
+- **Do not flash the filesystem image on an active gateway.** It replaces the LittleFS partition (legacy archives and the Adaptive durable outbox).
 
-## Crystal and RF switch evidence
-
-The **Ai-Thinker Ra-01SH Specification V1.1** was downloaded from its [distributor-hosted manufacturer PDF](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/7169/RA-01SH.pdf). SHA256: `b45257e1df1f24644dbcb1e46ddef1747aba1fc16d7e65bed6a9b8959ef4ac86`, matching the node repository's recorded manual. Pages 11 and 12 were rendered and visually inspected on 2026-11-04.
-
-Page 12 shows Y1 crystal between XTA/XTB, and DIO2 through R8 to the RF-switch control path. For that circuit the adapter sets `tcxoVoltage=0` and `setDio2AsRfSwitch(true)`. Leave exposed TXEN/RXEN/DIO2/DIO3 pads unconnected. Do not infer external pin drive from the inconsistent TXEN/RXEN labelling or the manual's unrelated register DIO mapping table. A different circuit population requires a new adapter review.
-
-Use regulated 3.3 V, never 5 V or a GPIO supply. The manual asks for more than 200 mA capability on the module branch; allow additional ESP32 Wi-Fi current. Put 100 nF and 10 µF decoupling close to the module, use short SPI wiring, and connect a matched antenna before enabling TX. Supply/regulator capacity, real pad orientation, purchased switch population and RF performance are **AWAITING_HARDWARE**.
-
-## Flash layout
+## Flash layout (8 MB)
 
 | Partition | Offset | Bytes | Purpose |
 |---|---|---|---|
 | nvs | 0x9000 | 0x5000 | Framework/Wi-Fi NVS |
-| gw_nvs | 0xE000 | 0xB000 | Dedicated config and sequence banks; never auto-erased |
+| gw_nvs | 0xE000 | 0xB000 | Wire-v1 configuration and sequence banks; never auto-erased |
 | phy_init | 0x19000 | 0x1000 | PHY calibration |
-| factory | 0x20000 | 0x200000 | Single application; no OTA |
-| archives | 0x220000 | 0x1E0000 | LittleFS, 64 immutable record slots |
+| alora_nvs | 0x1A000 | 0x5000 | Adaptive-LoRa role record, AL08 credential and Gateway session number (upstream layout) |
+| factory | 0x20000 | 0x300000 | Single application; no OTA |
+| archives | 0x320000 | 0x4E0000 | LittleFS: wire-v1 checkpoint archives and `/alora/outbox.bin` |
 
-The filesystem image is for **initial provisioning only**. Reflashing it overwrites archives. Ordinary application updates must preserve `gw_nvs` and `archives`.
+`tools/pio_flash_guard.py` removes the platform's `boot_app0` image (it would land on `gw_nvs`) and `python tools/check_flash_layout.py` verifies the built partition table and images.
 
-<details><summary><b>ESP32-C3 board caution / pin identification</b></summary>
+## Hardware evidence status
 
-The table uses **GPIO numbers**, not the order of physical pins in a DevKit header. Actual C3 boards or clones may route LED, USB-UART and other signals differently. The specified `board = esp32-c3-devkitm-1` is a reference build target, not proof of the purchased hardware revision. Match each wire to printed GPIO labels and the module datasheet before radio power-up.
-
-</details>
+Pin map, TCXO and RF switch: SOURCE REVIEW against the vendored upstream board profile and the Client's verified Heltec map; the same mapping runs on the owner's V3.4 Client. Gateway-side SX1262 initialization, BUSY release, DIO1, RSSI/SNR, conducted power and range: **NOT MEASURED** until the commissioning procedure in [COMMISSIONING.md](COMMISSIONING.md) and [the Adaptive engineering record](engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) is run on the bench.

@@ -1,0 +1,14 @@
+net,esp32_s3_gpio,sx1262_signal,connection,note
+NSS,GPIO8,NSS,onboard trace,SPI chip select (FSPI)
+SCK,GPIO9,SCK,onboard trace,SPI clock
+MOSI,GPIO10,MOSI,onboard trace,SPI data to radio
+MISO,GPIO11,MISO,onboard trace,SPI data from radio
+RESET,GPIO12,NRESET,onboard trace,radio reset (active low)
+BUSY,GPIO13,BUSY,onboard trace,radio busy input
+DIO1,GPIO14,DIO1,onboard trace,IRQ input; ISR only latches a timestamp
+DIO2,none,DIO2,onboard RF switch,setDio2AsRfSwitch(true)
+DIO3,none,DIO3,onboard TCXO supply,1.8 V TCXO
+ANT,none,RF out,IPEX/U.FL antenna connector,902-928 MHz antenna fitted before any TX
+USER,GPIO0,none,PRG button,strapping pin; release during reset
+LED,GPIO35,none,white LED,not used by the radio path
+VEXT,GPIO36,none,Vext switch,OLED/external 3.3 V rail; not used by the radio path

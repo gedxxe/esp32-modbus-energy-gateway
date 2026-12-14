@@ -4,6 +4,20 @@ from pathlib import Path
 import re
 import configparser
 
+def option(cfg, section, key, fallback=None):
+    """Read a PlatformIO option, following `extends` (configparser does not)."""
+    seen = set()
+    while section and section not in seen:
+        seen.add(section)
+        if cfg.has_option(section, key):
+            return cfg.get(section, key)
+        parent = cfg.get(section, "extends", fallback="").strip()
+        section = parent if parent.startswith("env:") or cfg.has_section(parent) else ("env:" + parent if parent else "")
+    if fallback is not None:
+        return fallback
+    raise KeyError(f"{key} not found")
+
+
 ROOT = Path(__file__).resolve().parent.parent
 FW = ROOT / "firmware"
 assert not (ROOT / "platformio.ini").exists(), "Root PlatformIO config must not exist"
@@ -16,11 +30,16 @@ cfg = configparser.ConfigParser(interpolation=None)
 cfg.read(FW / "platformio.ini", encoding="utf-8")
 assert cfg.get("platformio", "src_dir", fallback="src") == "src"
 assert cfg.get("platformio", "include_dir", fallback="include") == "include"
-assert cfg.get("env:esp32c3", "board") == "esp32-c3-devkitm-1"
-assert cfg.get("env:esp32c3", "board_build.partitions") == "partitions.csv"
-assert "post:../tools/pio_flash_guard.py" in cfg.get("env:esp32c3", "extra_scripts")
+assert cfg.get("platformio", "default_envs") == "heltec_v3"
+for env in ("env:heltec_v3", "env:heltec_v3_adaptive", "env:heltec_v3_adaptive_rotation"):
+    assert option(cfg, env, "board") == "heltec_wifi_lora_32_V3", env
+    assert option(cfg, env, "board_build.partitions") == "partitions.csv", env
+    assert "post:../tools/pio_flash_guard.py" in option(cfg, env, "extra_scripts"), env
+assert "ADAPTIVE_LORA_SCHEDULER=1" in option(cfg, "env:heltec_v3_adaptive", "build_flags")
+assert "ADAPTIVE_LORA_SCHEDULER=0" in option(cfg, "env:heltec_v3_adaptive_rotation", "build_flags")
+assert "GATEWAY_STACK_ADAPTIVE" not in option(cfg, "env:heltec_v3", "build_flags")
 assert (FW / "src/main.cpp").is_file()
-sources = sorted((FW / "src").rglob("*.cpp"))
+sources = sorted((FW / "src").rglob("*.cpp"))  # vendored lib/ files are checked by check_vendor.py
 headers = sorted((FW / "include").rglob("*.h"))
 assert len(sources) >= 12 and len(headers) >= 15
 # Legacy directories may not be reintroduced as parallel C++ compilation units.
@@ -29,7 +48,8 @@ for folder in ("app", "core", "storage", "board", "radio", "web"):
     assert not list((FW / folder).glob("*.h"))
 check = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 includes = [FW / "include"] + [FW / "include" / x for x in
-           ("app", "core", "storage", "web", "board")]
+           ("app", "core", "storage", "web", "board", "adaptive")]
+includes += [FW / "lib/StationContract/include", FW / "lib/AdaptiveLoRa/include", FW / "lib/AdaptiveLoRa/src"]
 for source in sources + headers:
     content = source.read_text(encoding="utf-8")
     for name in check.findall(content):
