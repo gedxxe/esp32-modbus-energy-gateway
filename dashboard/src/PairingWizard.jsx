@@ -98,7 +98,7 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
   const [pending, setPending] = useState(0);
   const [showCreate, setShowCreate] = useState(false);
   const [offer, setOffer] = useState(null);
-  const p = inventory?.profiles.find((item) => item.id === profile);
+  const p = inventory?.profiles?.find((item) => item.id === profile);
   const positions = inventory?.positions ?? [];
   const occupied = positions.filter((item) => item.assigned).length;
   const nextFree = positions.find((item) => !item.assigned)?.position;
@@ -125,6 +125,19 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
   const canCreate = p && chosenFrequency && chosenPower !== undefined && chosenCapacity > 0 && validNetwork &&
     (!p.filter || filter) && (!replacement || confirmation === "CONFIRM");
   const currentGeneration = inventory?.generation?.toString(16).padStart(8, "0");
+  const active = view.config?.configured ? view.config : null;
+  // Open the form with the network that is actually running, so a saved
+  // setting never looks lost after a reboot.
+  function openCreate() {
+    if (active) {
+      const match = inventory?.profiles?.find((item) => item.name === active.region);
+      if (match) setProfile(match.id);
+      if (active.frequencyKhz) setFrequency(active.frequencyKhz);
+      if (Number.isFinite(active.txPowerDbm)) setPower(active.txPowerDbm);
+      if (active.population) setCapacity(active.population);
+    }
+    setShowCreate(true);
+  }
 
   useEffect(() => {
     if (!pending || view.result?.id !== pending || !view.result.done) return;
@@ -151,9 +164,33 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
     await reload();
   });
 
-  if (!inventory) return <p role="status">{w.loading}</p>;
+  const activePanel = (
+    <section className="panel active-network">
+        <h2>{lang === "id" ? "Jaringan aktif" : "Active network"}</h2>
+        {active ? (
+          <dl className="facts">
+            <dt>{w.region}</dt><dd className="mono">{active.region}</dd>
+            <dt>{w.frequency}</dt><dd className="mono">{(active.frequencyKhz / 1000).toFixed(3)} MHz</dd>
+            <dt>{w.power}</dt><dd className="mono">{active.txPowerDbm} dBm</dd>
+            <dt>{w.capacity}</dt><dd className="mono">{active.population}</dd>
+            <dt>Network ID</dt><dd className="mono">{active.network}</dd>
+          </dl>
+        ) : (
+          <p>{lang === "id" ? "Belum ada jaringan aktif. Buat jaringan di bawah." : "No active network yet. Create one below."}</p>
+        )}
+        {view.rebootRequired && (
+          <p className="alert" role="status">
+            {lang === "id"
+              ? "Pengaturan baru sudah tersimpan di flash dan berlaku setelah reboot gateway."
+              : "New settings are saved in flash and take effect after the gateway reboots."}
+          </p>
+        )}
+    </section>
+  );
+  if (!inventory?.profiles) return <>{activePanel}<p role="status">{w.loading}</p></>;
   return (
     <>
+      {activePanel}
       {positions.length > 0 && (
         <section className="panel">
           <h2>{w.capacity} · {positions.length}</h2>
@@ -211,7 +248,7 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
       )}
       <section className="panel">
         {positions.length > 0 && !showCreate ?
-          <button onClick={() => setShowCreate(true)}>{w.create}</button> : <>
+          <button onClick={openCreate}>{w.create}</button> : <>
           <h2>{w.create}</h2>
           <form onSubmit={(e) => {
             e.preventDefault();

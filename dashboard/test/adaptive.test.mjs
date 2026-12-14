@@ -264,6 +264,9 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   assert.ok(d.querySelector(".flow-process").textContent.includes("—"), "missing pressure stays missing");
   click("Provisioning");
   await wait();
+  const activePanel = d.querySelector(".active-network");
+  assert.ok(activePanel && activePanel.textContent.includes("915.000 MHz") && activePanel.textContent.includes("US_FCC_15_247"),
+    "active network shows the saved profile and frequency, not form defaults");
   const area = d.querySelector("textarea");
   Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, "value").set.call(area, "key,type,encoding,value\nalora_sec,namespace,,\n");
   area._valueTracker?.setValue("");
