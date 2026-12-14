@@ -211,6 +211,52 @@ class Ledger {
     offeredUs_ = 0;
   }
 
+  // Earliest uptime at which the expected frame fits the budget again; nowUs
+  // when it fits now. The verified lease write that precedes a TX is not
+  // included. UINT64_MAX means the frame can never fit.
+  uint64_t readyAtUs(uint64_t nowUs) const {
+    if (!limited()) return nowUs;
+    const uint64_t need = std::max<uint64_t>(requestedUs_, kTxTimeoutUs + 1);
+    if (invalid_ || need > limitUs_) return UINT64_MAX;
+    const uint64_t from = std::max(nowUs, originUs_);
+    const uint64_t at = bucket(from);
+    for (uint64_t k = 0; k <= kSlots; ++k) {
+      uint64_t sum = pendingUs_;
+      for (size_t age = 0; age < kSlots; ++age) sum += charge(at + k - age);
+      if (sum + need <= limitUs_) return k ? originUs_ + (at + k) * bucketUs_ - (kSlots * bucketUs_ + phaseUs_) : from;
+    }
+    return UINT64_MAX;
+  }
+
+  // While the expected frame does not fit, save the aged charges with the
+  // unchanged lease so a restart resumes the remaining wait instead of
+  // charging a new window. Ages are frozen across the restart, so a
+  // checkpoint is never optimistic. RAM state is unchanged; no confirm.
+  bool checkpoint(uint64_t nowUs, Record &out) {
+    if (!limited() || invalid_ || offeredUs_ || nowUs < originUs_ ||
+        (pendingUs_ && pendingEnd_ > nowUs)) return false;
+    agePending(nowUs);
+    if (readyAtUs(nowUs) <= nowUs) return false;
+    encode(nowUs, leaseUs_, out);
+    ++checkpoints_;
+    return true;
+  }
+  uint32_t checkpoints() const { return checkpoints_; }
+
+  // Operator attestation that this radio has not transmitted during the last
+  // regional window: clears the charges restored or assumed at boot. Refused
+  // after any TX in this boot, while a lease write is open, or when no wait
+  // remains. The next verified lease records the cleared state.
+  bool waive(uint64_t nowUs) {
+    if (!limited() || invalid_ || offeredUs_ || pendingUs_ || totals_.transmissions ||
+        readyAtUs(nowUs) <= nowUs) return false;
+    ring_.fill(0);
+    fallbackUntilUs_ = 0;
+    waived_ = true;
+    return true;
+  }
+  bool waived() const { return waived_; }
+
  private:
   uint64_t virtualUs(uint64_t at) const {
     return kSlots * bucketUs_ + phaseUs_ + (at >= originUs_ ? at - originUs_ : 0);
@@ -295,10 +341,10 @@ class Ledger {
   AirtimeAccountant::Totals totals_{};
   uint64_t originUs_ = 0, phaseUs_ = 0, newest_ = 0, fallbackUntilUs_ = 0;
   uint64_t windowUs_ = 0, bucketUs_ = 1, pendingEnd_ = 0, leaseDeferralAt_ = 0;
-  uint32_t limitUs_ = 0, pendingUs_ = 0, leaseUs_ = 0, offeredUs_ = 0, requestedUs_ = 0, writes_ = 0;
+  uint32_t limitUs_ = 0, pendingUs_ = 0, leaseUs_ = 0, offeredUs_ = 0, requestedUs_ = 0, writes_ = 0, checkpoints_ = 0;
   unsigned activeRule_ = 0;
   Restore result_ = Restore::UNLIMITED;
-  bool invalid_ = false;
+  bool invalid_ = false, waived_ = false;
 };
 
 // Driver is RadioDriver in firmware. The host endpoint implements the same

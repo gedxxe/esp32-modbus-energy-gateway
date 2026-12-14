@@ -54,8 +54,9 @@ struct AirtimeStatus {
   bool limited = false;
   const char *ledgerReason = "unlimited";
   uint64_t availableUs = 0, usedUs = 0, limitUs = 0, windowUs = 0, bootChargeClearsUs = 0, txUs = 0;
-  uint32_t persistedLeaseUs = 0, ledgerWrites = 0;
+  uint32_t persistedLeaseUs = 0, ledgerWrites = 0, checkpoints = 0;
   uint32_t transmissions = 0, refused = 0, framesDeferred = 0;
+  bool waived = false;      // Operator attested that the radio was silent for one window.
 };
 
 struct GatewayStatus {
@@ -113,6 +114,10 @@ uint32_t consume(uint32_t upTo, const char *&error);
 // Queues a verified NVS write of the owner's AP password and access code
 // (8-63 printable characters each). Applied at the next boot.
 uint32_t saveAccess(const char *ap, const char *code, const char *&error);
+// Operator attestation: this Gateway radio has not transmitted during the last
+// regional duty window. The radio worker clears the boot charge only if no
+// frame was sent in this boot. Returns the command id.
+uint32_t waiveAirtime(const char *&error);
 bool lastResult(CommandResult &out);
 // Records with sequence > after, oldest first, at most kRecordPage.
 bool records(uint32_t after, RecordPage &out);

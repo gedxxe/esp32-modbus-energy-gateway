@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/gedxxe/esp32-modbus-energy.git",
   "branch": "LoraExperimentalv0.1.0",
-  "commit": "7eecbac9c49e7fef1498b67a3c55c5b0e347a333",
+  "commit": "eeb73c922268c4b267d5541fc8a3d9c65569fa9c",
   "source_root": "firmware",
   "files": {
     "include/checkpoint_log.h": "8ca7c58c74bf782e887dad863478bbd6decfde7c508ac2f4b0ce6647d14fc836",

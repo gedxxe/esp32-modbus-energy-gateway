@@ -231,6 +231,7 @@ QueueHandle_t storageQ = nullptr, completionQ = nullptr, pageQ = nullptr, pairin
 SemaphoreHandle_t indexMutex = nullptr, viewMutex = nullptr, provisionMutex = nullptr;
 std::atomic<bool> started{false};
 std::atomic<uint32_t> nextCommand{1};
+std::atomic<uint32_t> waiverRequest{0};  // Command id; the radio worker owns the ledger.
 
 Outbox outbox;                 // Storage owner mutates; radio worker looks up under indexMutex.
 StationSink sink;              // Radio worker only.
@@ -744,7 +745,9 @@ void copyLink(const MulticlientTelemetry &t) {
   const uint64_t now = nowUs();
   a.limited = acct.limited();
   a.ledgerReason = airtime_ledger::restoreName(acct.result());
-  a.persistedLeaseUs = acct.leaseUs(); a.ledgerWrites = acct.writes();
+  a.persistedLeaseUs = acct.leaseUs(); a.ledgerWrites = acct.writes(); a.checkpoints = acct.checkpoints();
+  a.waived = acct.waived();
+  a.bootChargeClearsUs = acct.readyAtUs(now);
   a.availableUs = a.limited ? acct.availableUs(now) : 0;
   a.usedUs = acct.usedUs(0, now); a.limitUs = acct.limitUs(0); a.windowUs = acct.windowUs(0);
   a.txUs = acct.totals().txUs; a.transmissions = acct.totals().transmissions;
@@ -800,7 +803,13 @@ void radioTask(void *) {
   ledger.expectFrame(multiclient::gatewayFrameTxUs(std::min<uint16_t>(population, multiclient::kMaxClients)));
   local.airtime.limited = ledger.limited();
   local.airtime.ledgerReason = airtime_ledger::restoreName(ledger.result());
-  local.airtime.bootChargeClearsUs = ledger.fallbackUntilUs();
+  local.airtime.bootChargeClearsUs = ledger.readyAtUs(bootUs);
+  {
+    const uint64_t ready = ledger.readyAtUs(bootUs);
+    Serial.printf("[Airtime] %s ledger=%s wait_s=%lu\n", regionalProfileName(config.site.profile),
+                  airtime_ledger::restoreName(ledger.result()),
+                  (unsigned long)(ready > bootUs ? (ready - bootUs + 999999) / 1000000ULL : 0));
+  }
   logger.begin(config);
   fail(State::RADIO_INITIALIZING, "");
   int16_t code = probeRadio(radio, config.rf);
@@ -815,7 +824,7 @@ void radioTask(void *) {
                kFirmwareAdrRule, multiclient::kFirmwareSchedulerRule);
   local.error[0] = 0;
   uint32_t lastView = 0;
-  uint64_t nextLedgerWrite = 0;
+  uint64_t nextLedgerWrite = 0, nextCheckpoint = 0;
   int16_t restart = 0;
   for (;;) {
     esp_task_wdt_reset();
@@ -843,6 +852,21 @@ void radioTask(void *) {
         logEvent("Adaptive airtime lease write or readback failed");
         nextLedgerWrite = nowUs() + 5000000;
       }
+    } else if (quietNow >= nextCheckpoint && !radio.irqPending() &&
+               link->safeToRefreshDisplay(quietNow, airtime_ledger::kFlashGapUs) &&
+               ledger.checkpoint(quietNow, record)) {
+      // Save the remaining wait once a minute so a reboot resumes it.
+      const bool verified = storeAirtimeRecord(record);
+      nextCheckpoint = nowUs() + (verified ? 60000000ULL : 5000000ULL);
+      if (!verified) logEvent("Adaptive airtime countdown write or readback failed");
+    }
+    if (const uint32_t id = waiverRequest.exchange(0)) {
+      const bool ok = ledger.waive(nowUs());
+      setResult(id, ok, ok ? "Airtime wait cleared by operator attestation"
+                           : "Waiver refused: this boot already transmitted or no wait remains");
+      logEvent(ok ? "Operator attestation cleared the airtime boot charge" : "Operator airtime waiver refused");
+      Serial.printf("[Airtime] operator waiver %s\n", ok ? "applied" : "refused");
+      nextCheckpoint = 0;
     }
     Completion c;
     while (xQueueReceive(completionQ, &c, 0) == pdTRUE) sink.completed(c.key, c.result);
@@ -994,6 +1018,13 @@ uint32_t saveAccess(const char *ap, const char *code, const char *&error) {
   }
   return job.id;
 }
+uint32_t waiveAirtime(const char *&error) {
+  error = nullptr;
+  if (!started.load()) { error = "runtime_not_started"; return 0; }
+  const uint32_t id = nextCommand.fetch_add(1);
+  waiverRequest.store(id);
+  return id;
+}
 uint32_t consume(uint32_t upTo, const char *&error) {
   error = nullptr;
   StorageJob job;
@@ -1075,7 +1106,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "7eecbac9c49e7fef1498b67a3c55c5b0e347a333"; }
+const char *clientCommit() { return "eeb73c922268c4b267d5541fc8a3d9c65569fa9c"; }
 
 } // namespace adaptive
 } // namespace gw

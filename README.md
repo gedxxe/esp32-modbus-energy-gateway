@@ -59,7 +59,7 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 
 1. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in desktop Chrome or Edge. Flash the Gateway, then flash each Client with the Client image.
 2. Join the Wi-Fi `Midea-Gateway-XXXX` (open on first setup) and open http://192.168.4.1. Under **Provisioning → Gateway access**, set a permanent Wi-Fi password and access code. Under **Provisioning**, choose **Create network**, select the site's RF profile and capacity, then **Add Client** and download its file. Reboot the Gateway to activate the network.
-3. In the Client dashboard's LoRa panel, upload that file, select Adaptive-LoRa, save and reboot. Delete the downloaded file. Leave both boards powered while they wait for airtime. On a new Indonesian-profile network, allow about 61 minutes after the last board boots.
+3. In the Client dashboard's LoRa panel, upload that file, select Adaptive-LoRa, save and reboot. Delete the downloaded file. Leave both boards powered while they wait for airtime. On a new Indonesian-profile network, allow about 61 minutes after the last board boots, or use "Skip wait" on each dashboard if that radio has not transmitted during the last hour. A reboot resumes the remaining wait instead of restarting it.
 
 To pair another Client later, use **Add Client** again. See the [commissioning guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing) for the local flasher and Advanced CSV workflows.
 

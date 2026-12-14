@@ -25,7 +25,12 @@ const words = {
     checkpoints: "Checkpoints received",
     airtimeFirstBoot: "First boot wait",
     airtimeFallback: "Airtime history unavailable. Waiting for the regional duty window to clear",
-    airtimeRestored: "Airtime history restored from flash. The gateway still waits for an available duty budget.",
+    airtimeRestored: "Saved airtime wait resumed from flash",
+    waiveConfirm: (min) =>
+      `I confirm that this gateway radio has not transmitted during the last ${min} minutes (for example, it was switched off or not yet provisioned).`,
+    waiveButton: "Skip wait",
+    waiveSent: "Waiver sent; the radio worker applies it within one second.",
+    waiveNote: "Operator attestation. The duty limit still applies to every frame after this point.",
     resetWarn: "The gateway restarted",
     resets: "Reset reason / boots since power-on",
     outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
@@ -110,7 +115,12 @@ const words = {
     checkpoints: "Checkpoint diterima",
     airtimeFirstBoot: "Waktu tunggu boot pertama",
     airtimeFallback: "Riwayat airtime tidak tersedia. Menunggu periode batas duty regional berakhir",
-    airtimeRestored: "Riwayat airtime dipulihkan dari flash. Gateway tetap menunggu jatah duty tersedia.",
+    airtimeRestored: "Sisa waktu tunggu airtime dilanjutkan dari flash",
+    waiveConfirm: (min) =>
+      `Saya menyatakan radio gateway ini tidak memancar selama ${min} menit terakhir (misalnya perangkat mati atau belum diprovisioning).`,
+    waiveButton: "Lewati tunggu",
+    waiveSent: "Waiver terkirim; radio worker menerapkannya dalam satu detik.",
+    waiveNote: "Pernyataan operator. Batas duty tetap berlaku untuk setiap frame setelah ini.",
     resetWarn: "Gateway mengalami restart",
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
     outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
@@ -199,6 +209,39 @@ function browserTime(ms) {
   if (ms == null) return "";
   return new Date(Date.now() - ms).toLocaleTimeString();
 }
+// Remaining duty wait, plus the operator attestation that skips it. Offered
+// only before the first frame of this boot; the radio worker re-checks that.
+function AirtimeWait({ airtime, w, busy, command }) {
+  const [sure, setSure] = useState(false);
+  const title =
+    airtime.ledgerReason === "missing" ? w.airtimeFirstBoot
+    : airtime.ledgerReason === "restored" ? w.airtimeRestored
+    : w.airtimeFallback;
+  const canWaive = !airtime.waived && (airtime.transmissions ?? 0) === 0;
+  return (
+    <div className="alert airtime-wait" role="status">
+      <b>{title}</b> <span className="mono">{clock(airtime.bootChargeClearsInMs)}</span>
+      {canWaive && (
+        <div className="airtime-waive">
+          <label>
+            <input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} />{" "}
+            {w.waiveConfirm(Math.round((airtime.windowS || 3600) / 60))}
+          </label>
+          <button
+            disabled={!sure || busy}
+            onClick={async () => {
+              if (await command({ type: "waive_airtime", attestation: "SILENT_ONE_WINDOW" }, w.waiveSent)) setSure(false);
+            }}
+          >
+            {w.waiveButton}
+          </button>
+          <small>{w.waiveNote}</small>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function clock(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return "0:00";
   const s = Math.ceil(ms / 1000);
@@ -475,13 +518,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
             <Badge good={good}>{view.state}</Badge>
           </div>
           {view.airtime?.limited && view.airtime.bootChargeClearsInMs > 0 && (
-            <div className="alert airtime-wait" role="status">
-              <b>{view.airtime.ledgerReason === "missing" ? w.airtimeFirstBoot : w.airtimeFallback}</b>{" "}
-              <span className="mono">{clock(view.airtime.bootChargeClearsInMs)}</span>
-            </div>
-          )}
-          {view.airtime?.ledgerState === "restored" && (
-            <div className="alert airtime-wait" role="status">{w.airtimeRestored}</div>
+            <AirtimeWait airtime={view.airtime} w={w} busy={busy} command={command} />
           )}
           {view.resources?.bootCount > 1 &&
             ["PANIC", "TASK_WDT", "INTERRUPT_WDT", "OTHER_WDT", "BROWNOUT", "UNKNOWN"].includes(view.resources.resetReason) && (
@@ -845,8 +882,9 @@ function Diagnostics({ view, w, token, onError }) {
       {block("Airtime", [
         ["regional duty limit", view.airtime?.limited ? `${view.airtime.limitMs} ms per ${view.airtime.windowS} s` : "none"],
         ["used in window / available", view.airtime?.limited ? `${view.airtime.usedMs} / ${view.airtime.availableMs} ms` : "—"],
-        ["boot charge clears in", view.airtime?.limited ? clock(view.airtime.bootChargeClearsInMs) : "—"],
+        ["next frame fits in", view.airtime?.limited ? clock(view.airtime.bootChargeClearsInMs) : "—"],
         ["airtime ledger", view.airtime?.ledgerReason ?? "—"],
+        ["wait checkpoints / operator waiver", view.airtime?.limited ? `${view.airtime.checkpoints ?? 0} / ${view.airtime.waived ? "applied" : "no"}` : "—"],
         ["verified lease remaining / writes", view.airtime?.limited ? `${view.airtime.persistedLeaseMs} ms / ${view.airtime.ledgerWrites}` : "—"],
         ["TX time / transmissions", `${view.airtime?.txMs ?? 0} ms / ${view.airtime?.transmissions ?? 0}`],
         ["refused / frames deferred", `${view.airtime?.refused ?? 0} / ${view.airtime?.framesDeferred ?? 0}`],

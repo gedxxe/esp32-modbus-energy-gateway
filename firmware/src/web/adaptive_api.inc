@@ -163,12 +163,16 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
       !strcmp(s.airtime.ledgerReason, "restored") ? "restored" : "fallback";
   air["persistedLeaseMs"] = s.airtime.persistedLeaseUs / 1000;
   air["ledgerWrites"] = s.airtime.ledgerWrites;
+  air["checkpoints"] = s.airtime.checkpoints;
+  air["waived"] = s.airtime.waived;
   if (s.airtime.limited) {
     air["windowS"] = s.airtime.windowUs / 1000000ULL;
     air["limitMs"] = s.airtime.limitUs / 1000ULL;
     air["usedMs"] = s.airtime.usedUs / 1000ULL;
     air["availableMs"] = s.airtime.availableUs / 1000ULL;
-    air["bootChargeClearsInMs"] = s.airtime.bootChargeClearsUs > now ? (s.airtime.bootChargeClearsUs - now) / 1000ULL : 0;
+    // Time until the next frame fits the duty budget (first-boot charge or restored history).
+    air["bootChargeClearsInMs"] = s.airtime.bootChargeClearsUs == UINT64_MAX ? UINT32_MAX :
+        s.airtime.bootChargeClearsUs > now ? (s.airtime.bootChargeClearsUs - now) / 1000ULL : 0;
   }
   air["txMs"] = s.airtime.txUs / 1000ULL; air["transmissions"] = s.airtime.transmissions;
   air["refused"] = s.airtime.refused; air["framesDeferred"] = s.airtime.framesDeferred;
@@ -383,6 +387,9 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
   } else if (!strcmp(kind, "access")) {
     id = adaptive::saveAccess(d["password"] | "", d["code"] | "", error);
+  } else if (!strcmp(kind, "waive_airtime")) {
+    if (strcmp(d["attestation"] | "", "SILENT_ONE_WINDOW")) return text(req, 400, "Attestation required");
+    id = adaptive::waiveAirtime(error);
   } else if (!strcmp(kind, "consume")) {
     id = adaptive::consume(d["upTo"] | 0u, error);
   } else if (!strcmp(kind, "reboot")) {

@@ -1452,3 +1452,21 @@ dialog header h2 {
 }
 
 .alert.floating.link-down { border-color: #c98a00; background: #fff6e0; }
+
+.airtime-waive {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.airtime-waive label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-weight: 400;
+}
+.airtime-waive button {
+  justify-self: start;
+}
+.airtime-waive small {
+  opacity: 0.8;
+}
