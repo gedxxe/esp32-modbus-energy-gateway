@@ -10,6 +10,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
+#include <nvs.h>
 #include <nvs_flash.h>
 #include <esp_random.h>
 #include <esp_task_wdt.h>
@@ -21,6 +22,7 @@
 #include <new>
 #include <optional>
 #include "adaptive/gateway_provisioning.h"
+#include "airtime_ledger.h"
 #include "core/bytes.h"
 #include <esp_system.h>
 #include <esp_attr.h>
@@ -105,14 +107,44 @@ class NvsStorage final : public ConfigStorage {
   bool begin(const char *name, bool readOnly) override { return prefs_.begin(name, readOnly, kNvsPartition); }
   size_t getBytesLength(const char *key) override { return prefs_.isKey(key) ? prefs_.getBytesLength(key) : 0; }
   size_t getBytes(const char *key, void *bytes, size_t capacity) override {
-    return prefs_.isKey(key) ? prefs_.getBytes(key, bytes, capacity) : 0;
+    const size_t size = prefs_.isKey(key) ? prefs_.getBytes(key, bytes, capacity) : 0;
+    if (size >= identity.size() && !strcmp(key, kCredentialKey))
+      memcpy(identity.data(), bytes, identity.size());
+    return size;
   }
   size_t putBytes(const char *key, const void *bytes, size_t size) override { return prefs_.putBytes(key, bytes, size); }
   void end() override { prefs_.end(); }
+  std::array<uint8_t, kRecordPrefix> identity{};
 
  private:
   Preferences prefs_;
 };
+
+airtime_ledger::Restore loadAirtimeRecord(airtime_ledger::Record &record) {
+  using airtime_ledger::Restore;
+  nvs_handle_t handle;
+  esp_err_t result = nvs_open_from_partition(kNvsPartition, airtime_ledger::kNamespace, NVS_READONLY, &handle);
+  if (result == ESP_OK) {
+    size_t size = record.bytes.size();
+    result = nvs_get_blob(handle, airtime_ledger::kKey, record.bytes.data(), &size);
+    nvs_close(handle);
+    if (result == ESP_OK && size == record.bytes.size()) return Restore::RESTORED;
+  }
+  return result == ESP_ERR_NVS_NOT_FOUND ? Restore::MISSING : Restore::UNREADABLE;
+}
+
+bool storeAirtimeRecord(const airtime_ledger::Record &record) {
+  nvs_handle_t handle;
+  if (nvs_open_from_partition(kNvsPartition, airtime_ledger::kNamespace, NVS_READWRITE, &handle) != ESP_OK) return false;
+  airtime_ledger::Record readback;
+  size_t size = readback.bytes.size();
+  const bool ok = nvs_set_blob(handle, airtime_ledger::kKey, record.bytes.data(), record.bytes.size()) == ESP_OK &&
+      nvs_commit(handle) == ESP_OK &&
+      nvs_get_blob(handle, airtime_ledger::kKey, readback.bytes.data(), &size) == ESP_OK &&
+      size == readback.bytes.size() && readback.bytes == record.bytes;
+  nvs_close(handle);
+  return ok;
+}
 
 // --------------------------------------------------------- LittleFS adapter
 class FsOutboxFile final : public OutboxFile {
@@ -384,6 +416,7 @@ struct Runtime {
   NvsStorage storage;
   Sx1262Hardware hardware;
   RadioDriver radio{hardware};
+  airtime_ledger::Transport<> transport{radio, nowUs};
   SerialLogger logger;
   SecureLink security;
   PayloadPort payload{StationSink::deliver, &sink};
@@ -459,10 +492,12 @@ void copyLink(const MulticlientTelemetry &t) {
   l.airtimeWaiting = t.airtimeWaiting; l.bitmapSeen = t.bitmap.seen; l.bitmapFrame = t.bitmap.frame;
   l.bitmapAccepted = t.bitmap.accepted; l.bitmapRound = t.bitmap.round;
   l.logDropped = rt->logger.dropped();
-  const AirtimeAccountant &acct = rt->radio.airtime();
+  const auto &acct = rt->transport.ledger;
   auto &a = local.airtime;
   const uint64_t now = nowUs();
   a.limited = acct.limited();
+  a.ledgerReason = airtime_ledger::restoreName(acct.result());
+  a.persistedLeaseUs = acct.leaseUs(); a.ledgerWrites = acct.writes();
   a.availableUs = a.limited ? acct.availableUs(now) : 0;
   a.usedUs = acct.usedUs(0, now); a.limitUs = acct.limitUs(0); a.windowUs = acct.windowUs(0);
   a.txUs = acct.totals().txUs; a.transmissions = acct.totals().transmissions;
@@ -473,6 +508,7 @@ void radioTask(void *) {
   if (esp_task_wdt_add(nullptr) != ESP_OK) { fail(State::RADIO_RECOVERY, "radio_watchdog_failed"); idleForever(); }
   auto &storage = rt->storage; auto &radio = rt->radio; auto &logger = rt->logger;
   auto &security = rt->security; auto &link = rt->link;
+  auto &transport = rt->transport; auto &ledger = transport.ledger;
   snprintf(local.scheduler, sizeof(local.scheduler), "%s", multiclient::schedulerRuleName(multiclient::kFirmwareSchedulerRule));
   DeviceConfig config{};
   const char *error = NvsConfigStore(storage).load(config);
@@ -508,15 +544,16 @@ void radioTask(void *) {
   xSemaphoreGive(viewMutex);
   const auto &profile = *regulatory::find(config.site.profile);
   const auto rules = regulatory::accessRules(profile, true);
+  airtime_ledger::Record record;
+  using airtime_ledger::Restore;
+  const auto loaded = rules.duty.active() || rules.dwell.active() ? loadAirtimeRecord(record) : Restore::UNLIMITED;
   const uint64_t bootUs = nowUs();
-  radio.configureAirtime(rules, bootUs);
-  if (rules.duty.active() || rules.dwell.active()) {
-    const uint64_t window = std::max(rules.duty.active() ? rules.duty.windowUs : 0, rules.dwell.active() ? rules.dwell.windowUs : 0);
-    local.airtime.bootChargeClearsUs = bootUs + regulatory::airtimeRetentionUs(window);
-    Serial.printf("[Adaptive] %s duty-limited: the first Beacon waits until the boot charge clears in about %lu s. "
-                  "Do not reboot repeatedly; every reset restarts this wait.\n",
-                  regionalProfileName(config.site.profile), (unsigned long)(regulatory::airtimeRetentionUs(window) / 1000000ULL));
-  }
+  ledger.configure(rules, {storage.identity, uint8_t(config.site.profile), config.site.revision},
+                   bootUs, loaded == Restore::RESTORED ? &record : nullptr, loaded);
+  ledger.expectFrame(multiclient::gatewayFrameTxUs(std::min<uint16_t>(population, multiclient::kMaxClients)));
+  local.airtime.limited = ledger.limited();
+  local.airtime.ledgerReason = airtime_ledger::restoreName(ledger.result());
+  local.airtime.bootChargeClearsUs = ledger.fallbackUntilUs();
   logger.begin(config);
   fail(State::RADIO_INITIALIZING, "");
   int16_t code = probeRadio(radio, config.rf);
@@ -527,10 +564,11 @@ void radioTask(void *) {
     code = probeRadio(radio, config.rf);
   }
   logEvent("SX1262 ready; Adaptive Gateway scheduling");
-  link.emplace(config, radio, logger, rt->payload, security.population(), config.payloadCeiling, security, true,
+  link.emplace(config, transport, logger, rt->payload, security.population(), config.payloadCeiling, security, true,
                kFirmwareAdrRule, multiclient::kFirmwareSchedulerRule);
   local.error[0] = 0;
   uint32_t lastView = 0;
+  uint64_t nextLedgerWrite = 0;
   int16_t restart = 0;
   for (;;) {
     esp_task_wdt_reset();
@@ -545,9 +583,20 @@ void radioTask(void *) {
       continue;
     }
     const uint64_t now = nowUs();
-    const RadioEvent event = radio.poll(now);
+    const RadioEvent event = transport.poll(now);
     sink.setNow(now);
     link->update(now, event, true);
+    const uint64_t quietNow = nowUs();
+    if (quietNow >= nextLedgerWrite && !radio.irqPending() &&
+        link->safeToRefreshDisplay(quietNow, airtime_ledger::kFlashGapUs) &&
+        ledger.prepare(quietNow, record)) {
+      const bool verified = storeAirtimeRecord(record);
+      ledger.confirm(verified);
+      if (!verified) {
+        logEvent("Adaptive airtime lease write or readback failed");
+        nextLedgerWrite = nowUs() + 5000000;
+      }
+    }
     Completion c;
     while (xQueueReceive(completionQ, &c, 0) == pdTRUE) sink.completed(c.key, c.result);
     const MulticlientTelemetry t = link->telemetry();
@@ -703,7 +752,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(1500)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "44beb33b0cc35efeb27fe773c6a7d6e476a947b3"; }
+const char *clientCommit() { return "de92d0f68a25d999083f7ef6c44ce8d09fa64b4e"; }
 
 } // namespace adaptive
 } // namespace gw

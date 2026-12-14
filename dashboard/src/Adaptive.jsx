@@ -21,8 +21,9 @@ const words = {
     sinceCheckpoint: "Since last checkpoint",
     noPower: "No power-meter record has been received yet.",
     checkpoints: "Checkpoints received",
-    airtimeWait: "Regional duty budget: the gateway stays silent until its boot charge clears",
-    airtimeHint: "Every reboot restarts this wait. Do not power-cycle during the trial.",
+    airtimeFirstBoot: "First boot wait",
+    airtimeFallback: "Airtime history unavailable. Waiting for the regional duty window to clear",
+    airtimeRestored: "Airtime history restored from flash. The gateway still waits for an available duty budget.",
     resetWarn: "The gateway restarted",
     resets: "Reset reason / boots since power-on",
     outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
@@ -103,8 +104,9 @@ const words = {
     sinceCheckpoint: "Sejak checkpoint terakhir",
     noPower: "Belum ada record power meter yang diterima.",
     checkpoints: "Checkpoint diterima",
-    airtimeWait: "Batas duty regional: gateway diam sampai jatah airtime saat boot bebas",
-    airtimeHint: "Setiap reboot mengulang waktu tunggu ini. Jangan mematikan perangkat selama trial.",
+    airtimeFirstBoot: "Waktu tunggu boot pertama",
+    airtimeFallback: "Riwayat airtime tidak tersedia. Menunggu periode batas duty regional berakhir",
+    airtimeRestored: "Riwayat airtime dipulihkan dari flash. Gateway tetap menunggu jatah duty tersedia.",
     resetWarn: "Gateway mengalami restart",
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
     outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
@@ -450,8 +452,12 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           </div>
           {view.airtime?.limited && view.airtime.bootChargeClearsInMs > 0 && (
             <div className="alert airtime-wait" role="status">
-              <b>{w.airtimeWait}:</b> <span className="mono">{clock(view.airtime.bootChargeClearsInMs)}</span>. {w.airtimeHint}
+              <b>{view.airtime.ledgerReason === "missing" ? w.airtimeFirstBoot : w.airtimeFallback}</b>{" "}
+              <span className="mono">{clock(view.airtime.bootChargeClearsInMs)}</span>
             </div>
+          )}
+          {view.airtime?.ledgerState === "restored" && (
+            <div className="alert airtime-wait" role="status">{w.airtimeRestored}</div>
           )}
           {view.resources?.bootCount > 1 && (
             <div className="alert error" role="alert">
@@ -798,6 +804,8 @@ function Diagnostics({ view, w, token, onError }) {
         ["regional duty limit", view.airtime?.limited ? `${view.airtime.limitMs} ms per ${view.airtime.windowS} s` : "none"],
         ["used in window / available", view.airtime?.limited ? `${view.airtime.usedMs} / ${view.airtime.availableMs} ms` : "—"],
         ["boot charge clears in", view.airtime?.limited ? clock(view.airtime.bootChargeClearsInMs) : "—"],
+        ["airtime ledger", view.airtime?.ledgerReason ?? "—"],
+        ["verified lease remaining / writes", view.airtime?.limited ? `${view.airtime.persistedLeaseMs} ms / ${view.airtime.ledgerWrites}` : "—"],
         ["TX time / transmissions", `${view.airtime?.txMs ?? 0} ms / ${view.airtime?.transmissions ?? 0}`],
         ["refused / frames deferred", `${view.airtime?.refused ?? 0} / ${view.airtime?.framesDeferred ?? 0}`],
       ])}

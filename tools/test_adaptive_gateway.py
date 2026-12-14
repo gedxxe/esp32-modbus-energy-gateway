@@ -36,6 +36,10 @@ def main():
     includes = [f"-I{LIB / 'include'}", f"-I{LIB / 'src'}", f"-I{ROOT / 'firmware/lib/StationContract/include'}",
                 f"-I{ROOT / 'firmware/include'}", f"-I{mbed / 'include'}", f"-I{SUPPORT}",
                 '-DMBEDTLS_CONFIG_FILE="secure_mbedtls_config.h"']
+    ledger = build / f"airtime-ledger{'-san' if args.sanitize else ''}"
+    subprocess.run(["g++", *cxx_flags(args.sanitize), *includes,
+                    str(ROOT / "tests/adaptive/test_airtime_ledger.cpp"), "-o", str(ledger)], check=True)
+    subprocess.run([str(ledger)], check=True)
     for rule in (1, 0):
         binary = build / f"gateway-core-s{rule}{'-san' if args.sanitize else ''}"
         cmd = ["g++", *cxx_flags(args.sanitize), f"-DADAPTIVE_LORA_SCHEDULER={rule}", *includes,
