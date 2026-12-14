@@ -2,6 +2,8 @@
 
 Branch `LoraExperimentalv0.1.0` of this repository starts at gateway production `main` = `backup-main` = `01a9c9a5a1d4e244f223d72a0f0ba671aa0a945f`. It implements the Gateway peer of the Energy Station Client branch `LoraExperimentalv0.1.0` at `6a9ad29f954b203cb22b253547893d3899b95be8` (production baseline `5a5d2c476273e6ec6ad3b4e1f72082a2d139b270`), using Adaptive-LoRa `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` (0.3.0-alpha.1). On 2026-12-14 the Client branch head and the upstream `main` head were exactly those commits, so the pinned revisions are also the current ones; no newer upstream code had to be evaluated. No commit touched `main`, the Client repository or the upstream repository.
 
+**Sync update (2026-12-14, later).** The Client branch advanced to `44beb33b0cc35efeb27fe773c6a7d6e476a947b3`, which only adds Serial diagnostics (duty-wait notice, `[Adaptive] heap` line every 30 s). The 12 contract headers are byte-identical, so the Gateway now pins `44beb33`; every test below was re-run against it.
+
 Evidence categories used below: SOURCE REVIEW, NATIVE TEST, HOST STATE MACHINE (production link code over a simulated channel), MODEL, FIRMWARE BUILD, PHYSICAL HARDWARE, LIVE DATABASE. Nothing in this record is PHYSICAL HARDWARE or LIVE DATABASE evidence.
 
 ## 1. Architecture before and after
@@ -116,17 +118,17 @@ The radio worker subscribes to the task watchdog, leaves it only for the bounded
 
 | Bytes | Original C3 baseline (`esp32c3`) | `heltec_v3` (wire v1) | Adaptive ROTATION | Adaptive FRESHNESS |
 |---|---:|---:|---:|---:|
-| Static RAM (of 327,680) | 96,296 | 105,020 | 154,164 | 154,164 |
-| Application flash | 1,234,949 (of 2 MiB) | 1,116,663 (of 3 MiB) | 1,171,511 | 1,171,511 |
-| `firmware.bin` | — | 1,133,904 | 1,191,392 | 1,191,392 |
-| Outbox index / sink / published Client copies | — | — | 32,816 / 26,824 / 26,624 | same |
-| Provisioning buffer | — | — | 8,193 | same |
+| Static RAM (of 327,680) | 96,296 | 105,020 | 93,164 | 93,164 |
+| Application flash | 1,234,949 (of 2 MiB) | 1,118,583 (of 3 MiB) | 1,149,935 | 1,149,935 |
+| Outbox index (static) | — | — | 32,816 | same |
+| Client table + HTTP copy (heap, once at boot) | — | — | 2 × 208 B per registered Client | same |
+| Provisioning buffer (heap, only while a command is pending) | — | — | CSV size (≤ 8 KiB) | same |
 | Runtime object (heap, printed at boot) | — | — | NOT MEASURED | NOT MEASURED |
 | Free / largest / minimum internal heap | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED |
 | Stack high-water marks | NOT MEASURED | NOT MEASURED | NOT MEASURED (reported live in Diagnostics) | NOT MEASURED |
 | Crypto, Beacon/Grant, sink, flash write latency | — | — | NOT MEASURED (`worstSinkUs`, `worstCryptoTx/RxUs`, `worstWriteUs` exposed) | NOT MEASURED |
 
-The ESP32-S3 static RAM figure is FIRMWARE BUILD evidence only; runtime heap is not inferred from it. The adaptive build serves no TLS (AP-only), so the Client's TLS headroom constraints do not apply to the Gateway.
+The first Adaptive build used 154,164 B of static RAM; sizing the Client tables to the provisioned registry and allocating the provisioning buffer on demand removed 61 kB. The Heltec V3.4 has no PSRAM. The stock Arduino SDK still probes for it once at start-up (`CONFIG_SPIRAM=1` without `CONFIG_SPIRAM_BOOT_INIT`), logs the failure and continues with internal RAM; the firmware never allocates from PSRAM and reports `psram=absent` at boot. The ESP32-S3 static RAM figure is FIRMWARE BUILD evidence only; runtime heap is not inferred from it. The adaptive build serves no TLS (AP-only), so the Client's TLS headroom constraints do not apply to the Gateway.
 
 ## 9. Diagnostics
 
@@ -139,7 +141,9 @@ The ESP32-S3 static RAM figure is FIRMWARE BUILD evidence only; runtime heap is 
 | Vendor hashes vs upstream c95ee94 and Client 6a9ad29, self-test | SOURCE REVIEW | PASS (42 + 12 files) |
 | Gateway core: Client codec vectors, outbox, sink policy, provisioning gate (`test_adaptive_gateway.py`, ASan+UBSan run too) | NATIVE TEST | PASS 93/93 per scheduler |
 | Client ↔ Gateway (`test_client_gateway_compatibility.py`): PTP with 17/25/29/32-byte records, lost signed bitmaps, Gateway reset between storage and ACK, Client reset before cursor commit, PTMP 2/4/8/16/32 Clients, profile gates | HOST STATE MACHINE | PASS 495/495 FRESHNESS, 495/495 ROTATION |
-| Seed-228 sweep investigation | HOST STATE MACHINE | PASS (see §7) |
+| Seed-228 sweep investigation, including deliveries attributed to the Gateway ID (0) and 1/2/4/8-Client networks | HOST STATE MACHINE | PASS (see §7) |
+| Real credentials: upstream `secure_provision.py` output for a bench profile (US_FCC_15_249) and `ID_920_923`, through the Gateway gate and the Client's own `parseCredentialCsv` + `validateProfile`, then the production link with the real `AirtimeAccountant`, including a Gateway reboot | HOST STATE MACHINE | PASS 23/23 and 28/28 per scheduler; first ID transmission 3,660 s after boot; worst Gateway airtime 14.0 s of 36 s per hour |
+| Client branch native suite (`tools/test.ps1`) with the new diagnostics | NATIVE TEST | PASS |
 | Wire-v1 native regression (`test_native.py`) | NATIVE TEST | PASS 926 assertions + vectors |
 | Dashboard: adaptive console test | NATIVE TEST (jsdom, generated bundle) | PASS |
 | Dashboard: existing bundle test `1,234.567 kWh` | NATIVE TEST | FAIL on this workstation, also FAIL on unmodified `backup-main`: Indonesian Windows locale formats `1.234,567`. Pre-existing environment issue, not a regression. |
@@ -154,7 +158,38 @@ Host PTMP timings (HOST STATE MACHINE, ideal channel, 2 durable + 1 telemetry re
 
 The existing gateway has no station-mode Wi-Fi or HTTPS uplink and is not authorized to impersonate stations on the website. The Client keeps its own HTTPS path and cursor. This experiment stops at the durable local outbox and the CSV export (`sequence, client, kind, day, index, captured_utc, …, bytes_hex`). A future forwarder should map records through the Client's existing `lora_app::toWebsiteEvent` contract with the station's legitimate binding; that interface change on the website side is out of scope and needs separate authorization.
 
-## 12. Hardware commissioning procedure (not yet performed)
+## 12. Trial flash procedure (Bahasa Indonesia, belum dilakukan di hardware)
+
+Bukti di dokumen ini adalah software. Langkah berikut adalah cara paling aman untuk membuktikan komunikasi fisik pertama. Hentikan trial jika salah satu tanda bahaya muncul.
+
+**Persiapan.** Dua Heltec WiFi LoRa 32 V3.4 varian 915 MHz, antena terpasang di kedua board **sebelum** dinyalakan, kabel USB data, Serial Monitor 115200 baud. Beri label "GATEWAY" dan "CLIENT" agar tidak salah flash.
+
+**1. Pilih profil RF.** Kredensial mengikat frekuensi, daya, profil regional, antena dan loss feeder; kedua sisi harus berasal dari satu folder hasil generator yang sama.
+- Lapangan Indonesia: `ID_920_923`, frekuensi 920,0625–922,9375 MHz (mis. 922000 kHz), EIRP ≤ 20 dBm (Client) / 26 dBm (Gateway). Profil ini **mewajibkan Gateway menyatakan band filter** (`--band-filter`) dan duty 1 % per jam: **setiap boot kedua perangkat diam ±61 menit** sebelum Beacon/Request pertama.
+- Bench jarak dekat: profil daya sangat rendah tanpa duty (mis. `US_FCC_15_249`, −9 dBm) memberi kontak dalam ±15 detik. Pastikan pemakaian frekuensi/daya ini diizinkan di lokasi Anda.
+
+**2. Buat kredensial** (terminal komputer, di checkout Adaptive-LoRa, folder output di luar repo dan jangan di-commit):
+
+```bash
+python tools/secure_provision.py --out <folder-privat> --network 7 --gateway 1 --clients 1 \
+  --interval-ms 3000 --workload application --payload-bytes 32 \
+  --frequency-khz 922000 --tx-power-dbm 10 --rf-profile ID_920_923 \
+  --antenna-gain-dbi <gain-antena> --feeder-loss-db <loss> --band-filter
+```
+
+Hasil: `gateway-1.csv` dan `client-2.csv` (Client ID 2 untuk registry 1 Client).
+
+**3. Gateway.** Instalasi pertama pada board **gateway** (bukan Client): hapus flash dulu agar partisi baru `alora_nvs` dan LittleFS bersih, `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t erase`, lalu `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload`. Tanpa erase, sisa firmware lama di area itu membuat outbox offline (banner merah) dan NVS baru diinisialisasi ulang saat provisioning. **Jangan pernah erase board Client** yang menyimpan arsip produksi. Serial harus menampilkan `[Boot] reset=POWER_ON ... psram=absent`, SSID AP, password dan kode akses. Buka 192.168.4.1 → **Provisioning** → tempel `gateway-1.csv` → **Verify and save** → **Reboot gateway**. Setelah reboot: status `WAITING_FOR_AIRTIME` (profil Indonesia, banner menunjukkan hitung mundur) atau `BEACONING_NO_CLIENT_YET`.
+
+**4. Client.** Dari repo Client branch `LoraExperimentalv0.1.0`: `pio run -d firmware -e heltec_v3 -t upload` (preset FRESHNESS bawaan). Di dashboard Client, panel LoRa: unggah `client-2.csv`, pilih stack Adaptive-LoRa, simpan, reboot. Serial Client menampilkan pemberitahuan tunggu duty dan baris `[Adaptive] heap ...` tiap 30 detik.
+
+**5. Bukti komunikasi.** Jangan reboot selama menunggu. Serial Gateway: `V3_BEACON_TX` → `V3_REQUEST_RX` → `V3_GRANT_TX` → `V3_DATA_RX` → `V3_BITMAP_TX`. Dashboard Gateway: Client #2 berubah **Connected**, RSSI/SNR muncul. Data hanya dikirim bila Client punya record: checkpoint daya pada 06:00–08:00 dan 17:00–19:00 WIB, gas tiap jam pada mode gas, atau telemetri live sesuai kebijakan Client (bawaan: hanya saat HTTPS offline, minimal 10 menit; untuk trial pilih kebijakan "always" di dashboard Client). Record durable pertama tampil `durable_queued_refused_until_verified`, percobaan berikutnya `durable_verified_ack`, lalu muncul di **Received data**, **Power meters** (odometer kWh) atau **Flow meters** (gauge).
+
+**Catatan build di satu PC.** Client memakai SDK kustom (`custom_sdkconfig`, dibangun ±18 menit), gateway memakai SDK Arduino bawaan. Pioarduino menyimpan satu SDK bersama, jadi berpindah build Client ↔ gateway memicu bangun ulang/instal ulang SDK. Itu normal, hanya lambat; jangan menjalankan dua build bersamaan.
+
+**6. Tanda bahaya — hentikan trial.** `[Boot] reset=` selain `POWER_ON`/`SOFTWARE`/`EXTERNAL_PIN` (mis. `PANIC`, `TASK_WDT`, `BROWNOUT`), banner "gateway restarted" di dashboard, `[Heap] ... min=` di bawah ±20000 atau `largest=` di bawah ±8000 pada salah satu perangkat, `security_profile_mismatch` (kredensial dari folder berbeda), `NO_VALID_CREDENTIALS`. Simpan log Serial (tanpa kunci) untuk analisis.
+
+## 12b. Hardware commissioning stages (reference)
 
 Use one Gateway and one Client (both Heltec V3.4, 915 MHz variant) with antennas or attenuated 50-ohm loads, stable 5 V supplies and an authorized RF profile. Serial Monitor 115200 baud on both; redact credentials and identifiers before sharing output.
 
@@ -173,7 +208,9 @@ Use one Gateway and one Client (both Heltec V3.4, 915 MHz variant) with antennas
 - A conflicting immutable record (same identity, different bytes) is refused forever; the Client keeps retrying and the dashboard shows `durable_conflict_refused`. This needs an operator decision; the Client is not stopped.
 - The outbox refuses new durable records when 2048 unexported records are retained; export regularly.
 - FRESHNESS cold-start coverage in very large registries (§7).
-- RAM: 154 kB static plus the heap runtime object; runtime heap margins must be measured on the board.
+- RAM: 93 kB static plus the heap runtime object; runtime heap margins must be measured on the board (`[Heap]` lines every 30 s on both peers).
+- Indonesian profile: a Gateway credential needs a declared band filter, and both peers are silent for about 61 minutes after every boot (accountant boot charge). Repeated reboots during a trial restart that wait.
+- Client heap: the station's measured floor with wire v1, three dashboard tabs and TLS was 12,816 B; the Adaptive runtime adds about 44 kB at boot (fails closed with `runtime_allocation_failed` if unavailable). Keep one dashboard tab open during the trial and watch the Client's `[Adaptive] heap` line.
 
 ## 14. Rollback
 

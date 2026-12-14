@@ -10,6 +10,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
+#include <nvs_flash.h>
 #include <esp_random.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
@@ -253,6 +254,21 @@ void publishStorage(StorageStatus &s) {
   if (xSemaphoreTake(viewMutex, pdMS_TO_TICKS(50)) == pdTRUE) { storageView = s; xSemaphoreGive(viewMutex); }
 }
 
+// The dedicated alora_nvs partition must hold a readable NVS layout. On a board
+// that previously ran other firmware, these 20 KiB contain foreign bytes and
+// nvs_flash_init_partition fails, so neither credentials nor the session
+// number could ever be stored. Such a partition holds nothing this firmware
+// can read; the operator's explicit provisioning command re-initializes it.
+// A readable partition (and its Gateway session number) is never erased.
+const char *prepareNvs() {
+  esp_err_t e = nvs_flash_init_partition(kNvsPartition);
+  if (e == ESP_OK) return nullptr;
+  if (e != ESP_ERR_NVS_NO_FREE_PAGES && e != ESP_ERR_NVS_NEW_VERSION_FOUND) return "alora_nvs_init_failed";
+  logEvent("alora_nvs held no readable NVS layout; re-initialized for provisioning");
+  if (nvs_flash_erase_partition(kNvsPartition) != ESP_OK) return "alora_nvs_erase_failed";
+  return nvs_flash_init_partition(kNvsPartition) == ESP_OK ? nullptr : "alora_nvs_init_failed";
+}
+
 void provisionJob(uint32_t id) {
   static GatewayBundle bundle;  // ~2.2 KB, storage task only.
   static SecureLink check;      // Full SecureLink::load on the copy before any write.
@@ -267,6 +283,7 @@ void provisionJob(uint32_t id) {
     BundleStorage copy(bundle);
     error = check.load(copy, bundle.config, entropy);
   }
+  if (!error) error = prepareNvs();
   if (!error) {
     Preferences p;
     uint8_t verify[kMaxGatewayRecord];
@@ -464,6 +481,9 @@ void radioTask(void *) {
   if (!error) error = security.load(storage, config, entropy);
   if (!error && !security.profileBound()) error = "gateway_requires_al08_credential";
   if (error) {
+    const esp_err_t nvs = nvs_flash_init_partition(kNvsPartition);
+    if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND)
+      error = "alora_nvs_unreadable_provision_to_reinitialize";
     logEvent("Adaptive Gateway: no valid credentials; radio stays off");
     fail(State::NO_VALID_CREDENTIALS, error);
     idleForever();
@@ -683,7 +703,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(1500)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "6a9ad29f954b203cb22b253547893d3899b95be8"; }
+const char *clientCommit() { return "44beb33b0cc35efeb27fe773c6a7d6e476a947b3"; }
 
 } // namespace adaptive
 } // namespace gw

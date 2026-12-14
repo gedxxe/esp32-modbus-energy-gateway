@@ -7,7 +7,7 @@
 // Each file goes through the parser and gate of the side that will receive it
 // in the field: gateway-1.csv through this Gateway's parseGatewayCsv +
 // SecureLink pre-check, client-*.csv through the Client's own
-// parseCredentialCsv + validateProfile (6a9ad29). The accepted bytes are then
+// parseCredentialCsv + validateProfile (pinned Client commit). The accepted bytes are then
 // loaded by the production SecureLink/NvsConfigStore on each node and the
 // production MulticlientLink runs over a simulated channel whose transmit path
 // enforces the REAL AirtimeAccountant with the regional rules of the profile,

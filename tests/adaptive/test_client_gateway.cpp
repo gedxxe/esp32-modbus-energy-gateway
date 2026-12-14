@@ -4,7 +4,7 @@
 // Built only by tools/test_client_gateway_compatibility.py in a disposable tree:
 //  * Adaptive-LoRa c95ee94 sources and host fixtures from the upstream checkout
 //    (git archive). Both peers vendor these exact blobs (tools/check_vendor.py).
-//  * Client headers from the Client checkout at 6a9ad29: lora_app_payload.h
+//  * Client headers from the Client checkout at the pinned commit (44beb33): lora_app_payload.h
 //    (encoder), adaptive_lora_sender.h (retry/cursor policy) and
 //    adaptive_lora_profile.h (credential profile gate).
 //  * Gateway headers from this repository: station_sink.h, outbox.h,

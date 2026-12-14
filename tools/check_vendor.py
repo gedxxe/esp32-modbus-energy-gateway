@@ -2,7 +2,7 @@
 """Verify the two byte-for-byte vendored dependencies of the Adaptive Gateway.
 
 firmware/lib/AdaptiveLoRa     Adaptive-LoRa c95ee94 (identical to the Client copy)
-firmware/lib/StationContract  Energy Station Client 6a9ad29 application codec headers
+firmware/lib/StationContract  Energy Station Client 44beb33 application codec headers (identical to 6a9ad29)
 
 Without options only the recorded SHA-256 values are checked. With --upstream
 and/or --client, every recorded file is also compared with the blob at the
@@ -24,7 +24,7 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "6a9ad29f954b203cb22b253547893d3899b95be8"
+CLIENT_COMMIT = "44beb33b0cc35efeb27fe773c6a7d6e476a947b3"
 LOCAL_FILES = {".gitattributes", "PROVENANCE.md", "provenance.json", "library.json"}
 
 

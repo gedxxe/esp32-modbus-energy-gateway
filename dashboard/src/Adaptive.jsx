@@ -25,6 +25,7 @@ const words = {
     airtimeHint: "Every reboot restarts this wait. Do not power-cycle during the trial.",
     resetWarn: "The gateway restarted",
     resets: "Reset reason / boots since power-on",
+    outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
     provisioning: "Provisioning",
     diagnostics: "Diagnostics",
     eyebrow: "ADAPTIVE-LORA GATEWAY",
@@ -106,6 +107,7 @@ const words = {
     airtimeHint: "Setiap reboot mengulang waktu tunggu ini. Jangan mematikan perangkat selama trial.",
     resetWarn: "Gateway mengalami restart",
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
+    outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
     provisioning: "Provisioning",
     diagnostics: "Diagnostik",
     eyebrow: "GATEWAY ADAPTIVE-LORA",
@@ -454,6 +456,11 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           {view.resources?.bootCount > 1 && (
             <div className="alert error" role="alert">
               {w.resetWarn}: {view.resources.resetReason} ({view.resources.bootCount}×)
+            </div>
+          )}
+          {view.storage && view.storage.error && !view.storage.online && (
+            <div className="alert error" role="alert">
+              {w.outboxOffline} ({view.storage.error})
             </div>
           )}
           {view.state === "NO_VALID_CREDENTIALS" && (
