@@ -1,0 +1,5 @@
+# Energy Station application contract
+
+Header-only, unmodified copies of the Energy Station Client application codec and the headers it needs, from https://github.com/gedxxe/esp32-modbus-energy.git branch `LoraExperimentalv0.1.0`, commit `6a9ad29f954b203cb22b253547893d3899b95be8`. Paths in [provenance.json](provenance.json) are relative to the Client `firmware/` folder; `include/checkpoint_log.h` reaches `lib/FortMeter/src/MeterProfiles.h` through the same relative path as in the Client.
+
+`include/lora_app_payload.h` is the authoritative over-the-air application codec (magic 0x4D, version 1, 32-byte ceiling, kinds 1 to 3). The Gateway decodes received DATA with exactly this `fort::lora_app::decode`, so there is no second Gateway implementation of the byte layout. The remaining headers supply checkpoint targets, WIB day numbers, gas hour admission and meter profile identifiers. Licensed GPL-3.0-only like the Gateway. Never edit these files; refresh them from a newer reviewed Client commit and rerun `python tools/check_vendor.py` and the cross-repository test.

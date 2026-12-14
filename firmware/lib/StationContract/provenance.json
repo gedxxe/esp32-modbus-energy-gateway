@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/gedxxe/esp32-modbus-energy.git",
+  "branch": "LoraExperimentalv0.1.0",
+  "commit": "6a9ad29f954b203cb22b253547893d3899b95be8",
+  "source_root": "firmware",
+  "files": {
+    "include/checkpoint_log.h": "8ca7c58c74bf782e887dad863478bbd6decfde7c508ac2f4b0ce6647d14fc836",
+    "include/clock_guard.h": "23f2386d896661d9b59b5547b6345b1bdd9ca911fe8dc3aaeab34be0de7e8e14",
+    "include/energy.h": "27a9ae0b6290000e5112e89a5e9e2acf59447e030ddd8ab432882ddbedc23c4a",
+    "include/flow_hourly.h": "d613952274e403b7df39a6ee0a1dbfcc9bbaec95692e4ac9afa6007cae69f9b4",
+    "include/flow_meter.h": "560e6a01680f0e3c2f996327d731f943206fe0b23e113eb7252551e69497a61b",
+    "include/flow_settings.h": "74a427f47b3f1b2ae5962641b5cc362666e4169762ee49c9a48884713de02dce",
+    "include/iot_contract.h": "f193adb954f2612131c493da891b2c40283b517f70a66f811f9a8b7879ad12c0",
+    "include/iot_gas_contract.h": "d3f5809cb24127075e6663c2d23d8749f708d0cbfb260152a90d946355f73d4b",
+    "include/lora_app_payload.h": "d5cfbed2d0b704bee27f8625bfa93b343c800fbb665839b3380010bc60615946",
+    "include/settings_bank.h": "b090e50a7930e4fd3b1d07de33d2faf81dd62b3a7412fa79f00e1c200d451d31",
+    "include/verified_record.h": "2b851913caa6878f44cd0186129a913d423f0216d7035c6a90a24991eece0749",
+    "lib/FortMeter/src/MeterProfiles.h": "dd6be22b12ef8b9db760f13a24259b364db869ed7b82e11518adc1198da3004d"
+  }
+}
