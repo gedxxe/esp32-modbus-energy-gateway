@@ -45,7 +45,7 @@ function adaptiveStatus() {
     sink: { offers: 40, acknowledged: 30, refused: 10, queued: 10, durableStored: 10, durableDuplicates: 10 },
     storage: { mounted: true, online: true, capacity: 2048, stored: 2, unconsumed: 2, lastSequence: 2, consumed: 0 },
     resources: { freeInternal: 120000, largestInternal: 60000, minimumInternal: 90000, psram: false, resetReason: "POWER_ON", bootCount: 1 },
-    airtime: { limited: true, windowS: 3600, limitMs: 36000, usedMs: 36000, availableMs: 0, bootChargeClearsInMs: 1800000, txMs: 0, transmissions: 0, refused: 0, framesDeferred: 0 },
+    airtime: { limited: true, windowS: 3600, limitMs: 36000, usedMs: 36000, availableMs: 0, bootChargeClearsInMs: 1800000, txMs: 0, transmissions: 0, refused: 0, framesDeferred: 0, ledgerState: "fallback", ledgerReason: "missing", persistedLeaseMs: 0, ledgerWrites: 0 },
     result: { id: 0, done: false, ok: false, message: "" },
     clients: [
       client(0, 2, {
@@ -80,6 +80,7 @@ const records = [
 test("adaptive console lists connected Clients, data timestamps and the Client-style flow gauge", async () => {
   const errors = [];
   const calls = [];
+  const status = adaptiveStatus();
   const vc = new VirtualConsole();
   vc.on("jsdomError", (e) => errors.push(e.message));
   const dom = new JSDOM(html, {
@@ -92,7 +93,7 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
         calls.push({ path, options });
         const body =
           path === "/api/status"
-            ? adaptiveStatus()
+            ? status
             : path.startsWith("/api/records")
               ? { online: true, lastSequence: 2, consumed: 0, oldest: 1, records: path.endsWith("after=0") ? records : [] }
               : { id: 7 };
@@ -128,7 +129,11 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   assert.ok(text().includes("2025-12-08 11:00:01 WIB"), "checkpoint capture time shown in WIB");
   assert.ok(text().includes("current not reported"), "missing current is not rendered as zero");
   assert.ok(text().includes("session 3"));
-  assert.match(d.querySelector(".alert.airtime-wait").textContent, /Regional duty budget.*30:00/, "airtime boot-charge ETA shown");
+  assert.match(d.querySelector(".alert.airtime-wait").textContent, /First boot wait.*30:00/, "airtime boot-charge ETA shown");
+  Object.assign(status.airtime, { ledgerState: "restored", ledgerReason: "restored", bootChargeClearsInMs: 0,
+    persistedLeaseMs: 3800, ledgerWrites: 1 });
+  await wait(1200);
+  assert.match(d.querySelector(".alert.airtime-wait").textContent, /restored from flash/);
   assert.ok(!text().includes("The gateway restarted"), "no reset warning after a single cold boot");
   click("Power meters");
   await wait(150);

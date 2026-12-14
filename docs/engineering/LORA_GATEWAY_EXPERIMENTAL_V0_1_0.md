@@ -92,7 +92,17 @@ Install `gateway-1.csv` through the Gateway dashboard **Provisioning** page (ver
 
 ## 7. FRESHNESS and ROTATION
 
-Group selection, PositionHistory (128 positions, 1/16 decay per aired turn), request and conditional-delivery estimates, expected age reduction, saturation protection, forced revisit at twice the rotation sweep (longest wait first), exact reservation of at most 8 positions on the 15 s lattice and airtime admission are all the unmodified upstream implementation. The Gateway passes `kFirmwareSchedulerRule` explicitly to `MulticlientLink` and reports `schedulerRuleName()` of that value in `/api/status`, the dashboard footer and the Serial `status` command. The FRESHNESS and ROTATION images differ (84 bytes) and the build log prints the compiled rule. Scheduler decision reasons and PositionHistory are private to the upstream class and are not exposed without modifying vendored files; per-Client contact, delivery and refusal counters are exposed instead.
+Group selection, PositionHistory (128 positions, 1/16 decay per aired turn), request and conditional-delivery estimates, expected age reduction, saturation protection, forced revisit at twice the rotation sweep (longest wait first) and exact reservation of at most 8 positions on the 15 s lattice use the upstream implementation. The Gateway passes `kFirmwareSchedulerRule` explicitly to `MulticlientLink` and reports `schedulerRuleName()` of that value in `/api/status`, the dashboard footer and the Serial `status` command. Scheduler decision reasons and PositionHistory remain private to the upstream class. Per-Client contact, delivery and refusal counters are exposed.
+
+### Persistent airtime ledger
+
+`MulticlientLink` uses the `RadioTransport&` constructor with the shared project wrapper. The vendored `RadioDriver&` overload delegates to that constructor and only assigns `gatewayAirtime_` when `kDutyPricing` is enabled. Both Gateway presets and the Client use the upstream default `OFF`. The transport preserves the frame admission check through `reserveFrame()` and packet admission through `transmit()`. The driver's own accountant has no configured access rule. Its TX counters still distinguish definite no-start refunds from ambiguous starts and report how much airtime was settled after TX completion.
+
+On a duty-limited profile, the transport records completed charges in 65 buckets at a resolution of 1/64 of the regional window. The completion timestamp selects the bucket. Before a packet starts, both the current regional budget and the verified lease must cover nominal airtime plus the TX watchdog. On completion, the unused part returns to the RAM lease. An ambiguous start retains the maximum charge until the watchdog interval passes.
+
+The Gateway radio worker commits and reads back a CRC-protected record in `alora_nvs`, namespace and key `alora_air/ledger`, during a quiet link phase. The Client hands the record to core 1 for its flash write and readback. Each record covers the bucket history at the time of the write plus a lease capped by the available regional budget. Normal renewal adds up to 2 s above the frame's maximum airtime and 2 s TX watchdog. The worker stops admitting TX on the previous lease when a replacement write starts. It can grant the new lease only after exact readback. A reset between committing and admitting a packet can therefore overcount a lease. A reset during TX still has a committed record that covers the maximum possible charge.
+
+At reboot, restore retains the relative bucket ages at the last snapshot and charges the full saved lease as recent usage. Time spent off and time since the snapshot are given zero credit. The short TX watchdog interval also covers a radio that outlives a processor reset. A missing or rejected record causes a full boot charge. The record is bound to the public credential generation and role, profile revision and regional access rules. These limits apply to the running Adaptive stack. Returning from an older image or an independently transmitting stack requires invalidating any retained airtime ledger before Adaptive transmission can resume safely.
 
 **Upstream discrepancy (seed 228).** Reproduced with the unmodified soak network (`--investigate-sweep`), HOST STATE MACHINE:
 
@@ -108,7 +118,7 @@ The soak harness aborts on any duplicate application delivery or false ACK, so t
 
 | Context | Core | Priority | Stack | Owns |
 |---|---|---|---|---|
-| `alora-radio` | 1 | 5 | 12,288 | SPI, SX1262, DIO1 latch (upstream ISR), SecureLink, MulticlientLink, sink, `alora_ses` |
+| `alora-radio` | 1 | 5 | 12,288 | SPI, SX1262, DIO1 latch (upstream ISR), SecureLink, MulticlientLink, sink, `alora_ses`, `alora_air` |
 | `alora-storage` | 0 | 2 | 8,192 | LittleFS, outbox, consumed cursor, provisioning NVS writes |
 | httpd | any | 1 | 12,288 (unchanged) | snapshot copy, bounded commands, chunked JSON |
 | Arduino loop | 1 | 1 | default | Serial `status`/`help` |
@@ -118,8 +128,8 @@ The radio worker subscribes to the task watchdog, leaves it only for the bounded
 
 | Bytes | Original C3 baseline (`esp32c3`) | `heltec_v3` (wire v1) | Adaptive ROTATION | Adaptive FRESHNESS |
 |---|---:|---:|---:|---:|
-| Static RAM (of 327,680) | 96,296 | 105,020 | 93,164 | 93,164 |
-| Application flash | 1,234,949 (of 2 MiB) | 1,118,583 (of 3 MiB) | 1,149,935 | 1,149,935 |
+| Static RAM (of 327,680) | 96,296 | 105,020 | 93,188 | 93,188 |
+| Application flash | 1,234,949 (of 2 MiB) | 1,118,791 (of 3 MiB) | 1,157,607 | 1,157,607 |
 | Outbox index (static) | — | — | 32,816 | same |
 | Client table + HTTP copy (heap, once at boot) | — | — | 2 × 208 B per registered Client | same |
 | Provisioning buffer (heap, only while a command is pending) | — | — | CSV size (≤ 8 KiB) | same |
@@ -130,29 +140,35 @@ The radio worker subscribes to the task watchdog, leaves it only for the bounded
 
 The first Adaptive build used 154,164 B of static RAM; sizing the Client tables to the provisioned registry and allocating the provisioning buffer on demand removed 61 kB. The Heltec V3.4 has no PSRAM. The stock Arduino SDK still probes for it once at start-up (`CONFIG_SPIRAM=1` without `CONFIG_SPIRAM_BOOT_INIT`), logs the failure and continues with internal RAM; the firmware never allocates from PSRAM and reports `psram=absent` at boot. The ESP32-S3 static RAM figure is FIRMWARE BUILD evidence only; runtime heap is not inferred from it. The adaptive build serves no TLS (AP-only), so the Client's TLS headroom constraints do not apply to the Gateway.
 
+Both Adaptive presets used 93,164 B of static RAM and 1,150,775 B of application flash before the ledger change. The corresponding wire-v1 baseline was 105,020 B and 1,118,711 B. The new ledger record is 342 B, and the transport stores its ring in the existing startup allocation for the runtime object.
+
 ## 9. Diagnostics
 
 `/api/status` (and the dashboard) reports firmware, Adaptive-LoRa version and commits, wire/schedule, scheduler, state (`STARTING`, `NO_VALID_CREDENTIALS`, `RADIO_INITIALIZING`, `RADIO_RECOVERY`, `WAITING_FOR_AIRTIME`, `BEACONING_NO_CLIENT_YET`, `ONLINE`, `STALE`), error, radio code, restart count, RF profile, link pipeline counters (frame, session, RX → authenticated → DATA → application ACK/refused, duplicates, retries, auth drops, late crypto, airtime deferrals, last bitmap, unreachable Clients), sink counters, outbox state and heap. Per Client: registry position, ID, authenticated contact age, RSSI/SNR, DATA SF, last record kind and sink reason, counters, latest telemetry, checkpoint and gas values. Per-transition events (`V3_BEACON_TX`, `V3_REQUEST_RX`, `V3_GRANT_TX`, `V3_DATA_RX`, `V3_BITMAP_TX`, …) are printed by the upstream SerialLogger at 115200 baud. A charged duty window is reported as `WAITING_FOR_AIRTIME`, not as a radio failure. "Connected" means an authenticated packet within three scheduling cycles (≥ 60 s); "never heard" is never inferred from radio initialization.
+
+The `airtime` block includes `ledgerState` (`restored`, `fallback` or `unlimited`), `ledgerReason`, `persistedLeaseMs` remaining and `ledgerWrites` verified since boot. The dashboard distinguishes a first-boot wait, a rejected history with a fallback wait and a history restored from flash.
 
 ## 10. Verification results (2026-12-14)
 
 | Check | Category | Result |
 |---|---|---|
-| Vendor hashes vs upstream c95ee94 and Client 6a9ad29, self-test | SOURCE REVIEW | PASS (42 + 12 files) |
-| Gateway core: Client codec vectors, outbox, sink policy, provisioning gate (`test_adaptive_gateway.py`, ASan+UBSan run too) | NATIVE TEST | PASS 93/93 per scheduler |
+| Vendor hashes vs upstream c95ee94 and pinned Client, including the shared ledger header and mutation self-test | SOURCE REVIEW | PASS (42 Adaptive-LoRa files and 12 Station contract files) |
+| Gateway core: Client codec vectors, outbox, sink policy and provisioning gate (`test_adaptive_gateway.py`) | NATIVE TEST | PASS 94/94 per scheduler |
+| Ledger CRC, binding, fallback, relative ages, verified lease and 10,000 randomized power-cut sequences | NATIVE TEST | PASS. 46,264 cuts and 9,831 light restores. Maximum actual airtime in the randomized runs was 17.556 s of 36 s per rolling hour. A directed loaded-window recovery also refused a TX that would cross the limit. |
 | Client ↔ Gateway (`test_client_gateway_compatibility.py`): PTP with 17/25/29/32-byte records, lost signed bitmaps, Gateway reset between storage and ACK, Client reset before cursor commit, PTMP 2/4/8/16/32 Clients, profile gates | HOST STATE MACHINE | PASS 495/495 FRESHNESS, 495/495 ROTATION |
 | Seed-228 sweep investigation, including deliveries attributed to the Gateway ID (0) and 1/2/4/8-Client networks | HOST STATE MACHINE | PASS (see §7) |
-| Real credentials: upstream `secure_provision.py` output for a bench profile (US_FCC_15_249) and `ID_920_923`, through the Gateway gate and the Client's own `parseCredentialCsv` + `validateProfile`, then the production link with the real `AirtimeAccountant`, including a Gateway reboot | HOST STATE MACHINE | PASS 23/23 and 28/28 per scheduler; first ID transmission 3,660 s after boot; worst Gateway airtime 14.0 s of 36 s per hour |
+| Real `secure_provision.py` credentials and production link and ledger transport. Bench profile, cold `ID_920_923` startup, Gateway-only and Client-only reboot, simultaneous power cut during TX and corrupt-ledger fallback | HOST STATE MACHINE | PASS 23/23 bench and 52/52 duty-limited per scheduler. On cold boot, first TX was at 3,660.2 s for the Gateway and 3,661.1 s for the Client. Both peers resumed within two frames when restored budget remained. The largest per-node total across all rolling one-hour windows was 25.46 s of 36 s allowed. |
 | Client branch native suite (`tools/test.ps1`) with the new diagnostics | NATIVE TEST | PASS |
 | Wire-v1 native regression (`test_native.py`) | NATIVE TEST | PASS 926 assertions + vectors |
-| Dashboard: adaptive console test | NATIVE TEST (jsdom, generated bundle) | PASS |
-| Dashboard: existing bundle test `1,234.567 kWh` | NATIVE TEST | FAIL on this workstation, also FAIL on unmodified `backup-main`: Indonesian Windows locale formats `1.234,567`. Pre-existing environment issue, not a regression. |
+| Dashboard: generated bundle, including first-boot and restored ledger banners | NATIVE TEST (jsdom, generated bundle) | PASS 10/10 |
 | Builds `heltec_v3`, `heltec_v3_adaptive`, `heltec_v3_adaptive_rotation`; original `esp32c3` at `backup-main` | FIRMWARE BUILD | PASS (exit 0), layouts verified by `check_flash_layout.py` |
 | Wiring, layout, compatibility, security audit scripts | SOURCE REVIEW | PASS |
 | Radio, RF, heap, timing, multi-Client airtime | PHYSICAL HARDWARE | NOT MEASURED |
 | Website / database delivery | LIVE DATABASE | BLOCKED: not implemented (AP-only gateway; see §11) |
 
 Host PTMP timings (HOST STATE MACHINE, ideal channel, 2 durable + 1 telemetry record per Client): mean time to deliver everything 110 s (2 Clients) to 715 s FRESHNESS / 753 s ROTATION (32 Clients). These are simulation figures, not RF performance claims; one Client cannot demonstrate a scheduling advantage.
+
+In both schedulers, the Client-only reboot resumed its first TX in 11.904 s. After the simultaneous power cut, the Gateway first transmitted in 15.160 s and the Client in 16.136 s. The corruption test kept the Gateway silent for the full 3,600 s regional window. Its first transmission occurred at 3,615.160 s in the simulated calendar.
 
 ## 11. Website and database
 
@@ -181,7 +197,9 @@ Hasil: `gateway-1.csv` dan `client-2.csv` (Client ID 2 untuk registry 1 Client).
 
 **3. Gateway.** Instalasi pertama pada board **gateway** (bukan Client): hapus flash dulu agar partisi baru `alora_nvs` dan LittleFS bersih, `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t erase`, lalu `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload`. Tanpa erase, sisa firmware lama di area itu membuat outbox offline (banner merah) dan NVS baru diinisialisasi ulang saat provisioning. **Jangan pernah erase board Client** yang menyimpan arsip produksi. Serial harus menampilkan `[Boot] reset=POWER_ON ... psram=absent`, SSID AP, password dan kode akses. Buka 192.168.4.1 → **Provisioning** → tempel `gateway-1.csv` → **Verify and save** → **Reboot gateway**. Setelah reboot: status `WAITING_FOR_AIRTIME` (profil Indonesia, banner menunjukkan hitung mundur) atau `BEACONING_NO_CLIENT_YET`.
 
-**4. Client.** Dari repo Client branch `LoraExperimentalv0.1.0`: `pio run -d firmware -e heltec_v3 -t upload` (preset FRESHNESS bawaan). Di dashboard Client, panel LoRa: unggah `client-2.csv`, pilih stack Adaptive-LoRa, simpan, reboot. Serial Client menampilkan pemberitahuan tunggu duty dan baris `[Adaptive] heap ...` tiap 30 detik.
+**4. Client.** Dari repo Client branch `LoraExperimentalv0.1.0`: `pio run -d firmware -e heltec_v3 -t upload` (preset FRESHNESS bawaan). Di dashboard Client, panel LoRa: unggah `client-2.csv`, pilih stack Adaptive-LoRa, simpan, reboot. Serial Client menampilkan hasil pemulihan riwayat airtime, waktu tunggu jika data tidak bisa dipulihkan, dan baris `[Adaptive] heap ...` tiap 30 detik.
+
+**Waktu tunggu profil Indonesia.** Boot pertama setelah pemasangan tanpa riwayat airtime menunggu sekitar 61 menit. Biarkan kedua perangkat menyala sampai sesi pertama berjalan dan jatah airtime tersimpan. Pada reboot berikutnya, dasbor Gateway menampilkan **Airtime history restored from flash**. Gateway dan Client dapat kembali mengirim dalam satu atau dua frame ketika jatah tersedia dan Client punya data. Jika riwayat hilang, rusak, atau tidak cocok dengan kredensial dan profil, perangkat kembali menunggu sekitar 61 menit.
 
 **5. Bukti komunikasi.** Jangan reboot selama menunggu. Serial Gateway: `V3_BEACON_TX` → `V3_REQUEST_RX` → `V3_GRANT_TX` → `V3_DATA_RX` → `V3_BITMAP_TX`. Dashboard Gateway: Client #2 berubah **Connected**, RSSI/SNR muncul. Data hanya dikirim bila Client punya record: checkpoint daya pada 06:00–08:00 dan 17:00–19:00 WIB, gas tiap jam pada mode gas, atau telemetri live sesuai kebijakan Client (bawaan: hanya saat HTTPS offline, minimal 10 menit; untuk trial pilih kebijakan "always" di dashboard Client). Record durable pertama tampil `durable_queued_refused_until_verified`, percobaan berikutnya `durable_verified_ack`, lalu muncul di **Received data**, **Power meters** (odometer kWh) atau **Flow meters** (gauge).
 
@@ -209,7 +227,7 @@ Use one Gateway and one Client (both Heltec V3.4, 915 MHz variant) with antennas
 - The outbox refuses new durable records when 2048 unexported records are retained; export regularly.
 - FRESHNESS cold-start coverage in very large registries (§7).
 - RAM: 93 kB static plus the heap runtime object; runtime heap margins must be measured on the board (`[Heap]` lines every 30 s on both peers).
-- Indonesian profile: a Gateway credential needs a declared band filter, and both peers are silent for about 61 minutes after every boot (accountant boot charge). Repeated reboots during a trial restart that wait.
+- The Indonesian profile requires a declared Gateway band filter. After a fallback boot, repeated resets before the first verified lease restart the approximately 61-minute wait. Flash latency, brownouts during real NVS writes and actual RF time across resets require board measurements.
 - Client heap: the station's measured floor with wire v1, three dashboard tabs and TLS was 12,816 B; the Adaptive runtime adds about 44 kB at boot (fails closed with `runtime_allocation_failed` if unavailable). Keep one dashboard tab open during the trial and watch the Client's `[Adaptive] heap` line.
 
 ## 14. Rollback

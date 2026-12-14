@@ -46,12 +46,12 @@ struct StorageStatus {
   uint32_t fsUsed = 0, fsTotal = 0;
 };
 
-// Regional airtime budget of the Gateway (RadioDriver's AirtimeAccountant).
-// A duty-limited profile charges the whole window at every boot, so the
-// Gateway stays silent until bootChargeClearsUs (upstream conservative restart).
+// Radio-worker snapshot of the regional airtime budget and verified flash lease.
 struct AirtimeStatus {
   bool limited = false;
+  const char *ledgerReason = "unlimited";
   uint64_t availableUs = 0, usedUs = 0, limitUs = 0, windowUs = 0, bootChargeClearsUs = 0, txUs = 0;
+  uint32_t persistedLeaseUs = 0, ledgerWrites = 0;
   uint32_t transmissions = 0, refused = 0, framesDeferred = 0;
 };
 

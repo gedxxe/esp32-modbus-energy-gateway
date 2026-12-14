@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Verify the two byte-for-byte vendored dependencies of the Adaptive Gateway.
+"""Verify the vendored dependencies and shared airtime ledger of the Gateway.
 
 firmware/lib/AdaptiveLoRa     Adaptive-LoRa c95ee94 (identical to the Client copy)
-firmware/lib/StationContract  Energy Station Client 44beb33 application codec headers (identical to 6a9ad29)
+firmware/lib/StationContract  Pinned Energy Station Client application headers
+firmware/include/airtime_ledger.h  Header shared with the pinned Client
 
 Without options only the recorded SHA-256 values are checked. With --upstream
 and/or --client, every recorded file is also compared with the blob at the
@@ -24,7 +25,9 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "44beb33b0cc35efeb27fe773c6a7d6e476a947b3"
+CLIENT_COMMIT = "de92d0f68a25d999083f7ef6c44ce8d09fa64b4e"
+LEDGER_PATH = "firmware/include/airtime_ledger.h"
+LEDGER_SHA256 = "4b1e50b7c59399230eff4aa63c359114a5428e414f92f8dbecf9df1248617df6"
 LOCAL_FILES = {".gitattributes", "PROVENANCE.md", "provenance.json", "library.json"}
 
 
@@ -71,9 +74,15 @@ def _blob(checkout, commit, path):
                           check=True, capture_output=True).stdout
 
 
+def verify_ledger(contents):
+    if hashlib.sha256(contents).hexdigest() != LEDGER_SHA256:
+        raise ValueError("airtime_ledger.h SHA-256 differs from the shared ledger pin")
+
+
 def compare_with_checkouts(upstream=None, client=None):
     adaptive = verify_adaptive()
     station = verify_station()
+    verify_ledger((ROOT / LEDGER_PATH).read_bytes())
     if upstream:
         for name in adaptive:
             if _blob(upstream, UPSTREAM_COMMIT, name) != (ADAPTIVE / name).read_bytes():
@@ -85,10 +94,19 @@ def compare_with_checkouts(upstream=None, client=None):
         for name in station:
             if _blob(client, CLIENT_COMMIT, f"firmware/{name}") != (STATION / name).read_bytes():
                 raise ValueError(f"StationContract/{name} differs from Client {CLIENT_COMMIT[:7]}")
+        verify_ledger(_blob(client, CLIENT_COMMIT, LEDGER_PATH))
     return len(adaptive), len(station)
 
 
 def self_test():
+    ledger = bytearray((ROOT / LEDGER_PATH).read_bytes())
+    ledger[0] ^= 1
+    try:
+        verify_ledger(ledger)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a changed byte in airtime_ledger.h was accepted")
     with TemporaryDirectory() as temporary:
         for source, verify, name in ((ADAPTIVE, verify_adaptive, "include/board_profile.h"),
                                      (STATION, verify_station, "include/lora_app_payload.h")):
@@ -121,6 +139,7 @@ def main():
         scope.append(f"Client {CLIENT_COMMIT[:7]}")
     print(f"PASS: {adaptive} Adaptive-LoRa and {station} Station contract files match their manifests"
           + (" and " + ", ".join(scope) if scope else "") + (" (self-test passed)" if args.self_test else ""))
+    print(f"PASS: shared airtime_ledger.h SHA-256 {LEDGER_SHA256}")
 
 
 if __name__ == "__main__":

@@ -155,6 +155,11 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   m["psram"] = s.psram; m["resetReason"] = s.resetReason; m["bootCount"] = s.bootCount;
   JsonObject air = d["airtime"].to<JsonObject>();
   air["limited"] = s.airtime.limited;
+  air["ledgerReason"] = s.airtime.ledgerReason;
+  air["ledgerState"] = !s.airtime.limited ? "unlimited" :
+      !strcmp(s.airtime.ledgerReason, "restored") ? "restored" : "fallback";
+  air["persistedLeaseMs"] = s.airtime.persistedLeaseUs / 1000;
+  air["ledgerWrites"] = s.airtime.ledgerWrites;
   if (s.airtime.limited) {
     air["windowS"] = s.airtime.windowUs / 1000000ULL;
     air["limitMs"] = s.airtime.limitUs / 1000ULL;

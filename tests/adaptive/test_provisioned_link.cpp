@@ -9,10 +9,8 @@
 // SecureLink pre-check, client-*.csv through the Client's own
 // parseCredentialCsv + validateProfile (pinned Client commit). The accepted bytes are then
 // loaded by the production SecureLink/NvsConfigStore on each node and the
-// production MulticlientLink runs over a simulated channel whose transmit path
-// enforces the REAL AirtimeAccountant with the regional rules of the profile,
-// including the boot charge that keeps a duty-limited node silent for about one
-// window after every reset. HOST STATE MACHINE evidence, not RF evidence.
+// production MulticlientLink and airtime-lease transport run over a simulated
+// channel and flash. HOST STATE MACHINE evidence.
 #include <Arduino.h>
 #include <esp_timer.h>
 #include <unity.h>
@@ -33,6 +31,7 @@
 #include "adaptive/gateway_provisioning.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
+#include "airtime_ledger.h"
 #include "app/multiclient_link.h"
 #include "app/nvs_config_store.h"
 #include "common/radio/airtime_accountant.h"
@@ -92,31 +91,45 @@ struct Store final : ConfigStorage {
   void end() override { open = 0; }
 };
 
-// Channel endpoint whose transmit path is gated exactly like RadioDriver:
-// AirtimeAccountant::admit before SET_TX, reserveFrame for calendars, refund on
-// a failed start and settle at completion. Airtime uses the protocol formula.
-class DutyRadio final : public RadioTransport {
+static uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
+
+// Model the unconfigured driver's observables. The same wrapper used by both
+// firmware images owns admission and the flash-backed ledger.
+class HostDriver {
  public:
   FakeRadioTransport radio;
-  AirtimeAccountant airtime;
+  AirtimeAccountant charges;
+  RadioEvent completion{};
   uint32_t txAir = 0;
-  unsigned refused = 0;
-  int16_t receive() override { return radio.receive(); }
-  int16_t transmit(const uint8_t *b, size_t n, uint64_t now, uint64_t launch) override {
+  uint64_t started = 0;
+  const AirtimeAccountant &airtime() const { return charges; }
+  uint8_t spreadingFactor() const { return radio.sf; }
+  int16_t receive() { return radio.receive(); }
+  int16_t transmit(const uint8_t *b, size_t n, uint64_t now, uint64_t launch) {
+    if (!b || n < kHeaderSize || n > kRadioPacketLimit || transmitting()) return radio_status::packetTooLong;
     const uint32_t air = airAtSf(n, radio.sf);
-    if (!airtime.admit(now, air + kTxTimeoutUs)) { ++refused; return radio_status::txAirtimeRefused; }
+    charges.admit(now, air + kTxTimeoutUs);
     const int16_t r = radio.transmit(b, n, now, launch);
-    if (r) airtime.refund();
-    else { airtime.deferCompletion(now + kTxTimeoutUs); txAir = air; }
+    if (r) charges.refund();
+    else {
+      charges.deferCompletion(now + kTxTimeoutUs);
+      txAir = air;
+      started = now;
+    }
     return r;
   }
-  bool transmitting() const override { return radio.transmitting(); }
-  bool receiving() const override { return radio.receiving(); }
-  bool healthy() const override { return radio.healthy(); }
-  uint32_t timeOnAir(size_t n) override { return airAtSf(n, radio.sf); }
-  int16_t setSpreadingFactor(uint8_t sf) override { return radio.setSpreadingFactor(sf); }
-  bool reserveFrame(uint64_t now, uint64_t txUs, uint64_t calendarUs) override {
-    return airtime.reserveFrame(now, txUs, calendarUs, txUs ? kTxTimeoutUs : 0);
+  bool transmitting() const { return radio.transmitting(); }
+  bool receiving() const { return radio.receiving(); }
+  bool healthy() const { return radio.healthy(); }
+  uint32_t timeOnAir(size_t n) { return airAtSf(n, radio.sf); }
+  int16_t setSpreadingFactor(uint8_t sf) { return radio.setSpreadingFactor(sf); }
+  RadioEvent poll(uint64_t now) {
+    if (completion.type != RadioEventType::TX_DONE) return {};
+    charges.settle(now, uint32_t(std::clamp<uint64_t>(now - started, txAir, txAir + kTxTimeoutUs)));
+    const auto event = completion;
+    completion = {};
+    radio.completeTx();
+    return event;
   }
 };
 
@@ -143,7 +156,10 @@ struct Node {
   bool gateway = false;
   Store store;
   DeviceConfig config{};
-  DutyRadio radio;
+  HostDriver driver;
+  airtime_ledger::Transport<HostDriver> radio{driver, nowUs};
+  airtime_ledger::Record flash;
+  bool haveFlash = false;
   SerialLogger log;
   std::unique_ptr<SecureLink> security;
   std::unique_ptr<PayloadPort> port;
@@ -202,8 +218,19 @@ class Net {
     if ((error = n.security->load(n.store, n.config, entropy))) return error;
     if (!n.security->profileBound()) return "not_profile_bound";
     const auto &profile = *regulatory::find(n.config.site.profile);
-    n.radio = DutyRadio{};
-    n.radio.airtime.configure(regulatory::accessRules(profile, n.gateway), now);
+    if (air_ && nodes[airSender_].get() == &n) {
+      const auto start = airEnd_ - n.driver.txAir;
+      if (now > start) n.airLog.push_back({now, uint32_t(now - start)});
+      air_ = false;
+    }
+    n.driver = HostDriver{};
+    airtime_ledger::Binding binding;
+    std::copy_n(n.store.record.data(), binding.credential.size(), binding.credential.data());
+    binding.profile = uint8_t(n.config.site.profile);
+    binding.revision = n.config.site.revision;
+    n.radio.ledger.configure(regulatory::accessRules(profile, n.gateway), binding, now, n.haveFlash ? &n.flash : nullptr);
+    n.radio.ledger.expectFrame(n.gateway ? gatewayFrameTxUs(std::min<uint16_t>(n.security->population(), kMaxClients)) :
+        clientFrameTxUs(n.config.payloadCeiling));
     n.log.begin(n.config);
     if (n.gateway) {
       queue.clear();
@@ -222,7 +249,6 @@ class Net {
     n.bootUs = now;
     n.firstTxUs = 0;
     ++n.boots;
-    if (air_ && nodes[airSender_].get() == &n) air_ = false;
     return nullptr;
   }
 
@@ -235,12 +261,18 @@ class Net {
     }
     for (auto &p : nodes) {
       Node &n = *p;
-      RadioEvent event;
-      if (n.hasPending && now >= n.pending.completionUs) { event = n.pending; n.hasPending = false; }
       host_clock::set(now);
+      RadioEvent event = n.radio.poll(now);
+      if (n.hasPending && now >= n.pending.completionUs) { event = n.pending; n.hasPending = false; }
       if (n.gateway) sink.setNow(now);
       else application(n, false);
       n.link->update(now, event);
+      const bool quiet = n.link->safeToRefreshDisplay(now, airtime_ledger::kFlashGapUs) ||
+          (!n.gateway && n.link->idleForDelivery() && n.radio.ledger.deferredForLease(now));
+      if (quiet && n.radio.ledger.prepare(now, n.flash)) {
+        n.haveFlash = true;
+        n.radio.ledger.confirm(true);
+      }
       if (n.gateway) {
         const auto t = n.link->telemetry();
         sink.setSession(t.session);
@@ -290,8 +322,8 @@ class Net {
       Node &n = *nodes[i];
       if (!n.radio.transmitting() || (air_ && airSender_ == i)) continue;
       if (air_) TEST_FAIL_MESSAGE("two transmissions overlap");
-      air_ = true; airSender_ = i; airSf_ = n.radio.radio.sf;
-      airEnd_ = now + n.radio.txAir;
+      air_ = true; airSender_ = i; airSf_ = n.driver.radio.sf;
+      airEnd_ = now + n.driver.txAir;
       ++n.transmissions;
       if (!n.firstTxUs) n.firstTxUs = now;
     }
@@ -299,20 +331,18 @@ class Net {
   void finishAir() {
     air_ = false;
     Node &tx = *nodes[airSender_];
-    const CapturedPacket packet = tx.radio.radio.lastTx;
+    const CapturedPacket packet = tx.driver.radio.lastTx;
     if (tx.radio.transmitting()) {
-      tx.radio.airtime.settle(airEnd_, tx.radio.txAir);
-      tx.airLog.push_back({airEnd_, tx.radio.txAir});
-      tx.pending = tx.radio.radio.completeTx();
-      tx.pending.hasCompletionTime = true;
-      tx.pending.completionUs = airEnd_;
-      tx.hasPending = true;
+      tx.airLog.push_back({airEnd_, tx.driver.txAir});
+      tx.driver.completion.type = RadioEventType::TX_DONE;
+      tx.driver.completion.hasCompletionTime = true;
+      tx.driver.completion.completionUs = airEnd_;
     }
     for (size_t i = 0; i < nodes.size(); ++i) {
       Node &rx = *nodes[i];
-      if (i == airSender_ || rx.hasPending || !rx.radio.receiving() || rx.radio.radio.sf != airSf_) continue;
+      if (i == airSender_ || rx.hasPending || !rx.radio.receiving() || rx.driver.radio.sf != airSf_) continue;
       if (rx.gateway == tx.gateway) continue;
-      rx.pending = rx.radio.radio.deliver(packet);
+      rx.pending = rx.driver.radio.deliver(packet);
       rx.pending.metrics = true; rx.pending.rssi = -80; rx.pending.snr = 6;
       rx.pending.hasCompletionTime = true;
       rx.pending.completionUs = airEnd_;
@@ -328,10 +358,16 @@ class Net {
 // Largest transmit time inside any window of the profile, from the actual log.
 static uint64_t worstWindowAir(const std::vector<std::pair<uint64_t, uint32_t>> &log, uint64_t windowUs) {
   uint64_t worst = 0;
-  for (size_t i = 0; i < log.size(); ++i) {
-    uint64_t sum = 0;
-    for (size_t j = i; j < log.size() && log[j].first - log[i].first < windowUs; ++j) sum += log[j].second;
-    worst = std::max(worst, sum);
+  for (const auto &[end, air] : log) {
+    for (const uint64_t bound : {end, end - air + windowUs}) {
+      const uint64_t first = bound > windowUs ? bound - windowUs : 0;
+      uint64_t sum = 0;
+      for (const auto &[finish, span] : log) {
+        const uint64_t low = std::max(first, finish - span), high = std::min(bound, finish);
+        if (high > low) sum += high - low;
+      }
+      worst = std::max(worst, sum);
+    }
   }
   return worst;
 }
@@ -413,6 +449,7 @@ int main(int argc, char **argv) {
               gateway.firstTxUs / 1e6, std::min(c2.firstTxUs ? c2.firstTxUs : UINT64_MAX, c3.firstTxUs ? c3.firstTxUs : UINT64_MAX) / 1e6,
               std::max(c2.doneAt, c3.doneAt) / 1e6);
   if (limited) {
+    CHECK(gateway.radio.ledger.result() == airtime_ledger::Restore::MISSING);
     // Nobody may transmit before its boot charge has aged out of the window.
     CHECK(gateway.firstTxUs >= window);
     CHECK(c2.firstTxUs == 0 || c2.firstTxUs >= window);
@@ -439,12 +476,67 @@ int main(int argc, char **argv) {
   std::printf("  Gateway reboot: session %u -> %u, resumed and delivered at +%.1f s\n", sessionBefore,
               gateway.link->telemetry().session, (c2.doneAt - rebootAt) / 1e6);
   if (limited) {
-    for (Node *n : {&gateway, &c2, &c3}) {
-      const auto nodeRules = regulatory::accessRules(profile, n->gateway);
-      const uint64_t worst = worstWindowAir(n->airLog, nodeRules.duty.windowUs);
-      std::printf("  %s worst airtime in any %.0f s window: %.2f s of %.2f s allowed\n", n->gateway ? "Gateway" : "Client",
-                  nodeRules.duty.windowUs / 1e6, worst / 1e6, nodeRules.duty.limitUs / 1e6);
-      CHECK(worst <= nodeRules.duty.limitUs);
+    const auto restored = airtime_ledger::Restore::RESTORED;
+    constexpr uint64_t resumeLimit = 2ull * kAdaptivePeriodUs;
+    auto resumed = [&](const Node &n) {
+      CHECK(n.radio.ledger.result() == restored);
+      CHECK(n.firstTxUs >= n.bootUs && n.firstTxUs - n.bootUs <= resumeLimit);
+    };
+    resumed(gateway);
+    auto addLive = [&](Node &n) {
+      ++lv.sequence;
+      ++lv.key;
+      n.records.push_back(encode(lv));
+      n.kinds.push_back(station::KIND_TELEMETRY);
+    };
+    addLive(c3);
+    CHECK(net.boot(c3) == nullptr);
+    net.runUntil(c3.bootUs + resumeLimit);
+    resumed(c3);
+    std::printf("  Client reboot: first TX +%.3f s\n", (c3.firstTxUs - c3.bootUs) / 1e6);
+
+    // Exercise a simultaneous cut in a separate, lightly used network.
+    // A chain of restored leases can legitimately fill a rolling window.
+    Net cut;
+    for (const auto &original : net.nodes) {
+      auto node = std::make_unique<Node>();
+      node->gateway = original->gateway;
+      node->store.device = original->store.device;
+      node->store.record = original->store.record;
+      cut.nodes.push_back(std::move(node));
+    }
+    Node &cutGw = *cut.nodes[0], &cutClient = *cut.nodes[1];
+    cutClient.records.push_back(encode(cp));
+    cutClient.kinds.push_back(station::KIND_DURABLE);
+    for (auto &n : cut.nodes) CHECK(cut.boot(*n) == nullptr);
+    while (cut.now < charge + 2 * resumeLimit && !cutClient.radio.transmitting()) cut.step();
+    CHECK(cutGw.firstTxUs >= window && cutClient.radio.transmitting());
+    // Power is lost during the first Client Request, with zero downtime.
+    // Keep the transmitted portion on the log while radio/link RAM is replaced.
+    for (auto &n : cut.nodes) CHECK(cut.boot(*n) == nullptr);
+    cut.runUntil(cutGw.bootUs + resumeLimit);
+    resumed(cutGw);
+    resumed(cutClient);
+    std::printf("  Simultaneous power cut: Gateway first TX +%.3f s, Client +%.3f s\n",
+                (cutGw.firstTxUs - cutGw.bootUs) / 1e6, (cutClient.firstTxUs - cutClient.bootUs) / 1e6);
+
+    gateway.flash.bytes[17] ^= 1;
+    CHECK(net.boot(gateway) == nullptr);
+    CHECK(gateway.radio.ledger.result() == airtime_ledger::Restore::CORRUPT);
+    net.runUntil(gateway.bootUs + window);
+    CHECK(gateway.firstTxUs == 0);
+    net.runUntil(gateway.bootUs + charge + 3 * kAdaptivePeriodUs);
+    CHECK(gateway.firstTxUs >= gateway.bootUs + window);
+    std::printf("  Corrupt ledger fallback: Gateway first TX +%.3f s\n", (gateway.firstTxUs - gateway.bootUs) / 1e6);
+    for (const auto *scenario : {&net, &cut}) {
+      for (const auto &n : scenario->nodes) {
+        const auto nodeRules = regulatory::accessRules(profile, n->gateway);
+        const uint64_t worst = worstWindowAir(n->airLog, nodeRules.duty.windowUs);
+        std::printf("  %s node %u worst airtime in any %.0f s window: %.2f s of %.2f s allowed\n",
+                    scenario == &net ? "reboot and corruption" : "simultaneous cut",
+                    unsigned(n->config.nodeId), nodeRules.duty.windowUs / 1e6, worst / 1e6, nodeRules.duty.limitUs / 1e6);
+        CHECK(worst <= nodeRules.duty.limitUs);
+      }
     }
   }
   std::printf("%s: %d/%d provisioned-link checks (%s, %s)\n", failures ? "FAIL" : "PASS", checks - failures, checks, argv[1],
