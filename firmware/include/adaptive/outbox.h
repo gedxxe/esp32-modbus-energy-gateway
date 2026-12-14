@@ -162,6 +162,11 @@ class Outbox {
   }
 
   bool online() const { return online_; }
+  // Optional mutual exclusion around index mutation, for a reader on another
+  // task (the radio worker's lookup). The flash write and readback run
+  // outside it, so the lock is held only for the in-RAM update.
+  using LockFn = void (*)(void *);
+  void setGuard(LockFn lock, LockFn unlock, void *context) { lock_ = lock; unlock_ = unlock; guard_ = context; }
   Lookup lookup(uint64_t key, uint32_t crc) const {
     for (size_t i = 0; i < slots_; ++i)
       if (entries_[i].sequence && entries_[i].key == key)
@@ -193,9 +198,11 @@ class Outbox {
       ++ioErrors_;
       return Admit::IO_ERROR;
     }
+    if (lock_) lock_(guard_);
     if (!entries_[index].sequence) ++stored_;
     entries_[index] = {key, crc, r.sequence};
     last_ = r.sequence;
+    if (unlock_) unlock_(guard_);
     return Admit::STORED;
   }
 
@@ -250,6 +257,8 @@ class Outbox {
   }
   struct Entry { uint64_t key; uint32_t crc; uint32_t sequence; };
   OutboxFile *file_ = nullptr;
+  LockFn lock_ = nullptr, unlock_ = nullptr;
+  void *guard_ = nullptr;
   bool online_ = false;
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;

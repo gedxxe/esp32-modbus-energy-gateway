@@ -32,6 +32,11 @@ using adaptive_lora::SinkResult;
 
 constexpr uint16_t kRegistryLimit = adaptive_lora::multiclient::kPopulationLimit;
 constexpr size_t kPendingWrites = 4;
+// A queued write whose completion never arrived (lost completion, storage task
+// stall) is forgotten after this time, so the next identical offer is queued
+// again instead of being refused forever. Storage answers ALREADY if it had
+// in fact stored it.
+constexpr uint64_t kPendingTimeoutUs = 30000000ULL;
 
 struct PendingWrite {
   uint64_t key = 0;
@@ -109,7 +114,7 @@ struct ClientState {
 struct SinkCounters {
   uint32_t offers = 0, acknowledged = 0, refused = 0, queued = 0, durableStored = 0,
            durableDuplicates = 0, conflicts = 0, invalid = 0, queueFull = 0, indexBusy = 0,
-           storeFailed = 0, telemetry = 0, unregistered = 0;
+           storeFailed = 0, telemetry = 0, unregistered = 0, pendingExpired = 0;
   uint64_t lastDataUs = 0;
 };
 
@@ -195,7 +200,7 @@ class StationSink {
   }
 
  private:
-  struct Pending { bool used; uint16_t client; uint64_t key; };
+  struct Pending { bool used; uint16_t client; uint64_t key; uint64_t atUs; };
 
   ClientState *find(uint16_t id) {
     if (!adaptive_lora::multiclient::registeredClient(id, gateway_, population_)) return nullptr;
@@ -263,8 +268,10 @@ class StationSink {
       ++counters_.conflicts; ++c.conflicts;
       return refuse(&c, SinkReason::DURABLE_CONFLICT);
     }
-    for (const auto &slot : pending_)
+    for (auto &slot : pending_) {
+      if (slot.used && nowUs_ - slot.atUs > kPendingTimeoutUs) { slot.used = false; ++counters_.pendingExpired; }
       if (slot.used && slot.key == key) return refuse(&c, SinkReason::DURABLE_PENDING);
+    }
     Pending *free = nullptr;
     for (auto &slot : pending_) if (!slot.used) { free = &slot; break; }
     PendingWrite write;
@@ -277,7 +284,7 @@ class StationSink {
       ++counters_.queueFull;
       return refuse(&c, SinkReason::QUEUE_FULL);
     }
-    *free = {true, c.id, key};
+    *free = {true, c.id, key, nowUs_};
     ++counters_.queued;
     remember(c, r);  // Received and valid; durability is reported separately.
     return refuse(&c, SinkReason::DURABLE_QUEUED);
