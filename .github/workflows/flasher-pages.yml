@@ -59,6 +59,8 @@ jobs:
         working-directory: .peer-client
         env:
           STATION_SCHEDULER: FRESHNESS
+          # The Client's setup-core.py refuses to share a Core with the Gateway build.
+          PLATFORMIO_CORE_DIR: ${{ runner.temp }}/client-pio-core
         run: |
           python tools/setup-core.py
           pio="${PLATFORMIO_CORE_DIR:-$HOME/.platformio}/penv/bin/pio"
