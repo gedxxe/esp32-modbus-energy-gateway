@@ -44,7 +44,8 @@ function adaptiveStatus() {
     link: { frame: 240, session: 3, rxPackets: 90, authenticated: 88, data: 40, applicationAccepted: 30, applicationRefused: 10 },
     sink: { offers: 40, acknowledged: 30, refused: 10, queued: 10, durableStored: 10, durableDuplicates: 10 },
     storage: { mounted: true, online: true, capacity: 2048, stored: 2, unconsumed: 2, lastSequence: 2, consumed: 0 },
-    resources: { freeInternal: 120000, largestInternal: 60000, minimumInternal: 90000 },
+    resources: { freeInternal: 120000, largestInternal: 60000, minimumInternal: 90000, psram: false, resetReason: "POWER_ON", bootCount: 1 },
+    airtime: { limited: true, windowS: 3600, limitMs: 36000, usedMs: 36000, availableMs: 0, bootChargeClearsInMs: 1800000, txMs: 0, transmissions: 0, refused: 0, framesDeferred: 0 },
     result: { id: 0, done: false, ok: false, message: "" },
     clients: [
       client(0, 2, {
@@ -108,7 +109,8 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
   d.querySelector("form").dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
   await wait();
-  const text = () => d.body.textContent;
+  // Only the rendered UI: body.textContent would also contain the bundled script source.
+  const text = () => d.getElementById("root").textContent;
   assert.ok(text().includes("ADAPTIVE-LORA"), "adaptive console rendered");
   assert.ok(text().includes("Heltec V3.4") && !text().includes("ESP32-C3"));
   assert.ok(text().includes("FRESHNESS") && text().includes("Wire v7"));
@@ -126,6 +128,16 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   assert.ok(text().includes("2025-12-08 11:00:01 WIB"), "checkpoint capture time shown in WIB");
   assert.ok(text().includes("current not reported"), "missing current is not rendered as zero");
   assert.ok(text().includes("session 3"));
+  assert.match(d.querySelector(".alert.airtime-wait").textContent, /Regional duty budget.*30:00/, "airtime boot-charge ETA shown");
+  assert.ok(!text().includes("The gateway restarted"), "no reset warning after a single cold boot");
+  click("Power meters");
+  await wait(150);
+  const odometers = [...d.querySelectorAll(".kwh-meter .odometer")];
+  assert.equal(odometers.length, 1, "one kWh meter for the one power Client");
+  assert.equal(odometers[0].getAttribute("aria-label"), "412,691.500");
+  assert.equal(d.querySelectorAll(".kwh-meter .odo-digit").length, 9);
+  assert.match(d.querySelector(".kwh-meter").textContent, /91[.,]250 kWh/, "energy since the last checkpoint of the same profile");
+  assert.ok(d.querySelector(".kwh-meter").textContent.includes("current not reported"));
   click("Flow meters");
   await wait();
   assert.ok(d.querySelector(".flow-gauge"), "flow gauge rendered");

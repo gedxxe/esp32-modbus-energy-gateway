@@ -46,6 +46,15 @@ struct StorageStatus {
   uint32_t fsUsed = 0, fsTotal = 0;
 };
 
+// Regional airtime budget of the Gateway (RadioDriver's AirtimeAccountant).
+// A duty-limited profile charges the whole window at every boot, so the
+// Gateway stays silent until bootChargeClearsUs (upstream conservative restart).
+struct AirtimeStatus {
+  bool limited = false;
+  uint64_t availableUs = 0, usedUs = 0, limitUs = 0, windowUs = 0, bootChargeClearsUs = 0, txUs = 0;
+  uint32_t transmissions = 0, refused = 0, framesDeferred = 0;
+};
+
 struct GatewayStatus {
   bool runtimeStarted = false, configured = false, profileBound = false, rebootRequired = false;
   State state = State::STARTING;
@@ -65,6 +74,10 @@ struct GatewayStatus {
   StorageStatus storage{};
   uint64_t uptimeUs = 0;
   uint32_t freeInternal = 0, largestInternal = 0, minimumInternal = 0, radioStackMin = 0;
+  AirtimeStatus airtime{};
+  char resetReason[20] = {};
+  uint32_t bootCount = 0;   // Since power-on (RTC no-init memory); 1 after a cold start.
+  bool psram = false;       // Always false on the Heltec V3.4 (ESP32-S3FN8 has no PSRAM).
 };
 
 struct CommandResult {

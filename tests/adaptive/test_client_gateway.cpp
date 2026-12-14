@@ -236,7 +236,9 @@ class Net {
       static gwa::StationSink stationSink;
       outbox = &box; sink = &stationSink;
       if (box.begin(file, 256)) TEST_FAIL_MESSAGE("outbox begin");
-      stationSink.configure(1, n.security->population(), n.security->generationTag(), {lookup, enqueue, this});
+      static std::vector<gwa::ClientState> table;
+      table.assign(n.security->population(), gwa::ClientState{});
+      stationSink.configure(1, n.security->population(), n.security->generationTag(), {lookup, enqueue, this}, table.data());
       n.port.reset(new PayloadPort(gwa::StationSink::deliver, &stationSink));
     } else {
       // A Client reset loses the sender and its in-flight offer, never the cursor.

@@ -39,7 +39,9 @@ test("built UI hides missing energy and retains the last valid stale reading", a
         new w.Event("submit", { bubbles: true, cancelable: true }),
       );
       await wait();
-      assert.equal(d.querySelector(".energy").textContent.trim(), mode === "missing" ? "— kWh" : "1,234.567 kWh");
+      // The UI formats with the browser locale (en-US 1,234.567; id-ID 1.234,567).
+      if (mode === "missing") assert.equal(d.querySelector(".energy").textContent.trim(), "— kWh");
+      else assert.match(d.querySelector(".energy").textContent.trim(), /^1[,.]234[.,]567 kWh$/);
       assert.ok(d.body.textContent.includes("Stale data"));
     } finally {
       dom.window.close();
@@ -102,7 +104,7 @@ test("built React UI: authentication, tabs, missing energy, command queue, and k
   const w = dom.window,
     d = w.document;
   await wait();
-  assert.ok(d.body.textContent.includes("LoRa power monitoring"));
+  assert.ok(d.body.textContent.includes("LoRa energy monitoring"));
   const input = d.querySelector("input");
   Object.getOwnPropertyDescriptor(
     w.HTMLInputElement.prototype,

@@ -17,7 +17,11 @@ and local credentials never enter the build. The runner
 3. runs tests/adaptive/test_client_gateway.cpp for FRESHNESS (1) and
    ROTATION (0), each built with the matching ADAPTIVE_LORA_SCHEDULER.
 
-Synthetic credentials only. Exit status is nonzero on any failure. Needs a
+Synthetic credentials only: besides fixture keys, the runner calls upstream
+tools/secure_provision.py (needs the Python `cryptography` package) for a bench
+profile and the Indonesian ID_920_923 profile, and feeds the resulting CSV files
+through the Gateway and Client gates before running the link with the real
+airtime accountant (tests/adaptive/test_provisioned_link.cpp). Exit status is nonzero on any failure. Needs a
 POSIX g++ 9+ (use WSL on Windows) and Mbed TLS 3.6.6 sources.
 """
 import argparse
@@ -73,6 +77,25 @@ def main():
                     f"-I{ROOT / 'firmware/include'}", f"-I{mbed / 'include'}",
                     '-DMBEDTLS_CONFIG_FILE="secure_mbedtls_config.h"']
         failed = False
+        # Real provisioning artifacts from the pinned upstream tool, generated
+        # into private temporary directories (synthetic keys, never reused).
+        profiles = {
+            # Bench: very low power, no duty limit (attenuated / short range).
+            "bench_US_FCC_15_249": ["--frequency-khz", "915000", "--tx-power-dbm", "-9", "--rf-profile", "US_FCC_15_249",
+                                    "--antenna-gain-dbi", "2.0", "--feeder-loss-db", "0.5"],
+            # Indonesia 920-923 MHz, 1 % per hour; the Gateway must declare a band filter.
+            "field_ID_920_923": ["--frequency-khz", "922000", "--tx-power-dbm", "10", "--rf-profile", "ID_920_923",
+                                 "--antenna-gain-dbi", "2.0", "--feeder-loss-db", "0.5", "--band-filter"],
+        }
+        credentials = {}
+        for label, options in profiles.items():
+            out = tmp / f"creds-{label}"
+            subprocess.run([sys.executable, str(upstream / "tools/secure_provision.py"), "--out", str(out),
+                            "--network", "7", "--gateway", "1", "--clients", "2", "--interval-ms", "3000",
+                            "--workload", "application", "--payload-bytes", "32", *options],
+                           check=True, capture_output=True, text=True)
+            credentials[label] = [str(out / name) for name in ("gateway-1.csv", "client-2.csv", "client-3.csv")]
+        print(f"Generated real AL08 credential sets with upstream secure_provision.py: {', '.join(credentials)}")
         for rule, name in ((1, "FRESHNESS"), (0, "ROTATION")):
             binary = tmp / f"cross-{rule}"
             flags = cxx_flags(args.sanitize) + ["-O2", f"-DADAPTIVE_LORA_SCHEDULER={rule}", f"-DCROSS_RULE={rule}",
@@ -89,6 +112,17 @@ def main():
                                     "seconds": round(time.monotonic() - started, 1),
                                     "result": result.stdout.strip().splitlines()[-1] if result.stdout else ""})
             failed |= result.returncode != 0
+            link = tmp / f"provisioned-{rule}"
+            subprocess.run(["g++", *flags, *includes, str(ROOT / "tests/adaptive/test_provisioned_link.cpp"),
+                            *map(str, sources), *map(str, objects), "-o", str(link)], check=True)
+            for label, files in credentials.items():
+                run = subprocess.run([str(link), label, *files], capture_output=True, text=True)
+                print(run.stdout, end="")
+                if run.stderr:
+                    print(run.stderr, end="", file=sys.stderr)
+                summary["runs"].append({"scheduler": name, "provisioned_profile": label, "exit": run.returncode,
+                                        "result": run.stdout.strip().splitlines()[-1] if run.stdout else ""})
+                failed |= run.returncode != 0
             if args.investigate_sweep:
                 probe = tmp / f"sweep-{rule}"
                 subprocess.run(["g++", *flags, *includes, str(ROOT / "tests/adaptive/test_upstream_sweep.cpp"),

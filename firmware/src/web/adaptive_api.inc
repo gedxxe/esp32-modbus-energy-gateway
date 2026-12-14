@@ -152,6 +152,18 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   JsonObject m = d["resources"].to<JsonObject>();
   m["freeInternal"] = s.freeInternal; m["largestInternal"] = s.largestInternal; m["minimumInternal"] = s.minimumInternal;
   m["radioStackMin"] = s.radioStackMin; m["httpStackMin"] = uxTaskGetStackHighWaterMark(nullptr);
+  m["psram"] = s.psram; m["resetReason"] = s.resetReason; m["bootCount"] = s.bootCount;
+  JsonObject air = d["airtime"].to<JsonObject>();
+  air["limited"] = s.airtime.limited;
+  if (s.airtime.limited) {
+    air["windowS"] = s.airtime.windowUs / 1000000ULL;
+    air["limitMs"] = s.airtime.limitUs / 1000ULL;
+    air["usedMs"] = s.airtime.usedUs / 1000ULL;
+    air["availableMs"] = s.airtime.availableUs / 1000ULL;
+    air["bootChargeClearsInMs"] = s.airtime.bootChargeClearsUs > now ? (s.airtime.bootChargeClearsUs - now) / 1000ULL : 0;
+  }
+  air["txMs"] = s.airtime.txUs / 1000ULL; air["transmissions"] = s.airtime.transmissions;
+  air["refused"] = s.airtime.refused; air["framesDeferred"] = s.airtime.framesDeferred;
   JsonObject res = d["result"].to<JsonObject>();
   res["id"] = r.id; res["done"] = r.done; res["ok"] = r.ok; res["message"] = r.message;
   // Stream: the object without its closing brace, then each Client.

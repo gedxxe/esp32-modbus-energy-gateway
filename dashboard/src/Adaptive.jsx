@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { api } from "./api.js";
 import { Icon, Badge, Stat, Empty, download } from "./ui.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
+import { PowerMeters } from "./PowerMeters.jsx";
 
 // Adaptive-LoRa wire v7 Gateway console (heltec_v3_adaptive builds).
 // Every value comes from /api/status or /api/records of this gateway. Capture
@@ -14,6 +15,16 @@ const words = {
     clients: "Connected clients",
     data: "Received data",
     flow: "Flow meters",
+    power: "Power meters",
+    energyLive: "Cumulative energy (live)",
+    lastCheckpoint: "Last checkpoint",
+    sinceCheckpoint: "Since last checkpoint",
+    noPower: "No power-meter record has been received yet.",
+    checkpoints: "Checkpoints received",
+    airtimeWait: "Regional duty budget: the gateway stays silent until its boot charge clears",
+    airtimeHint: "Every reboot restarts this wait. Do not power-cycle during the trial.",
+    resetWarn: "The gateway restarted",
+    resets: "Reset reason / boots since power-on",
     provisioning: "Provisioning",
     diagnostics: "Diagnostics",
     eyebrow: "ADAPTIVE-LORA GATEWAY",
@@ -85,6 +96,16 @@ const words = {
     clients: "Client terhubung",
     data: "Data diterima",
     flow: "Flow meter",
+    power: "Power meter",
+    energyLive: "Energi kumulatif (live)",
+    lastCheckpoint: "Checkpoint terakhir",
+    sinceCheckpoint: "Sejak checkpoint terakhir",
+    noPower: "Belum ada record power meter yang diterima.",
+    checkpoints: "Checkpoint diterima",
+    airtimeWait: "Batas duty regional: gateway diam sampai jatah airtime saat boot bebas",
+    airtimeHint: "Setiap reboot mengulang waktu tunggu ini. Jangan mematikan perangkat selama trial.",
+    resetWarn: "Gateway mengalami restart",
+    resets: "Penyebab reset / jumlah boot sejak dinyalakan",
     provisioning: "Provisioning",
     diagnostics: "Diagnostik",
     eyebrow: "GATEWAY ADAPTIVE-LORA",
@@ -167,6 +188,12 @@ export function ageText(ms, w) {
 function browserTime(ms) {
   if (ms == null) return "";
   return new Date(Date.now() - ms).toLocaleTimeString();
+}
+export function clock(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "0:00";
+  const s = Math.ceil(ms / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(r).padStart(2, "0")}`;
 }
 const fmt = (v, digits = 3) =>
   v == null || !Number.isFinite(v) ? "—" : Math.abs(v) >= 1e7 ? v.toExponential(2) : v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
@@ -330,10 +357,10 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
     }
   }
   useEffect(() => {
-    if (page === "data") loadRecords(true);
+    if (page === "data" || page === "power") loadRecords(true);
   }, [page]);
   useEffect(() => {
-    if (page === "data" && recordInfo && view.storage?.lastSequence > recordInfo.lastSequence) loadRecords(false);
+    if ((page === "data" || page === "power") && recordInfo && view.storage?.lastSequence > recordInfo.lastSequence) loadRecords(false);
   }, [view.storage?.lastSequence]);
 
   async function command(body, message) {
@@ -351,6 +378,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
     ["overview", "grid"],
     ["clients", "node"],
     ["data", "archive"],
+    ["power", "diag"],
     ["flow", "signal"],
     ["provisioning", "radio"],
     ["diagnostics", "diag"],
@@ -418,6 +446,16 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
             </div>
             <Badge good={good}>{view.state}</Badge>
           </div>
+          {view.airtime?.limited && view.airtime.bootChargeClearsInMs > 0 && (
+            <div className="alert airtime-wait" role="status">
+              <b>{w.airtimeWait}:</b> <span className="mono">{clock(view.airtime.bootChargeClearsInMs)}</span>. {w.airtimeHint}
+            </div>
+          )}
+          {view.resources?.bootCount > 1 && (
+            <div className="alert error" role="alert">
+              {w.resetWarn}: {view.resources.resetReason} ({view.resources.bootCount}×)
+            </div>
+          )}
           {view.state === "NO_VALID_CREDENTIALS" && (
             <div className="alert error" role="alert">
               {w.noCredentials} ({view.error})
@@ -506,6 +544,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
               <LiveTable clients={clients} w={w} />
             </section>
           )}
+          {page === "power" && <PowerMeters clients={clients} records={records} w={w} fmt={fmt} wib={wib} ageText={ageText} />}
           {page === "flow" &&
             (gasClients.length ? (
               gasClients.map((c) => <FlowGauge key={c.id} client={c} w={w} defaultMax={view.gaugeMaxDefault || 50} />)
@@ -748,11 +787,20 @@ function Diagnostics({ view, w, token, onError }) {
         ["writes / failures / worst µs", `${o.writes} / ${o.writeFailures} / ${o.worstWriteUs}`],
         ["filesystem", `${o.fsUsed} / ${o.fsTotal} B`],
       ])}
+      {block("Airtime", [
+        ["regional duty limit", view.airtime?.limited ? `${view.airtime.limitMs} ms per ${view.airtime.windowS} s` : "none"],
+        ["used in window / available", view.airtime?.limited ? `${view.airtime.usedMs} / ${view.airtime.availableMs} ms` : "—"],
+        ["boot charge clears in", view.airtime?.limited ? clock(view.airtime.bootChargeClearsInMs) : "—"],
+        ["TX time / transmissions", `${view.airtime?.txMs ?? 0} ms / ${view.airtime?.transmissions ?? 0}`],
+        ["refused / frames deferred", `${view.airtime?.refused ?? 0} / ${view.airtime?.framesDeferred ?? 0}`],
+      ])}
       {block(w.resources, [
         ["free internal heap", r.freeInternal],
         ["largest internal block", r.largestInternal],
         ["minimum internal heap", r.minimumInternal],
         ["stack high-water radio / storage / http", `${r.radioStackMin} / ${o.stackMin} / ${r.httpStackMin}`],
+        [w.resets, `${r.resetReason || "—"} / ${r.bootCount ?? "—"}`],
+        ["PSRAM", r.psram ? "present" : "absent (expected on Heltec V3.4)"],
       ])}
       <div className="actions">
         <button className="secondary" onClick={logs}>

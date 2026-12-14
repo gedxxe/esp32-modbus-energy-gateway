@@ -20,6 +20,9 @@
 #include <new>
 #include <optional>
 #include "adaptive/gateway_provisioning.h"
+#include "core/bytes.h"
+#include <esp_system.h>
+#include <esp_attr.h>
 #include "app/multiclient_link.h"
 #include "app/nvs_config_store.h"
 #include "app/payload_port.h"
@@ -71,6 +74,27 @@ constexpr char kOutboxPath[] = "/alora/outbox.bin", kCursorPath[] = "/alora/cons
                kCursorTemp[] = "/alora/consumed.tmp";
 
 uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
+
+// Counts resets since power-on so repeated restarts are visible on the dashboard.
+RTC_NOINIT_ATTR uint32_t bootMagic;
+RTC_NOINIT_ATTR uint32_t bootCounter;
+const char *resetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "POWER_ON";
+    case ESP_RST_EXT: return "EXTERNAL_PIN";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INTERRUPT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "OTHER_WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    default: return "UNKNOWN";
+  }
+}
 
 // ------------------------------------------------------------ NVS adapter
 // Preferences on the dedicated alora_nvs partition, the layout upstream
@@ -164,11 +188,15 @@ std::atomic<uint32_t> nextCommand{1};
 
 Outbox outbox;                 // Storage owner mutates; radio worker looks up under indexMutex.
 StationSink sink;              // Radio worker only.
-ClientState published[kRegistryLimit];  // Copies for HTTP, under viewMutex.
+// Both tables are allocated once, sized to the provisioned registry, after the
+// credentials load: a 2-Client network reserves 2 entries, not 128.
+ClientState *clientTable = nullptr;     // Radio worker only (StationSink storage).
+ClientState *published = nullptr;       // Copies for HTTP, under viewMutex.
+uint16_t publishedCount = 0;            // Under viewMutex.
 GatewayStatus view;            // Under viewMutex.
 StorageStatus storageView;     // Under viewMutex.
 CommandResult result;          // Under viewMutex.
-char provisionCsv[kMaxProvisioningCsv + 1];
+char *provisionCsv = nullptr;  // Heap, only while a provisioning command is pending.
 size_t provisionSize = 0;
 bool provisionBusy = false;    // Under provisionMutex.
 
@@ -230,8 +258,8 @@ void provisionJob(uint32_t id) {
   static SecureLink check;      // Full SecureLink::load on the copy before any write.
   const char *error = nullptr;
   if (xSemaphoreTake(provisionMutex, pdMS_TO_TICKS(100)) != pdTRUE) { setResult(id, false, "provisioning_busy"); return; }
-  error = parseGatewayCsv(provisionCsv, provisionSize, bundle);
-  memset(provisionCsv, 0, sizeof(provisionCsv));
+  error = provisionCsv ? parseGatewayCsv(provisionCsv, provisionSize, bundle) : "provisioning_missing";
+  if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
   provisionSize = 0;
   provisionBusy = false;
   xSemaphoreGive(provisionMutex);
@@ -360,7 +388,7 @@ void publish() {
   const bool reboot = view.rebootRequired;
   view = local;
   view.rebootRequired = reboot;
-  for (uint16_t i = 0; i < sink.population(); ++i) published[i] = sink.client(i);
+  for (uint16_t i = 0; i < publishedCount; ++i) published[i] = sink.client(i);
   xSemaphoreGive(viewMutex);
 }
 void fail(State state, const char *error, int16_t code = 0) {
@@ -414,6 +442,14 @@ void copyLink(const MulticlientTelemetry &t) {
   l.airtimeWaiting = t.airtimeWaiting; l.bitmapSeen = t.bitmap.seen; l.bitmapFrame = t.bitmap.frame;
   l.bitmapAccepted = t.bitmap.accepted; l.bitmapRound = t.bitmap.round;
   l.logDropped = rt->logger.dropped();
+  const AirtimeAccountant &acct = rt->radio.airtime();
+  auto &a = local.airtime;
+  const uint64_t now = nowUs();
+  a.limited = acct.limited();
+  a.availableUs = a.limited ? acct.availableUs(now) : 0;
+  a.usedUs = acct.usedUs(0, now); a.limitUs = acct.limitUs(0); a.windowUs = acct.windowUs(0);
+  a.txUs = acct.totals().txUs; a.transmissions = acct.totals().transmissions;
+  a.refused = acct.totals().refused; a.framesDeferred = acct.totals().framesDeferred;
 }
 
 void radioTask(void *) {
@@ -437,9 +473,30 @@ void radioTask(void *) {
   local.generationTag = security.generationTag(); local.frequencyKhz = config.rf.frequencyKhz;
   local.txPowerDbm = config.rf.txPowerDbm; local.payloadCeiling = config.payloadCeiling;
   snprintf(local.region, sizeof(local.region), "%s", regionalProfileName(config.site.profile));
-  sink.configure(config.gatewayId, security.population(), security.generationTag(), {lookupHook, enqueueHook, nullptr});
+  const uint16_t population = security.population();
+  clientTable = new (std::nothrow) ClientState[population];
+  ClientState *copies = new (std::nothrow) ClientState[population];
+  if (!clientTable || !copies) {
+    delete[] clientTable; delete[] copies; clientTable = nullptr;
+    fail(State::RADIO_RECOVERY, "client_table_allocation_failed");
+    idleForever();
+  }
+  sink.configure(config.gatewayId, population, security.generationTag(), {lookupHook, enqueueHook, nullptr}, clientTable);
+  xSemaphoreTake(viewMutex, portMAX_DELAY);
+  published = copies;
+  publishedCount = population;
+  xSemaphoreGive(viewMutex);
   const auto &profile = *regulatory::find(config.site.profile);
-  radio.configureAirtime(regulatory::accessRules(profile, true), nowUs());
+  const auto rules = regulatory::accessRules(profile, true);
+  const uint64_t bootUs = nowUs();
+  radio.configureAirtime(rules, bootUs);
+  if (rules.duty.active() || rules.dwell.active()) {
+    const uint64_t window = std::max(rules.duty.active() ? rules.duty.windowUs : 0, rules.dwell.active() ? rules.dwell.windowUs : 0);
+    local.airtime.bootChargeClearsUs = bootUs + regulatory::airtimeRetentionUs(window);
+    Serial.printf("[Adaptive] %s duty-limited: the first Beacon waits until the boot charge clears in about %lu s. "
+                  "Do not reboot repeatedly; every reset restarts this wait.\n",
+                  regionalProfileName(config.site.profile), (unsigned long)(regulatory::airtimeRetentionUs(window) / 1000000ULL));
+  }
   logger.begin(config);
   fail(State::RADIO_INITIALIZING, "");
   int16_t code = probeRadio(radio, config.rf);
@@ -487,6 +544,16 @@ void radioTask(void *) {
                   : fresh == LinkFreshness::STALE ? State::STALE : State::BEACONING_NO_CLIENT_YET;
       local.radioCode = 0;
       publish();
+      static uint32_t lastHeapLog = 0;
+      if (uint32_t(ms - lastHeapLog) >= 30000) {
+        lastHeapLog = ms;
+        Serial.printf("[Heap] free=%lu largest=%lu min=%lu radio_stack=%lu state=%s frame=%lu rx=%lu auth=%lu "
+                      "data=%lu app_ack=%lu airtime_wait=%d\n",
+                      (unsigned long)local.freeInternal, (unsigned long)local.largestInternal,
+                      (unsigned long)local.minimumInternal, (unsigned long)local.radioStackMin, stateName(local.state),
+                      (unsigned long)t.frame, (unsigned long)t.rxPackets, (unsigned long)t.authenticated,
+                      (unsigned long)t.data, (unsigned long)t.accepted, int(t.airtimeWaiting));
+      }
     }
     vTaskDelay(1);  // DIO1 completion times are latched in the ISR by the upstream adapter.
   }
@@ -518,12 +585,18 @@ bool start() {
   pageQ = xQueueCreate(1, sizeof(RecordPage));
   if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !storageQ || !completionQ || !pageQ) return false;
   local.runtimeStarted = true;
+  if (bootMagic != 0x4757424Fu || esp_reset_reason() == ESP_RST_POWERON) { bootMagic = 0x4757424Fu; bootCounter = 0; }
+  local.bootCount = ++bootCounter;
+  snprintf(local.resetReason, sizeof(local.resetReason), "%s", resetName(esp_reset_reason()));
+  local.psram = psramFound();
+  Serial.printf("[Boot] reset=%s boots_since_power_on=%lu psram=%s (Heltec V3.4 has none; internal RAM only)\n",
+                local.resetReason, (unsigned long)local.bootCount, local.psram ? "present" : "absent");
   snprintf(local.scheduler, sizeof(local.scheduler), "%s", multiclient::schedulerRuleName(multiclient::kFirmwareSchedulerRule));
   view = local;
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
   Serial.printf("[Adaptive] runtime=%u outbox=%u sink=%u snapshot=%u stack=%u+%u free=%u largest=%u minimum=%u\n",
                 unsigned(sizeof(Runtime)), unsigned(sizeof(Outbox)), unsigned(sizeof(StationSink)),
-                unsigned(sizeof(published) + sizeof(GatewayStatus)), unsigned(RADIO_STACK), unsigned(STORAGE_STACK),
+                unsigned(sizeof(ClientState) * 2 + sizeof(GatewayStatus)), unsigned(RADIO_STACK), unsigned(STORAGE_STACK),
                 unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)),
                 unsigned(heap_caps_get_minimum_free_size(caps)));
   rt = new (std::nothrow) Runtime;
@@ -545,6 +618,7 @@ bool status(GatewayStatus &out) {
 }
 bool client(uint16_t position, ClientState &out) {
   if (position >= kRegistryLimit || !viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+  if (position >= publishedCount || !published) { xSemaphoreGive(viewMutex); return false; }
   out = published[position];
   xSemaphoreGive(viewMutex);
   return true;
@@ -559,7 +633,14 @@ uint32_t provision(const char *csv, size_t size, const char *&error) {
     error = "provisioning_busy";
     return 0;
   }
+  provisionCsv = static_cast<char *>(malloc(size + 1));
+  if (!provisionCsv) {
+    xSemaphoreGive(provisionMutex);
+    error = "provisioning_out_of_memory";
+    return 0;
+  }
   memcpy(provisionCsv, csv, size);
+  provisionCsv[size] = 0;
   provisionSize = size;
   provisionBusy = true;
   xSemaphoreGive(provisionMutex);
@@ -568,7 +649,8 @@ uint32_t provision(const char *csv, size_t size, const char *&error) {
   job.id = nextCommand.fetch_add(1);
   if (xQueueSend(storageQ, &job, 0) != pdTRUE) {
     xSemaphoreTake(provisionMutex, pdMS_TO_TICKS(100));
-    memset(provisionCsv, 0, sizeof(provisionCsv)); provisionSize = 0; provisionBusy = false;
+    if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
+    provisionSize = 0; provisionBusy = false;
     xSemaphoreGive(provisionMutex);
     error = "storage_queue_full";
     return 0;

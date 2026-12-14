@@ -128,16 +128,20 @@ class StationSink {
     void *context = nullptr;
   };
 
-  void configure(uint16_t gatewayId, uint16_t population, uint32_t generation, Hooks hooks) {
+  // `table` must hold `population` entries and outlive the sink. The firmware
+  // allocates it once, sized to the provisioned registry, so a small network
+  // does not reserve RAM for 128 positions.
+  void configure(uint16_t gatewayId, uint16_t population, uint32_t generation, Hooks hooks, ClientState *table) {
     gateway_ = gatewayId;
-    population_ = population > kRegistryLimit ? kRegistryLimit : population;
+    population_ = !table ? 0 : population > kRegistryLimit ? kRegistryLimit : population;
     generation_ = generation;
     hooks_ = hooks;
     counters_ = SinkCounters{};
     memset(pending_, 0, sizeof(pending_));
-    for (uint16_t i = 0; i < kRegistryLimit; ++i) {
+    clients_ = table;
+    for (uint16_t i = 0; i < population_; ++i) {
       clients_[i] = ClientState{};
-      clients_[i].id = i < population_ ? adaptive_lora::multiclient::registeredId(i, gatewayId) : 0;
+      clients_[i].id = adaptive_lora::multiclient::registeredId(i, gatewayId);
     }
   }
 
@@ -191,7 +195,10 @@ class StationSink {
   void setSession(uint32_t session) { session_ = session; }
   uint16_t population() const { return population_; }
   uint16_t gateway() const { return gateway_; }
-  const ClientState &client(uint16_t position) const { return clients_[position < kRegistryLimit ? position : 0]; }
+  const ClientState &client(uint16_t position) const {
+    static const ClientState none{};
+    return position < population_ ? clients_[position] : none;
+  }
   const SinkCounters &counters() const { return counters_; }
   size_t pendingWrites() const {
     size_t n = 0;
@@ -296,7 +303,7 @@ class StationSink {
   Hooks hooks_{};
   SinkCounters counters_{};
   Pending pending_[kPendingWrites] = {};
-  ClientState clients_[kRegistryLimit] = {};
+  ClientState *clients_ = nullptr;
 };
 
 }} // namespace gw::adaptive

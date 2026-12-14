@@ -1420,3 +1420,21 @@ dialog header h2 {
 .flow-process small { font-weight: 400; color: #48666a; }
 @media (max-width: 720px) { .flow-dashboard { grid-template-columns: 1fr; } .facts { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .flow-needle, .flow-level { transition: none; } }
+
+/* kWh meter: rolling odometer without a third-party dependency */
+.power-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
+.kwh-meter { padding: clamp(1rem, 3vw, 1.5rem); border-radius: 1rem; border: 1px solid #c8d7ee; background: linear-gradient(180deg, #f7faff, #eef4fc); }
+.kwh-meter header { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; }
+.kwh-meter h2 { margin: 0; font-size: clamp(1rem, 2vw, 1.25rem); }
+.kwh-display { display: flex; align-items: baseline; justify-content: center; gap: .5rem; margin: 1rem 0 .4rem; padding: .7rem .9rem; border-radius: .6rem; background: #0d2a3f; color: #eaf6ff; box-shadow: inset 0 2px 8px #0008; overflow-x: auto; }
+.kwh-unit { font-weight: 700; color: #9cc7e6; }
+.odometer { display: inline-flex; font: 700 clamp(1.6rem, 5vw, 2.4rem)/1 ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.odometer.missing { color: #9cc7e6; }
+.odo-digit { display: inline-block; height: 1em; overflow: hidden; }
+.odo-strip { display: flex; flex-direction: column; transition: transform .65s cubic-bezier(.2, .8, .2, 1); }
+.odo-strip span { height: 1em; }
+.odo-sep { display: inline-block; }
+.kwh-caption { text-align: center; font-size: .82rem; color: #48666a; margin: 0 0 .6rem; }
+.checkpoint-list { list-style: none; padding: 0; margin: .5rem 0 0; display: grid; gap: .2rem; }
+.alert.airtime-wait { border-color: #c98a00; background: #fff6e0; }
+@media (prefers-reduced-motion: reduce) { .odo-strip { transition: none; } }

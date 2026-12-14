@@ -38,13 +38,16 @@ static unsigned rotationSweepFrames(uint8_t sf) {
   return frames;
 }
 
-struct Outcome { unsigned deliveries = 0, starved = 0, maxPerClient = 0; std::map<unsigned, unsigned> histogram; };
+struct Outcome {
+  unsigned deliveries = 0, starved = 0, maxPerClient = 0, gatewayDeliveries = 0, attributed = 0;
+  std::map<unsigned, unsigned> histogram;
+};
 
-static Outcome run(unsigned frames) {
+static Outcome run(unsigned frames, uint16_t clients = kPopulationLimit) {
   soak::Settings settings;
   settings.seed = 228;
-  settings.clients = kPopulationLimit;
-  settings.registered = kPopulationLimit;
+  settings.clients = clients;
+  settings.registered = clients;
   settings.controlLossPerMille = settings.dataLossPerMille = 0;
   settings.stallPerMille = settings.refusePerMille = 0;
   settings.clientRebootPerMille = settings.gatewayRebootPerMille = 0;
@@ -55,17 +58,23 @@ static Outcome run(unsigned frames) {
   Outcome o;
   o.deliveries = network.deliveries();
   o.starved = network.clientsWithoutDelivery();
-  for (uint16_t i = 0; i < kPopulationLimit; ++i) {
+  // The Gateway is node ID 1 and is never a registry position: the user's
+  // hypothesis "the 129th delivery is the Gateway" is checked explicitly.
+  o.gatewayDeliveries = network.deliveriesFrom(1);
+  for (uint16_t i = 0; i < clients; ++i) {
     const unsigned n = network.deliveriesFrom(network.client(i).id);
     ++o.histogram[n];
+    o.attributed += n;
     o.maxPerClient = std::max(o.maxPerClient, n);
   }
   return o;
 }
 
 static void print(const char *window, unsigned frames, const Outcome &o) {
-  std::printf("SWEEP_INVESTIGATION,scheduler=%s,window=%s,frames=%u,deliveries=%u,clients_without_delivery=%u",
-              schedulerRuleName(kFirmwareSchedulerRule), window, frames, o.deliveries, o.starved);
+  std::printf("SWEEP_INVESTIGATION,scheduler=%s,window=%s,frames=%u,deliveries=%u,from_gateway_id=%u,"
+              "attributed_to_clients=%u,clients_without_delivery=%u",
+              schedulerRuleName(kFirmwareSchedulerRule), window, frames, o.deliveries, o.gatewayDeliveries,
+              o.attributed, o.starved);
   for (const auto &entry : o.histogram) std::printf(",clients_with_%u=%u", entry.first, entry.second);
   std::puts("");
 }
@@ -90,6 +99,25 @@ int main() {
     print("two_rotation_sweeps", frames, two);
     if (two.starved) {
       std::puts("FAIL: a position was not served within the FRESHNESS forced-revisit bound");
+      ++failures;
+    }
+  }
+  for (const Outcome *o : {&one}) {
+    if (o->gatewayDeliveries || o->attributed != o->deliveries) {
+      std::puts("FAIL: a delivery was not attributed to exactly one registered Client");
+      ++failures;
+    }
+  }
+  // Trial-sized networks (one canonical group holds up to 8 positions): every
+  // Client must be served in every window for both schedulers.
+  for (uint16_t n : {1, 2, 4, 8}) {
+    const unsigned frames = 1 + 4;
+    const Outcome small = run(frames, n);
+    char label[24];
+    std::snprintf(label, sizeof(label), "small_%u_clients", unsigned(n));
+    print(label, frames, small);
+    if (small.starved || small.gatewayDeliveries || small.attributed != small.deliveries) {
+      std::puts("FAIL: a small network starved a Client or misattributed a delivery");
       ++failures;
     }
   }

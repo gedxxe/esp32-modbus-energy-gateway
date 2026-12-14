@@ -166,6 +166,7 @@ struct Harness {
   size_t queueLimit = 4;
   bool indexBusy = false;
   StationSink sink;
+  std::vector<gw::adaptive::ClientState> table;
   static bool lookup(void *self, uint64_t key, uint32_t crc, Lookup &out) {
     auto &h = *static_cast<Harness *>(self);
     if (h.indexBusy || !h.box.online()) return false;
@@ -178,7 +179,8 @@ struct Harness {
   }
   void begin(uint16_t population = 4) {
     box.begin(file, 64);
-    sink.configure(1, population, 0xA1B2C3D4, {lookup, enqueue, this});
+    table.assign(population, gw::adaptive::ClientState{});
+    sink.configure(1, population, 0xA1B2C3D4, {lookup, enqueue, this}, table.data());
   }
   // Storage owner: write everything queued and report back.
   void drain() {
@@ -254,6 +256,7 @@ static void sinkTests() {
   CHECK(h.offer(1, cp) == SinkResult::REFUSED);  // The Gateway's own ID is never a Client.
   // Registry IDs skip the Gateway ID.
   CHECK(h.sink.client(0).id == 2 && h.sink.client(3).id == 5);
+  CHECK(h.sink.client(4).id == 0);  // Outside the provisioned registry: empty, never another Client.
 }
 
 // ---------------------------------------------------------- provisioning
