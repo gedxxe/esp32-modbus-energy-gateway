@@ -483,7 +483,8 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           {view.airtime?.ledgerState === "restored" && (
             <div className="alert airtime-wait" role="status">{w.airtimeRestored}</div>
           )}
-          {view.resources?.bootCount > 1 && (
+          {view.resources?.bootCount > 1 &&
+            ["PANIC", "TASK_WDT", "INTERRUPT_WDT", "OTHER_WDT", "BROWNOUT", "UNKNOWN"].includes(view.resources.resetReason) && (
             <div className="alert error" role="alert">
               {w.resetWarn}: {view.resources.resetReason} ({view.resources.bootCount}×)
             </div>
