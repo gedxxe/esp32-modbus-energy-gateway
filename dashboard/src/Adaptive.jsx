@@ -4,6 +4,7 @@ import { Icon, Badge, Stat, Empty, download } from "./ui.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
 import { PowerMeters } from "./PowerMeters.jsx";
 import { PairingWizard } from "./PairingWizard.jsx";
+import { AccessForm } from "./AccessForm.jsx";
 
 // Adaptive-LoRa wire v7 Gateway console (heltec_v3_adaptive builds).
 // Every value comes from /api/status or /api/records of this gateway. Capture
@@ -393,8 +394,10 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
     try {
       await api(token, "/api/command", body);
       setNotice(message);
+      return true;
     } catch (e) {
       onError(e.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -495,6 +498,13 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
               {w.noCredentials} ({view.error})
             </div>
           )}
+          {view.accessConfigured === false && (
+            <div className="alert error" role="alert">
+              {lang === "id"
+                ? "Wi-Fi gateway TERBUKA dan dashboard tanpa kode. Atur password di Provisioning → Akses gateway, lalu reboot."
+                : "Gateway Wi-Fi is OPEN and the dashboard needs no code. Set a password under Provisioning → Gateway access, then reboot."}
+            </div>
+          )}
           {view.rebootRequired && (
             <div className="alert" role="status">
               {w.rebootRequired}
@@ -590,6 +600,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
             <PairingWizard token={token} lang={lang} view={view} inventory={inventory}
               reload={loadPairing} onError={onError}
               connectionLabel={(pos) => clients[pos] ? w[connection(clients[pos], population)] : "—"} />
+            <AccessForm lang={lang} command={command} busy={busy} />
             <section className="panel">
               {view.rebootRequired && (
                 <button className="secondary" disabled={busy} onClick={() => command({ type: "reboot" }, "Rebooting…")}>

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "adaptive/gateway_provisioning.h"
+#include "core/access_settings.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
 
@@ -318,11 +319,34 @@ static void provisioningTests() {
   CHECK(parseGatewayCsv(clientCsv, sizeof(clientCsv) - 1, b) != nullptr);
 }
 
+static void accessTests() {
+  namespace ac = gw::access;
+  CHECK(!ac::valid("short") && !ac::valid("has space1") && !ac::valid(nullptr));
+  CHECK(ac::valid("factory-pass-01"));
+  std::string longest(63, 'x'), tooLong(64, 'x');
+  CHECK(ac::valid(longest.c_str()) && !ac::valid(tooLong.c_str()));
+  ac::Settings in, out;
+  strcpy(in.ap, "factory-pass-01");
+  strcpy(in.code, "another-code-22");
+  uint8_t rec[ac::kRecordMax];
+  const size_t n = ac::encode(in, rec);
+  CHECK(n && ac::decode(rec, n, out) && !strcmp(out.ap, in.ap) && !strcmp(out.code, in.code));
+  rec[6] ^= 1;
+  ac::Settings bad;
+  CHECK(!ac::decode(rec, n, bad));                       // CRC catches a flipped byte
+  CHECK(!ac::decode(rec, n - 1, bad));                   // truncated record
+  ac::Settings invalid;
+  strcpy(invalid.ap, "short");
+  strcpy(invalid.code, "another-code-22");
+  CHECK(ac::encode(invalid, rec) == 0);                  // never stores an unusable password
+}
+
 int main() {
   codecContract();
   outboxTests();
   sinkTests();
   provisioningTests();
+  accessTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

@@ -277,3 +277,53 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   assert.deepEqual(errors, []);
   w.close();
 });
+
+test("first setup: open gateway skips login, warns, and saves a permanent password", async () => {
+  const status = adaptiveStatus();
+  status.accessConfigured = false;
+  const calls = [];
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.fetch = async (path, options) => {
+        calls.push({ path, options });
+        let body = status;
+        if (path === "/api/pairing") body = { profiles: [], positions: [], generation: 0, replacement: false };
+        if (path === "/api/command") body = { id: 41 };
+        return { ok: true, json: async () => body, text: async () => "" };
+      };
+    },
+  });
+  const w = dom.window;
+  const d = w.document;
+  try {
+    await wait(150);
+    const root = () => d.getElementById("root").textContent;
+    assert.ok(root().includes("ADAPTIVE-LORA"), "no login form in first setup");
+    assert.match(root(), /Gateway Wi-Fi is OPEN/);
+    [...d.querySelectorAll("nav button")].find((b) => b.textContent.includes("Provisioning")).click();
+    await wait();
+    const form = d.querySelector(".access-form form");
+    assert.ok(form, "access form rendered");
+    const input = form.querySelector('input[type="password"]');
+    const set = (value) => {
+      Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, "value").set.call(input, value);
+      input.dispatchEvent(new w.Event("input", { bubbles: true }));
+    };
+    set("short");
+    await wait();
+    assert.ok(form.querySelector("button.primary").disabled, "fewer than 8 characters refused");
+    set("factory-pass-01");
+    await wait();
+    form.dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+    await wait();
+    const sent = calls.find((c) => c.path === "/api/command");
+    assert.deepEqual(JSON.parse(sent.options.body), { type: "access", password: "factory-pass-01", code: "factory-pass-01" });
+    assert.equal(input.value, "", "password cleared after saving");
+    assert.equal(w.localStorage.length, 0, "nothing kept in the browser");
+  } finally {
+    w.close();
+  }
+});

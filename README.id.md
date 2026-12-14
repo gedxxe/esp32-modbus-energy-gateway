@@ -39,7 +39,7 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 ## Cara pakai Gateway Adaptive
 
 1. Buka [flasher USB](https://gedxxe.github.io/esp32-modbus-energy-gateway/) di Chrome atau Edge desktop. Flash Gateway, lalu flash setiap Client dengan firmware Client yang sama.
-2. Sambungkan ke Wi-Fi Gateway dan buka dasbornya. Di **Provisioning**, pilih **Buat jaringan**, atur profil RF dan kapasitas, lalu pilih **Tambah Client** dan unduh filenya. Reboot Gateway untuk mengaktifkan jaringan.
+2. Sambungkan ke Wi-Fi `Midea-Gateway-XXXX` (terbuka saat setup pertama) dan buka http://192.168.4.1. Di **Provisioning → Akses gateway**, atur password Wi-Fi dan kode akses yang tetap. Di **Provisioning**, pilih **Buat jaringan**, atur profil RF dan kapasitas, lalu pilih **Tambah Client** dan unduh filenya. Reboot Gateway untuk mengaktifkan jaringan.
 3. Di panel LoRa Client, unggah file tersebut, pilih Adaptive-LoRa, simpan dan reboot. Hapus file unduhan. Biarkan kedua board menyala. Untuk jaringan baru dengan profil Indonesia, tunggu sekitar 61 menit setelah board terakhir menyala.
 
 Untuk memasangkan Client lain nanti, pilih **Tambah Client** lagi. Cara menjalankan flasher lokal dan opsi CSV lanjutan ada di [panduan commissioning](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing).

@@ -23,6 +23,7 @@
 #include <new>
 #include <optional>
 #include "adaptive/pairing_assignments.h"
+#include "core/access_settings.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
 #include <esp_system.h>
@@ -204,7 +205,7 @@ class FsOutboxFile final : public OutboxFile {
 };
 
 // ----------------------------------------------------------------- shared
-enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ, CREATE, PAIRING };
+enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ, CREATE, PAIRING, ACCESS };
 struct PairingJob {
   PairingSettings settings;
   bool confirmed = false;
@@ -219,6 +220,7 @@ struct StorageJob {
   uint32_t id = 0, value = 0;
   PendingWrite write{};
   PairingJob *pairing = nullptr;
+  access::Settings *access = nullptr;  // Heap copy, owned by the storage task.
 };
 struct Completion {
   uint64_t key = 0;
@@ -605,6 +607,26 @@ void storageTask(void *) {
           if (!sent) delete reply;
           break;
         }
+        case JobType::ACCESS: {
+          // Persistent Wi-Fi password and access code (default NVS partition).
+          std::unique_ptr<access::Settings> request(job.access);
+          uint8_t record[access::kRecordMax], back[access::kRecordMax];
+          const size_t n = access::encode(*request, record);
+          Preferences p;
+          const bool ok = n && p.begin(access::kNamespace, false) && p.putBytes(access::kKey, record, n) == n &&
+                          p.getBytes(access::kKey, back, sizeof(back)) == n && !memcmp(record, back, n);
+          p.end();
+          wipe(record, sizeof(record));
+          wipe(back, sizeof(back));
+          wipe(request.get(), sizeof(*request));
+          if (ok) {
+            if (xSemaphoreTake(viewMutex, portMAX_DELAY) == pdTRUE) { view.rebootRequired = true; xSemaphoreGive(viewMutex); }
+            logEvent("Gateway Wi-Fi password and access code saved; reboot to apply");
+          }
+          setResult(job.id, ok, ok ? "Wi-Fi password and access code saved. Reboot to apply."
+                                   : "access_write_or_readback_failed");
+          break;
+        }
         case JobType::CONSUME: {
           const bool ok = outbox.consume(job.value);
           setResult(job.id, ok, ok ? "Exported records released for reuse" : "consume_failed_or_beyond_last");
@@ -940,6 +962,25 @@ uint32_t provision(const char *csv, size_t size, const char *&error) {
     if (provisionCsv) { wipe(provisionCsv, provisionSize); free(provisionCsv); provisionCsv = nullptr; }
     provisionSize = 0; provisionBusy = false;
     xSemaphoreGive(provisionMutex);
+    error = "storage_queue_full";
+    return 0;
+  }
+  return job.id;
+}
+uint32_t saveAccess(const char *ap, const char *code, const char *&error) {
+  error = nullptr;
+  if (!access::valid(ap) || !access::valid(code)) { error = "access_requires_8_to_63_printable_characters"; return 0; }
+  auto *settings = new (std::nothrow) access::Settings;
+  if (!settings) { error = "access_out_of_memory"; return 0; }
+  memcpy(settings->ap, ap, strlen(ap) + 1);
+  memcpy(settings->code, code, strlen(code) + 1);
+  StorageJob job;
+  job.type = JobType::ACCESS;
+  job.access = settings;
+  job.id = nextCommand.fetch_add(1);
+  if (!storageQ || xQueueSend(storageQ, &job, 0) != pdTRUE) {
+    wipe(settings, sizeof(*settings));
+    delete settings;
     error = "storage_queue_full";
     return 0;
   }

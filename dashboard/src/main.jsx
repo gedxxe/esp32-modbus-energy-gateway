@@ -112,6 +112,16 @@ function App() {
         if (!r.ok) setError(r.message);
       }
   }
+  // First-setup mode: the gateway has no saved access code yet, so the
+  // status request succeeds without one and the login form is skipped.
+  useEffect(() => {
+    if (token) return;
+    api("", "/api/status")
+      .then((v) => {
+        if (v && v.accessConfigured === false) setToken("first-setup");
+      })
+      .catch(() => {});
+  }, []);
   useEffect(() => {
     if (!token) return;
     refresh().catch((e) => setError(e.message));
@@ -193,7 +203,7 @@ function App() {
               value={code}
               onChange={(e) => setCode(e.target.value)}
               required
-              maxLength={32}
+              maxLength={63}
             />
           </Field>
           {error && (
