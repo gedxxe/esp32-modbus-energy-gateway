@@ -998,8 +998,9 @@ void radioTask(void *) {
         lastLinkLog = ms;
         char line[kLogLineBytes];
         snprintf(line, sizeof(line),
-                 "[Adaptive RX] session=%lu frame=%lu rx=%lu crc=%lu length=%lu pre_auth_drop=%lu older_frame=%lu "
-                 "auth_drop=%lu auth_request=%lu data=%lu app_refused=%lu poll_gap_max_us=%lu",
+                 "[Adaptive RX] state=%s heap=%lu/%lu session=%lu frame=%lu rx=%lu crc=%lu length=%lu pre_auth_drop=%lu "
+                 "older_frame=%lu auth_drop=%lu auth_request=%lu data=%lu app_refused=%lu poll_gap_max_us=%lu",
+                 stateName(local.state), (unsigned long)local.freeInternal, (unsigned long)local.minimumInternal,
                  (unsigned long)t.session, (unsigned long)t.frame, (unsigned long)t.rxPackets,
                  (unsigned long)stats.rxCrcErrors, (unsigned long)stats.rxLengthErrors,
                  (unsigned long)stats.rxFiltered, (unsigned long)stats.rxOlderFrame,
