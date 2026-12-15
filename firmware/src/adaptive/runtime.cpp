@@ -1220,7 +1220,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "0c4deaa4ad00a614f0e9d146e1c8bbe64ba1f33a"; }
+const char *clientCommit() { return "125d3cd937b77786b4d0699b8a348aee0b3c1120"; }
 
 } // namespace adaptive
 } // namespace gw
