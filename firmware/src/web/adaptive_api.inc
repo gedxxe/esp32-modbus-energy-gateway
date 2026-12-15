@@ -132,6 +132,11 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   l["frame"] = k.frame; l["session"] = k.session; l["rxPackets"] = k.rxPackets; l["authenticated"] = k.authenticated;
   l["data"] = k.data; l["applicationAccepted"] = k.accepted; l["applicationRefused"] = k.refused;
   l["duplicates"] = k.duplicates; l["retries"] = k.retries; l["authDrops"] = k.authDrops; l["cryptoLate"] = k.cryptoLate;
+  l["rxFiltered"] = k.rxFiltered; l["rxOlderFrame"] = k.rxOlderFrame; l["rxCrcErrors"] = k.rxCrcErrors;
+  l["rxLengthErrors"] = k.rxLengthErrors;
+  l["authenticatedRequests"] = k.authenticatedRequests; l["sessionFloorMissing"] = s.sessionFloorMissing;
+  l["worstLoopGapUs"] = k.worstLoopGapUs; l["worstIrqPollUs"] = k.worstIrqPollUs;
+  l["worstLedgerWriteUs"] = k.worstLedgerWriteUs;
   l["radioErrors"] = k.radioErrors; l["airtimeDeferrals"] = k.airtimeDeferrals; l["airtimeWaiting"] = k.airtimeWaiting;
   l["recordDuplicates"] = k.recordDuplicates; l["worstSinkUs"] = k.worstSinkUs; l["worstCryptoTxUs"] = k.worstCryptoTxUs;
   l["worstCryptoRxUs"] = k.worstCryptoRxUs; l["retunes"] = k.retunes; l["unreachable"] = k.unreachable;
@@ -142,6 +147,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   a["offers"] = q.offers; a["acknowledged"] = q.acknowledged; a["refused"] = q.refused; a["queued"] = q.queued;
   a["durableStored"] = q.durableStored; a["durableDuplicates"] = q.durableDuplicates; a["conflicts"] = q.conflicts;
   a["invalid"] = q.invalid; a["queueFull"] = q.queueFull; a["indexBusy"] = q.indexBusy; a["storeFailed"] = q.storeFailed;
+  a["storageOffline"] = q.storageOffline;
   a["telemetry"] = q.telemetry; a["unregistered"] = q.unregistered; a["pendingExpired"] = q.pendingExpired; a["pendingWrites"] = s.pendingWrites;
   JsonObject o = d["storage"].to<JsonObject>();
   const auto &st = s.storage;
@@ -416,10 +422,18 @@ void adaptiveSerialStatus() {
   static adaptive::GatewayStatus s;
   if (!adaptive::status(s)) { Serial.println("OUTPUT: runtime starting"); return; }
   Serial.printf("OUTPUT: stack=adaptive scheduler=%s state=%s error=%s population=%u frame=%lu session=%lu "
-                "rx=%lu auth=%lu data=%lu app_ack=%lu stored=%lu unconsumed=%lu free=%lu min=%lu\n",
+                "rx=%lu crc=%lu length=%lu pre_auth_drop=%lu older_frame=%lu auth_drop=%lu auth_request=%lu "
+                "data=%lu app_ack=%lu app_refused=%lu stored=%lu storage_online=%d\n",
                 s.scheduler, adaptive::stateName(s.state), s.error, unsigned(s.population),
                 (unsigned long)s.link.frame, (unsigned long)s.link.session, (unsigned long)s.link.rxPackets,
-                (unsigned long)s.link.authenticated, (unsigned long)s.link.data, (unsigned long)s.sink.acknowledged,
-                (unsigned long)s.storage.stored, (unsigned long)s.storage.unconsumed,
+                (unsigned long)s.link.rxCrcErrors, (unsigned long)s.link.rxLengthErrors,
+                (unsigned long)s.link.rxFiltered, (unsigned long)s.link.rxOlderFrame,
+                (unsigned long)s.link.authDrops, (unsigned long)s.link.authenticatedRequests,
+                (unsigned long)s.link.data, (unsigned long)s.sink.acknowledged, (unsigned long)s.sink.refused,
+                (unsigned long)s.storage.stored, int(s.storage.online));
+  Serial.printf("OUTPUT: session_floor_missing_at_boot=%d poll_gap_max_us=%lu irq_to_poll_max_us=%lu "
+                "ledger_write_max_us=%lu outbox_write_max_us=%lu free=%lu min=%lu\n",
+                int(s.sessionFloorMissing), (unsigned long)s.link.worstLoopGapUs, (unsigned long)s.link.worstIrqPollUs,
+                (unsigned long)s.link.worstLedgerWriteUs, (unsigned long)s.storage.worstWriteUs,
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
 }

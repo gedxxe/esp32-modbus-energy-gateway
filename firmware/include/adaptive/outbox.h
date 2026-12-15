@@ -108,7 +108,7 @@ class OutboxFile {
   virtual bool writeCursor(uint32_t value) = 0;
 };
 
-enum class Lookup : uint8_t { NONE, SAME, CONFLICT };
+enum class Lookup : uint8_t { NONE, SAME, CONFLICT, OFFLINE };
 enum class Admit : uint8_t { STORED, ALREADY, CONFLICT, FULL, INVALID, IO_ERROR, OFFLINE };
 inline const char *admitName(Admit a) {
   switch (a) {

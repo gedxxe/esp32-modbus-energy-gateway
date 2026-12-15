@@ -114,8 +114,7 @@ struct ClientState {
 struct SinkCounters {
   uint32_t offers = 0, acknowledged = 0, refused = 0, queued = 0, durableStored = 0,
            durableDuplicates = 0, conflicts = 0, invalid = 0, queueFull = 0, indexBusy = 0,
-           storeFailed = 0, telemetry = 0, unregistered = 0, pendingExpired = 0;
-  uint64_t lastDataUs = 0;
+           storeFailed = 0, telemetry = 0, unregistered = 0, pendingExpired = 0, storageOffline = 0;
 };
 
 class StationSink {
@@ -155,7 +154,6 @@ class StationSink {
     if (!c) { ++counters_.unregistered; return refuse(nullptr, SinkReason::UNREGISTERED); }
     ++c->offers;
     c->dataUs = nowUs_;
-    counters_.lastDataUs = nowUs_;
     fort::lora_app::Record r;
     if (!p.bytes || !p.size || p.size > kRecordBytes || !fort::lora_app::decode(p.bytes, p.size, r)) {
       ++counters_.invalid; ++c->invalid;
@@ -262,9 +260,17 @@ class StationSink {
     const uint64_t key = recordKey(c.id, generation_, r);
     const uint32_t crc = crc32(p.bytes, p.size);
     Lookup found = Lookup::NONE;
-    if (!hooks_.lookup || !hooks_.lookup(hooks_.context, key, crc, found)) {
+    if (!hooks_.lookup) {
+      ++counters_.storageOffline;
+      return refuse(&c, SinkReason::STORAGE_OFFLINE);
+    }
+    if (!hooks_.lookup(hooks_.context, key, crc, found)) {
       ++counters_.indexBusy;
-      return refuse(&c, hooks_.lookup ? SinkReason::INDEX_BUSY : SinkReason::STORAGE_OFFLINE);
+      return refuse(&c, SinkReason::INDEX_BUSY);
+    }
+    if (found == Lookup::OFFLINE) {
+      ++counters_.storageOffline;
+      return refuse(&c, SinkReason::STORAGE_OFFLINE);
     }
     if (found == Lookup::SAME) {
       ++counters_.durableDuplicates; ++c.duplicates;
