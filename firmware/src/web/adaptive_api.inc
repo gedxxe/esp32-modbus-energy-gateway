@@ -31,6 +31,7 @@ const char *kindName(uint8_t kind) {
     case fort::lora_app::POWER_CHECKPOINT: return "power_checkpoint";
     case fort::lora_app::POWER_TELEMETRY: return "power_telemetry";
     case fort::lora_app::GAS_HOURLY: return "gas_hourly";
+    case fort::lora_app::STATION_STATUS: return "station_status";
   }
   return "none";
 }
@@ -59,6 +60,17 @@ void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c,
   n["offers"] = c.offers; n["acknowledged"] = c.acknowledged; n["refused"] = c.refused;
   n["durableStored"] = c.durableStored; n["duplicates"] = c.duplicates; n["conflicts"] = c.conflicts;
   n["invalid"] = c.invalid; n["telemetry"] = c.telemetry; n["stale"] = c.stale;
+  if (c.hasStatus) {
+    JsonObject h = o["status"].to<JsonObject>();
+    const uint8_t f = c.statusFlags;
+    h["meterOnline"] = (f & fort::lora_app::STATUS_METER_ONLINE) != 0;
+    h["readingFresh"] = (f & fort::lora_app::STATUS_READING_FRESH) != 0;
+    h["clockValid"] = (f & fort::lora_app::STATUS_CLOCK_VALID) != 0;
+    h["httpsOnline"] = (f & fort::lora_app::STATUS_HTTPS_ONLINE) != 0;
+    h["source"] = !c.statusProfile ? "none" : c.statusProfile == fort::lora_app::GAS_PROFILE ? "gas" : "power";
+    h["count"] = c.statuses;
+    h["ageMs"] = ageMs(nowUs, c.statusUs);
+  }
   if (c.hasTelemetry) {
     JsonObject t = o["telemetry"].to<JsonObject>();
     profileFields(t, c.live.profile);

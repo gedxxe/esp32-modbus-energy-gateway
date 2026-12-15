@@ -250,10 +250,27 @@ static void sinkTests() {
   CHECK(h.sink.client(0).live.key == 0x80000001u);  // new boot key, older capture: kept newer
   CHECK(h.offer(2, bytes(telemetry(0x80000002u, 2, 1796145500u, 501.0, true, 3.5f))) == SinkResult::ACCEPTED);
   CHECK(h.sink.client(0).live.current == 3.5f && h.sink.client(0).live.energy == 501.0);
+  // Status heartbeat: accepted as flags only, no outbox, never touches the live kWh.
+  {
+    app::Record st; st.kind = app::STATION_STATUS; st.profile = 0;
+    st.index = app::STATUS_CLOCK_VALID; st.key = 0x80000003u; st.sequence = 4;
+    const auto sb = bytes(st);
+    CHECK(sb.size() == 13);
+    const size_t before = h.box.stored();
+    CHECK(h.offer(2, sb) == SinkResult::ACCEPTED);
+    CHECK(h.queue.empty() && h.box.stored() == before);
+    const auto &c0 = h.sink.client(0);
+    CHECK(c0.hasStatus && c0.statusFlags == app::STATUS_CLOCK_VALID && c0.statuses == 1);
+    CHECK(c0.live.energy == 501.0 && c0.lastReason == SinkReason::STATUS_NEW);
+    CHECK(h.offer(2, sb) == SinkResult::DUPLICATE && h.sink.client(0).lastReason == SinkReason::STATUS_REPEAT);
+    CHECK(h.box.admit(stored(2, sb)) == Admit::INVALID);  // never durable
+    auto badStatus = sb; badStatus[4] = 0x80;
+    CHECK(h.offer(2, badStatus) == SinkResult::REFUSED);
+  }
   // Invalid bytes and an unregistered source are refused.
   const uint8_t junk[] = {0x4D, 1, 9, 0};
   adaptive_lora::PayloadDelivery p; p.source = 2; p.bytes = junk; p.size = sizeof(junk);
-  CHECK(StationSink::deliver(&h.sink, p) == SinkResult::REFUSED && h.sink.client(0).invalid == 1);
+  CHECK(StationSink::deliver(&h.sink, p) == SinkResult::REFUSED && h.sink.client(0).invalid == 2);
   CHECK(h.offer(9, cp) == SinkResult::REFUSED && h.sink.counters().unregistered == 1);
   CHECK(h.offer(1, cp) == SinkResult::REFUSED);  // The Gateway's own ID is never a Client.
   // Registry IDs skip the Gateway ID.

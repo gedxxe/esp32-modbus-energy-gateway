@@ -231,6 +231,7 @@ QueueHandle_t storageQ = nullptr, completionQ = nullptr, pageQ = nullptr, pairin
 SemaphoreHandle_t indexMutex = nullptr, viewMutex = nullptr, provisionMutex = nullptr;
 std::atomic<bool> started{false};
 std::atomic<uint32_t> nextCommand{1};
+constexpr uint64_t kOnlineWindowUs = 300000000ULL;
 std::atomic<uint32_t> waiverRequest{0};  // Command id; the radio worker owns the ledger.
 
 Outbox outbox;                 // Storage owner mutates; radio worker looks up under indexMutex.
@@ -878,10 +879,13 @@ void radioTask(void *) {
     if (uint32_t(ms - lastView) >= VIEW_PERIOD_MS) {
       lastView = ms;
       copyLink(t);
-      const LinkFreshness fresh = t.freshness(nowUs());
+      // Idle Clients send a status heartbeat every 2 min, so a Client heard
+      // within 5 min is online (same window as the dashboard).
+      const uint64_t viewNow = nowUs();
+      const bool heard = t.peer.seen && viewNow >= t.peer.atUs && viewNow - t.peer.atUs <= kOnlineWindowUs;
       local.state = t.airtimeWaiting ? State::WAITING_FOR_AIRTIME
-                  : fresh == LinkFreshness::ONLINE ? State::ONLINE
-                  : fresh == LinkFreshness::STALE ? State::STALE : State::BEACONING_NO_CLIENT_YET;
+                  : heard || t.freshness(viewNow) == LinkFreshness::ONLINE ? State::ONLINE
+                  : t.peer.seen ? State::STALE : State::BEACONING_NO_CLIENT_YET;
       local.radioCode = 0;
       publish();
       static uint32_t lastHeapLog = 0;
@@ -1106,7 +1110,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "eeb73c922268c4b267d5541fc8a3d9c65569fa9c"; }
+const char *clientCommit() { return "0c4deaa4ad00a614f0e9d146e1c8bbe64ba1f33a"; }
 
 } // namespace adaptive
 } // namespace gw

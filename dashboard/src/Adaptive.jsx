@@ -54,6 +54,11 @@ const words = {
     signal: "RSSI / SNR",
     sf: "DATA SF",
     lastData: "Last application data",
+    heartbeat: "Heartbeat",
+    hbNoSource: "no meter configured",
+    hbMeterOnline: "meter online, no reading sent yet",
+    hbMeterOffline: "meter not answering",
+    hbNoClock: "clock not set",
     latest: "Latest value",
     counts: "Accepted / refused / duplicates",
     online: "Connected",
@@ -144,6 +149,11 @@ const words = {
     signal: "RSSI / SNR",
     sf: "SF DATA",
     lastData: "Data aplikasi terakhir",
+    heartbeat: "Heartbeat",
+    hbNoSource: "meter belum dikonfigurasi",
+    hbMeterOnline: "meter online, belum ada pembacaan terkirim",
+    hbMeterOffline: "meter tidak merespons",
+    hbNoClock: "jam belum diset",
     latest: "Nilai terakhir",
     counts: "Diterima / ditolak / duplikat",
     online: "Terhubung",
@@ -252,11 +262,12 @@ const fmt = (v, digits = 3) =>
   v == null || !Number.isFinite(v) ? "—" : Math.abs(v) >= 1e7 ? v.toExponential(2) : v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
 
 // Connected = authenticated contact within three scheduling cycles of the
-// registry (15 s lattice, at most eight positions per group), never less than 60 s.
+// registry (15 s lattice, at most eight positions per group). An idle Client
+// sends a status heartbeat every 2 min, so the window is never under 5 min.
 export function connection(client, population) {
   if (!client.contact) return "never";
   const cycleMs = 15000 * Math.max(1, Math.ceil((population || 1) / 8));
-  return client.contactAgeMs <= Math.max(60000, 3 * cycleMs) ? "online" : "stale";
+  return client.contactAgeMs <= Math.max(300000, 3 * cycleMs) ? "online" : "stale";
 }
 
 function latestText(c, w) {
@@ -265,7 +276,17 @@ function latestText(c, w) {
   if (c.telemetry && (!c.checkpoint || c.telemetry.ageMs <= c.checkpoint.ageMs))
     return `${w.telemetry}: ${fmt(c.telemetry.energyKwh)} kWh`;
   if (c.checkpoint) return `${w.checkpoint}: ${fmt(c.checkpoint.energyKwh)} kWh`;
+  if (c.status) return heartbeatText(c.status, w);
   return "—";
+}
+
+// A heartbeat says the station is synchronised; it never carries a reading.
+function heartbeatText(s, w) {
+  const parts = [
+    s.source === "none" ? w.hbNoSource : s.meterOnline ? w.hbMeterOnline : w.hbMeterOffline,
+    s.clockValid ? null : w.hbNoClock,
+  ].filter(Boolean);
+  return `${w.heartbeat}: ${parts.join(" · ")}`;
 }
 
 // Same geometry as the Energy Station Client FlowOverview gauge.
