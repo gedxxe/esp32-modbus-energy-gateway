@@ -6,6 +6,9 @@
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/runtime.h"
 #endif
+#if defined(GATEWAY_STRESS)
+namespace gw { void startStressHarness(); }
+#endif
 void setup() {
   Serial.begin(115200);
 #if defined(GATEWAY_STACK_ADAPTIVE)
@@ -14,6 +17,9 @@ void setup() {
   gw::startWeb();
   if (!gw::adaptive::start())
     Serial.println("OUTPUT: Adaptive runtime allocation failed; radio stopped");
+#if defined(GATEWAY_STRESS)
+  gw::startStressHarness();
+#endif
 #else
   if (!gw::startRuntime()) {
     Serial.println("OUTPUT: Runtime allocation failed; radio stopped");

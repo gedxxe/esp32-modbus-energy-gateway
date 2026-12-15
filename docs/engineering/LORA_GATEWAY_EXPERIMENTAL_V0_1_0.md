@@ -255,3 +255,11 @@ Hardware evidence (diagnostic Client build on COM8, Gateway on COM10, US_FCC_15_
 ## Gateway OLED status page (2026-12-15)
 
 The Gateway firmware never drove the onboard SSD1306 (the retired ESP32-C3 board had none), so the Heltec V3.4 display stayed dark. `firmware/src/app/oled_status.cpp` powers it through Vext (GPIO36 LOW), pulses reset (GPIO21) and uses Wire1 on GPIO17/18 at 0x3C. A core-0 task at priority 1 redraws once a second from the published snapshot: state, frequency and region, network ID, Clients online (heard within 5 min) / registered, frame, data count, age of the last application data, the AP name, IP and uptime. It never touches the radio, SPI or flash; a missing display is logged as `[OLED] ...` and the Gateway keeps running. Cost on the bench: about 11 KB of internal heap (minimum free 115 KB) and 41 KB of flash.
+
+## Self-stress bench build (2026-12-15)
+
+`self_http_stress.h` (identical in both repositories, SHA-256 pinned in the Gateway's `tools/check_vendor.py`) runs bench-only scenarios against the board's own web server through lwIP loopback, so the laptop keeps its network: STALL (read 256 bytes of a large document, then stop reading for 12 s), BURST (complete requests back to back), FLOOD (more simultaneous sockets than the server accepts), SLOW (header one byte per 400 ms), ABORT (TCP reset mid-response) and SQUEEZE (hold a heap block during a request). Every 30 s it prints `[Stress] ...` with heap free/minimum/largest, request/response/503 counts, runs/failures/worst time per scenario, and the worst complete-request time per path. Each repository passes only its path list; every parameter is a `STRESS_*` build define.
+
+Gateway: `pio run -e heltec_v3_adaptive_stress -t upload` (paths `/api/status`, `/`, `/api/records?after=0`, `/api/pairing`; add `-D STRESS_ACCESS_CODE=\"...\"` through `PLATFORMIO_BUILD_FLAGS` when an access code is set). Never install this image.
+
+Bench result, two Heltec V3.4, 20 min each: the Gateway never reset; minimum free internal heap 53 KB; worst complete responses `/api/status` 250 ms, `/api/records` 168 ms, `/api/pairing` 250 ms while the radio stayed ONLINE. The Client side of the same run found and fixed a stack overflow (see the Client VALIDATION record). A 30-minute unloaded soak of both boards had no reset.
