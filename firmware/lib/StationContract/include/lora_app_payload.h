@@ -11,7 +11,12 @@ constexpr uint8_t MAGIC=0x4D,VERSION=1,GAS_PROFILE=flow_meter::TRACE_PROFILE;
 // Keep this in step with the Adaptive-LoRa Gateway's provisioned application ceiling.
 constexpr size_t PAYLOAD_CEILING=32;
 constexpr size_t MAX_BYTES=PAYLOAD_CEILING;
-enum Kind:uint8_t{POWER_CHECKPOINT=1,POWER_TELEMETRY=2,GAS_HOURLY=3};
+enum Kind:uint8_t{POWER_CHECKPOINT=1,POWER_TELEMETRY=2,GAS_HOURLY=3,STATION_STATUS=4};
+// STATION_STATUS: link heartbeat sent while the station has nothing else to
+// deliver, so the Gateway sees a synchronised Client without a meter reading.
+// `index` carries these flags; it never carries a measurement.
+enum StatusFlag:uint8_t{STATUS_METER_ONLINE=1,STATUS_READING_FRESH=2,STATUS_CLOCK_VALID=4,STATUS_HTTPS_ONLINE=8};
+constexpr uint8_t STATUS_FLAGS=0x0F;
 struct Record{
   uint8_t kind=0,profile=0,index=0;bool currentPresent=false;
   uint32_t key=0,sequence=0,started=0,captured=0;
@@ -20,7 +25,7 @@ struct Record{
 };
 
 namespace detail {
-constexpr size_t CHECKPOINT_BYTES=17,TELEMETRY_BYTES=25;
+constexpr size_t CHECKPOINT_BYTES=17,TELEMETRY_BYTES=25,STATUS_BYTES=13;
 constexpr size_t CURRENT_BYTES=TELEMETRY_BYTES+sizeof(float);
 constexpr size_t GAS_BYTES=16+4*sizeof(float);
 static_assert(CHECKPOINT_BYTES<=PAYLOAD_CEILING,"Checkpoint exceeds application budget");
@@ -41,6 +46,9 @@ inline size_t recordSize(const Record &r){
     return r.profile==GAS_PROFILE&&r.index<flow_meter::HOURS_PER_DAY&&!r.currentPresent&&
       wireDay(r.key)&&std::isfinite(r.gas.total)&&
       flow_meter::admitted(flow_meter::hourAt(r.key,r.index),r.started,r.captured)?GAS_BYTES:0;
+  if(r.kind==STATION_STATUS)
+    return (!r.profile||r.profile==GAS_PROFILE||profiles::valid(r.profile))&&!(r.index&~STATUS_FLAGS)&&
+      !r.currentPresent&&r.key&&r.sequence?STATUS_BYTES:0;
   if(!profiles::valid(r.profile))return 0;
   if(r.kind==POWER_CHECKPOINT)
     return !r.currentPresent&&wireDay(r.key)&&
@@ -72,6 +80,11 @@ inline size_t encode(const Record &r,uint8_t (&out)[MAX_BYTES]){
       putNumber<uint32_t>(out+13,r.captured);
       putNumber<uint64_t>(out+17,r.energy);
       if(r.currentPresent)putNumber<uint32_t>(out+25,float(r.currentA));
+      break;
+    case STATION_STATUS:
+      out[3]=r.profile;out[4]=r.index;
+      putNumber<uint32_t>(out+5,r.key);
+      putNumber<uint32_t>(out+9,r.sequence);
       break;
     case GAS_HOURLY:{
       const uint32_t target=flow_meter::hourAt(r.key,r.index);
@@ -115,6 +128,12 @@ inline bool decode(const uint8_t *bytes,size_t size,Record &out){
       r.energy=getNumber<uint64_t,double>(bytes+17);
       if(r.currentPresent)r.currentA=getNumber<uint32_t,float>(bytes+25);
       break;
+    case STATION_STATUS:
+      if(size!=STATUS_BYTES)return false;
+      r.profile=bytes[3];r.index=bytes[4];
+      r.key=getNumber<uint32_t,uint32_t>(bytes+5);
+      r.sequence=getNumber<uint32_t,uint32_t>(bytes+9);
+      break;
     case GAS_HOURLY:{
       if(size!=GAS_BYTES)return false;
       r.profile=GAS_PROFILE;r.index=bytes[3];r.key=getNumber<uint16_t,uint16_t>(bytes+4);
@@ -135,7 +154,7 @@ inline bool decode(const uint8_t *bytes,size_t size,Record &out){
 }
 
 inline bool toWebsiteEvent(const Record &r,const iot::Binding &binding,iot::Event &out){
-  if(!detail::recordSize(r)){out=iot::Event{};return false;}
+  if(!detail::recordSize(r)||r.kind==STATION_STATUS){out=iot::Event{};return false;}
   if(r.kind==POWER_CHECKPOINT)
     return iot::checkpointEvent(r.key,r.index,r.profile,r.started,r.captured,r.energy,binding,out);
   if(r.kind==POWER_TELEMETRY){

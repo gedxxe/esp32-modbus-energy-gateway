@@ -236,6 +236,12 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   await wait();
   assert.match(text(), /-71\.5 dBm \/ 6\.[23] dB/);
   assert.ok(text().includes("SF10"));
+  // A Client without a meter is listed through its status heartbeat, never as a reading.
+  Object.assign(status.clients[2], { contact: true, contactAgeMs: 90000, rssi: -60, snr: 9, lastKind: "station_status",
+    lastReason: "status_accepted", status: { meterOnline: false, readingFresh: false, clockValid: false, httpsOnline: false, source: "none", count: 1, ageMs: 90000 } });
+  await wait(3300);
+  assert.equal(d.querySelectorAll(".pill.never").length, 0, "heartbeat Client counts as connected");
+  assert.ok(text().includes("Heartbeat: no meter configured · clock not set"));
   click("Received data");
   await wait(150);
   assert.ok(calls.some((c) => c.path === "/api/records?after=0"));

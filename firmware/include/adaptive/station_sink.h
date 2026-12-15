@@ -16,6 +16,8 @@
 //  * POWER_TELEMETRY is ephemeral. It is ACCEPTED into a per-Client latest value
 //    without touching the durable outbox. An older snapshot never replaces a
 //    newer one and an exact repeat is a DUPLICATE.
+//  * STATION_STATUS is a link heartbeat. It is ACCEPTED into per-Client
+//    status flags only; it never carries or replaces a measurement.
 //  * Undecodable bytes, a profile/kind mismatch or a conflicting immutable
 //    record are REFUSED and counted. They are never stored.
 #include <math.h>
@@ -48,7 +50,7 @@ struct PendingWrite {
 enum class SinkReason : uint8_t {
   NONE, TELEMETRY_NEW, TELEMETRY_STALE, TELEMETRY_REPEAT, DURABLE_QUEUED, DURABLE_PENDING,
   DURABLE_DUPLICATE, DURABLE_CONFLICT, QUEUE_FULL, INDEX_BUSY, STORAGE_OFFLINE, STORE_FAILED,
-  INVALID_BYTES, UNREGISTERED
+  INVALID_BYTES, UNREGISTERED, STATUS_NEW, STATUS_REPEAT
 };
 inline const char *sinkReasonName(SinkReason r) {
   switch (r) {
@@ -66,6 +68,8 @@ inline const char *sinkReasonName(SinkReason r) {
     case SinkReason::STORE_FAILED: return "store_failed";
     case SinkReason::INVALID_BYTES: return "invalid_application_bytes";
     case SinkReason::UNREGISTERED: return "unregistered_source";
+    case SinkReason::STATUS_NEW: return "status_accepted";
+    case SinkReason::STATUS_REPEAT: return "status_repeat";
   }
   return "unknown";
 }
@@ -105,7 +109,11 @@ struct ClientState {
   SinkReason lastReason = SinkReason::NONE;
   uint32_t offers = 0, acknowledged = 0, refused = 0, durableStored = 0, duplicates = 0,
            conflicts = 0, invalid = 0, telemetry = 0, stale = 0;
-  bool hasTelemetry = false, hasCheckpoint = false, hasGas = false;
+  bool hasTelemetry = false, hasCheckpoint = false, hasGas = false, hasStatus = false;
+  // Last STATION_STATUS heartbeat: lora_app::StatusFlag bits and station profile.
+  uint8_t statusFlags = 0, statusProfile = 0;
+  uint32_t statusKey = 0, statusSequence = 0, statuses = 0;
+  uint64_t statusUs = 0;
   TelemetryValue live{};
   CheckpointValue checkpoint{};
   GasValue gas{};
@@ -114,8 +122,7 @@ struct ClientState {
 struct SinkCounters {
   uint32_t offers = 0, acknowledged = 0, refused = 0, queued = 0, durableStored = 0,
            durableDuplicates = 0, conflicts = 0, invalid = 0, queueFull = 0, indexBusy = 0,
-           storeFailed = 0, telemetry = 0, unregistered = 0, pendingExpired = 0;
-  uint64_t lastDataUs = 0;
+           storeFailed = 0, telemetry = 0, unregistered = 0, pendingExpired = 0, storageOffline = 0;
 };
 
 class StationSink {
@@ -155,7 +162,6 @@ class StationSink {
     if (!c) { ++counters_.unregistered; return refuse(nullptr, SinkReason::UNREGISTERED); }
     ++c->offers;
     c->dataUs = nowUs_;
-    counters_.lastDataUs = nowUs_;
     fort::lora_app::Record r;
     if (!p.bytes || !p.size || p.size > kRecordBytes || !fort::lora_app::decode(p.bytes, p.size, r)) {
       ++counters_.invalid; ++c->invalid;
@@ -163,6 +169,7 @@ class StationSink {
     }
     c->lastKind = r.kind;
     if (r.kind == fort::lora_app::POWER_TELEMETRY) return telemetry(*c, r);
+    if (r.kind == fort::lora_app::STATION_STATUS) return status(*c, r);
     return durable(*c, r, p);
   }
 
@@ -224,6 +231,15 @@ class StationSink {
     return result;
   }
 
+  SinkResult status(ClientState &c, const fort::lora_app::Record &r) {
+    ++c.statuses;
+    const bool repeat = c.hasStatus && c.statusKey == r.key && c.statusSequence == r.sequence;
+    c.hasStatus = true; c.statusFlags = r.index; c.statusProfile = r.profile;
+    c.statusKey = r.key; c.statusSequence = r.sequence; c.statusUs = nowUs_;
+    if (repeat) { ++c.duplicates; return ack(c, SinkReason::STATUS_REPEAT, SinkResult::DUPLICATE); }
+    return ack(c, SinkReason::STATUS_NEW, SinkResult::ACCEPTED);
+  }
+
   SinkResult telemetry(ClientState &c, const fort::lora_app::Record &r) {
     ++counters_.telemetry; ++c.telemetry;
     if (c.hasTelemetry && c.live.key == r.key) {
@@ -262,9 +278,17 @@ class StationSink {
     const uint64_t key = recordKey(c.id, generation_, r);
     const uint32_t crc = crc32(p.bytes, p.size);
     Lookup found = Lookup::NONE;
-    if (!hooks_.lookup || !hooks_.lookup(hooks_.context, key, crc, found)) {
+    if (!hooks_.lookup) {
+      ++counters_.storageOffline;
+      return refuse(&c, SinkReason::STORAGE_OFFLINE);
+    }
+    if (!hooks_.lookup(hooks_.context, key, crc, found)) {
       ++counters_.indexBusy;
-      return refuse(&c, hooks_.lookup ? SinkReason::INDEX_BUSY : SinkReason::STORAGE_OFFLINE);
+      return refuse(&c, SinkReason::INDEX_BUSY);
+    }
+    if (found == Lookup::OFFLINE) {
+      ++counters_.storageOffline;
+      return refuse(&c, SinkReason::STORAGE_OFFLINE);
     }
     if (found == Lookup::SAME) {
       ++counters_.durableDuplicates; ++c.duplicates;

@@ -542,8 +542,13 @@ void startWeb() {
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.stack_size = 12288;
-  c.task_priority = 1; // Radio owner (priority 2) can preempt dashboard serialization.
+  c.task_priority = 1;
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  // Keep dashboard serialization off the Adaptive radio core.
+  c.core_id = 0;
+#else
   c.core_id = tskNO_AFFINITY;
+#endif
   // A browser keeps several keep-alive connections (status, pairing, records,
   // downloads). With only two, LRU purging reset requests that were still in
   // flight ("Failed to fetch"). Seven fit lwIP's socket pool (three are httpd's
