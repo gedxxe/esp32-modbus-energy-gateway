@@ -7,6 +7,7 @@
 #include <esp_system.h>
 #include <Preferences.h>
 #include "core/access_settings.h"
+#include "app/oled_status.h"
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
@@ -526,6 +527,7 @@ void startWeb() {
     Serial.println("OUTPUT: AP startup failed");
     return;
   }
+  startOledStatus(ssid);
 #if !defined(GATEWAY_STACK_ADAPTIVE)
   if (randomAccess)
     Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: AP password (this boot): %s\nOUTPUT: Open "

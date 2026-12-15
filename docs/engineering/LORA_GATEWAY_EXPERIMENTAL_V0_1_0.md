@@ -251,3 +251,7 @@ Hardware evidence (diagnostic Client build on COM8, Gateway on COM10, US_FCC_15_
 - A Client heard within 5 min keeps the Gateway state and the dashboard pill ONLINE (heartbeat period 2 min).
 - Result on the bench: `V3_DATA_RX source_id=2 rssi=-27 snr=12`, `app_ack=1`, Gateway state ONLINE.
 - Merged Codex audit (2dd6ed4): the session high-water mark is mirrored in the default NVS (`gw_session`) so a reflashed `alora_nvs` cannot move the session backwards, RX/timing counters are reported, and an offline outbox is reported separately from a busy index. The Client audit (c48662a) bounds the airtime write handoff (250 ms claim, 750 ms total), binds the saved session floor to the credential generation and exposes `gateway_beacon_timeout` and airtime write errors.
+
+## Gateway OLED status page (2026-12-15)
+
+The Gateway firmware never drove the onboard SSD1306 (the retired ESP32-C3 board had none), so the Heltec V3.4 display stayed dark. `firmware/src/app/oled_status.cpp` powers it through Vext (GPIO36 LOW), pulses reset (GPIO21) and uses Wire1 on GPIO17/18 at 0x3C. A core-0 task at priority 1 redraws once a second from the published snapshot: state, frequency and region, network ID, Clients online (heard within 5 min) / registered, frame, data count, age of the last application data, the AP name, IP and uptime. It never touches the radio, SPI or flash; a missing display is logged as `[OLED] ...` and the Gateway keeps running. Cost on the bench: about 11 KB of internal heap (minimum free 115 KB) and 41 KB of flash.

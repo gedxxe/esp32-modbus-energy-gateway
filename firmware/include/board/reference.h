@@ -12,6 +12,8 @@ constexpr int sck = 9, miso = 11, mosi = 10, cs = 8, reset = 12, busy = 13, dio1
 constexpr bool dio2RfSwitch = true;   // DIO2 drives the onboard RF switch.
 constexpr float tcxoVoltage = 1.8f;   // DIO3 supplies the onboard 1.8 V TCXO.
 constexpr int userButton = 0, whiteLed = 35, vext = 36;  // Not used by the radio path.
+// Onboard SSD1306 (0x3C), powered through Vext (LOW = on).
+constexpr int oledSda = 17, oledScl = 18, oledReset = 21;
 constexpr const char *name = "Heltec WiFi LoRa 32 V3.4 (ESP32-S3, SX1262 915 MHz)";
 } // namespace board
 } // namespace gw
