@@ -25,9 +25,16 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "125d3cd937b77786b4d0699b8a348aee0b3c1120"
+CLIENT_COMMIT = "fc6ebff8c6e4ef5e88407ef1d10fc00b9709a216"
 LEDGER_PATH = "firmware/include/airtime_ledger.h"
 LEDGER_SHA256 = "73efb6323427b73577329c8607be3071571187f449bec75461066fc85db5e6c6"
+STRESS_PATH = "firmware/include/app/self_http_stress.h"
+STRESS_SHA256 = "f8a69e714b857cf479938be72d672f7d69320edd39cbfb5ea676ecf14dc7d0e9"
+# Files kept byte-identical with the pinned Client: Gateway path -> (Client path, SHA-256).
+SHARED = {
+    LEDGER_PATH: ("firmware/include/airtime_ledger.h", LEDGER_SHA256),
+    STRESS_PATH: ("firmware/include/self_http_stress.h", STRESS_SHA256),
+}
 LOCAL_FILES = {".gitattributes", "PROVENANCE.md", "provenance.json", "library.json"}
 
 
@@ -74,15 +81,20 @@ def _blob(checkout, commit, path):
                           check=True, capture_output=True).stdout
 
 
+def verify_shared(path, contents):
+    if hashlib.sha256(contents).hexdigest() != SHARED[path][1]:
+        raise ValueError(f"{Path(path).name} SHA-256 differs from its shared pin")
+
+
 def verify_ledger(contents):
-    if hashlib.sha256(contents).hexdigest() != LEDGER_SHA256:
-        raise ValueError("airtime_ledger.h SHA-256 differs from the shared ledger pin")
+    verify_shared(LEDGER_PATH, contents)
 
 
 def compare_with_checkouts(upstream=None, client=None):
     adaptive = verify_adaptive()
     station = verify_station()
-    verify_ledger((ROOT / LEDGER_PATH).read_bytes())
+    for path in SHARED:
+        verify_shared(path, (ROOT / path).read_bytes())
     # Owner-approved local patches are listed in provenance.json with the hash
     # of the upstream blob they replace; every other file must equal upstream.
     patches = _manifest(ADAPTIVE, UPSTREAM_REPOSITORY, UPSTREAM_COMMIT)[0].get("local_patches", {})
@@ -101,7 +113,8 @@ def compare_with_checkouts(upstream=None, client=None):
         for name in station:
             if _blob(client, CLIENT_COMMIT, f"firmware/{name}") != (STATION / name).read_bytes():
                 raise ValueError(f"StationContract/{name} differs from Client {CLIENT_COMMIT[:7]}")
-        verify_ledger(_blob(client, CLIENT_COMMIT, LEDGER_PATH))
+        for path, (client_path, _) in SHARED.items():
+            verify_shared(path, _blob(client, CLIENT_COMMIT, client_path))
     return len(adaptive), len(station)
 
 
@@ -146,7 +159,8 @@ def main():
         scope.append(f"Client {CLIENT_COMMIT[:7]}")
     print(f"PASS: {adaptive} Adaptive-LoRa and {station} Station contract files match their manifests"
           + (" and " + ", ".join(scope) if scope else "") + (" (self-test passed)" if args.self_test else ""))
-    print(f"PASS: shared airtime_ledger.h SHA-256 {LEDGER_SHA256}")
+    for path, (_, digest) in SHARED.items():
+        print(f"PASS: shared {Path(path).name} SHA-256 {digest}")
 
 
 if __name__ == "__main__":
