@@ -2,16 +2,8 @@
 #pragma once
 // Heltec V3.4 Adaptive-LoRa Gateway runtime (GATEWAY_STACK_ADAPTIVE builds).
 //
-// Ownership:
-//  * radio worker (core 1, priority 5): SX1262/SPI/DIO1, SecureLink,
-//    MulticlientLink with the FRESHNESS or ROTATION scheduler, the application
-//    sink and the alora_ses Gateway session number (written once per session,
-//    verified, before the first Beacon of that session).
-//  * storage owner (core 0, priority 2): LittleFS outbox writes/reads, the
-//    consumed cursor and credential provisioning writes to the alora_nvs
-//    partition with readback.
-//  * HTTP server task: copies published snapshots and enqueues bounded
-//    commands. It never touches the radio or flash.
+// Core 1 owns the radio, link, sink, session allocation and airtime ledger.
+// Core 0 owns the outbox and provisioning. HTTP copies snapshots and queues commands.
 #include <stddef.h>
 #include <stdint.h>
 #include "adaptive/outbox.h"
@@ -33,6 +25,8 @@ struct LinkCounters {
            duplicates = 0, retries = 0, authDrops = 0, cryptoLate = 0, radioErrors = 0, airtimeDeferrals = 0,
            recordDuplicates = 0, worstSinkUs = 0, worstCryptoTxUs = 0, worstCryptoRxUs = 0, retunes = 0,
            logDropped = 0;
+  uint32_t rxFiltered = 0, rxOlderFrame = 0, rxCrcErrors = 0, rxLengthErrors = 0, authenticatedRequests = 0;
+  uint32_t worstLoopGapUs = 0, worstIrqPollUs = 0, worstLedgerWriteUs = 0;
   uint16_t unreachable = 0, firstUnreachable = 0;
   uint8_t lastDataSf = 0;
   bool airtimeWaiting = false, bitmapSeen = false;
@@ -60,7 +54,7 @@ struct AirtimeStatus {
 };
 
 struct GatewayStatus {
-  bool runtimeStarted = false, configured = false, profileBound = false, rebootRequired = false;
+  bool configured = false, profileBound = false, rebootRequired = false, sessionFloorMissing = false;
   State state = State::STARTING;
   char error[48] = {};
   int16_t radioCode = 0;
@@ -76,7 +70,6 @@ struct GatewayStatus {
   SinkCounters sink{};
   uint32_t pendingWrites = 0;
   StorageStatus storage{};
-  uint64_t uptimeUs = 0;
   uint32_t freeInternal = 0, largestInternal = 0, minimumInternal = 0, radioStackMin = 0;
   AirtimeStatus airtime{};
   char resetReason[20] = {};

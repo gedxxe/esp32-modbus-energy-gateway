@@ -69,6 +69,7 @@ inline bool starts(const char *line, size_t length, const char *prefix, size_t &
 
 inline const char *validateGatewayBundle(GatewayBundle &b) {
   using namespace adaptive_lora;
+  if (b.hasFloor && b.floor == UINT32_MAX) return "provisioning_session_floor_exhausted";
   if (const char *error = decodeConfig(b.device, sizeof(b.device), b.config)) return error;
   const DeviceConfig &c = b.config;
   if (c.role != DeviceRole::GATEWAY) return "gateway_requires_gateway_role";

@@ -100,6 +100,11 @@ const words = {
     reboot: "Reboot gateway",
     rebootRequired: "New credentials are saved. Reboot to activate them.",
     noCredentials: "No valid Gateway credentials: the radio stays off.",
+    rxSilent: "No packet completions or RX integrity errors since startup. Check the Client's Serial log for Beacon reception.",
+    rxCorrupt: "The radio reports CRC, header, or length errors. No packet completed successfully.",
+    rxRejected: "Packets reached the radio, but none passed authentication. See Diagnostics for envelope and pre-authentication drops.",
+    rxNoData: "The Gateway authenticated traffic, but no Client DATA has reached the application.",
+    sessionMissing: "No previous Gateway session counter was found at startup. If reusing credentials after erasing flash, restore the previous Gateway session floor. Check the Client's Serial log for stale or off-lattice Beacons.",
     link: "Link pipeline",
     storage: "Durable outbox",
     resources: "Resources",
@@ -195,6 +200,11 @@ const words = {
     reboot: "Reboot gateway",
     rebootRequired: "Kredensial baru tersimpan. Reboot untuk mengaktifkan.",
     noCredentials: "Kredensial Gateway tidak valid: radio tetap mati.",
+    rxSilent: "Sejak menyala, radio belum menerima paket lengkap atau melaporkan paket rusak. Periksa penerimaan Beacon di log Serial Client.",
+    rxCorrupt: "Radio melaporkan galat CRC, header, atau panjang paket. Belum ada paket yang diterima lengkap.",
+    rxRejected: "Radio menerima paket, tetapi belum ada yang lolos autentikasi. Lihat jumlah paket yang ditolak di Diagnostik.",
+    rxNoData: "Gateway sudah mengautentikasi paket, tetapi belum ada DATA Client yang sampai ke aplikasi.",
+    sessionMissing: "Penghitung sesi Gateway sebelumnya tidak ditemukan saat startup. Jika memakai ulang kredensial setelah menghapus flash, pulihkan batas bawah sesi terakhir. Periksa log Serial Client untuk Beacon yang ditolak karena sesi lama atau di luar jadwal.",
     link: "Alur link",
     storage: "Outbox durable",
     resources: "Sumber daya",
@@ -582,6 +592,15 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
 
           {page === "overview" && (
             <>
+              {view.state === "BEACONING_NO_CLIENT_YET" && view.link?.rxFiltered !== undefined && (
+                <div className="alert" role="status">
+                  {view.link.authenticated ? w.rxNoData : view.link.rxPackets ? w.rxRejected :
+                    (view.link.rxCrcErrors || view.link.rxLengthErrors) ? w.rxCorrupt : w.rxSilent}
+                </div>
+              )}
+              {view.link?.sessionFloorMissing && !view.link.data && (
+                <div className="alert" role="status">{w.sessionMissing}</div>
+              )}
               <div className="stats">
                 {stats.map(([label, value, suffix, detail]) => (
                   <Stat key={label} label={label} value={value} suffix={suffix} detail={detail} />
@@ -873,6 +892,9 @@ function Diagnostics({ view, w, token, onError }) {
         ["state / error", `${view.state} ${view.error || ""}`],
         ["session / frame", `${l.session} / ${l.frame}`],
         ["RX packets → authenticated", `${l.rxPackets} → ${l.authenticated}`],
+        ["CRC/header errors / invalid length", `${l.rxCrcErrors ?? "—"} / ${l.rxLengthErrors ?? "—"}`],
+        ["Pre-authentication drops / older frame headers", `${l.rxFiltered ?? "—"} / ${l.rxOlderFrame ?? "—"}`],
+        ["Authenticated Requests", l.authenticatedRequests],
         ["DATA → app ACK / refused", `${l.data} → ${l.applicationAccepted} / ${l.applicationRefused}`],
         ["in-frame duplicates / retries", `${l.duplicates} / ${l.retries}`],
         ["auth drops / crypto late", `${l.authDrops} / ${l.cryptoLate}`],
@@ -880,6 +902,8 @@ function Diagnostics({ view, w, token, onError }) {
         ["last bitmap", l.bitmapFrame ? `frame ${l.bitmapFrame} round ${l.bitmapRound} mask 0x${Number(l.bitmapAccepted).toString(16)}` : "—"],
         ["unreachable clients", `${l.unreachable} (first #${l.firstUnreachable || "—"})`],
         ["worst sink / crypto TX / RX µs", `${l.worstSinkUs} / ${l.worstCryptoTxUs} / ${l.worstCryptoRxUs}`],
+        ["Max radio poll gap / IRQ-to-poll / airtime write (µs)",
+          `${l.worstLoopGapUs ?? "—"} / ${l.worstIrqPollUs ?? "—"} / ${l.worstLedgerWriteUs ?? "—"}`],
         ["radio errors / restarts / init attempts", `${l.radioErrors} / ${view.radioRestarts} / ${view.radioInitAttempts}`],
       ])}
       {block("Application sink", [
@@ -889,6 +913,7 @@ function Diagnostics({ view, w, token, onError }) {
         ["durable duplicate ACKs", s.durableDuplicates],
         ["conflicts / invalid / unregistered", `${s.conflicts} / ${s.invalid} / ${s.unregistered}`],
         ["queue full / index busy / store failed", `${s.queueFull} / ${s.indexBusy} / ${s.storeFailed}`],
+        ["Durable offers while storage offline", s.storageOffline],
         ["pending writes", s.pendingWrites],
       ])}
       {block(w.storage, [

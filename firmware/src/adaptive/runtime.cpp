@@ -102,24 +102,109 @@ const char *resetName(esp_reset_reason_t r) {
 }
 
 // ------------------------------------------------------------ NVS adapter
-// Preferences on the dedicated alora_nvs partition, the layout upstream
-// secure_provision.py writes (alora_v7cfg/device, alora_sec/v7, alora_ses/gateway).
+// Keep a session high-water mark in default NVS as well as the upstream
+// alora_nvs entry. Reflashing that partition can restore an older counter.
+constexpr char kSessionBackupNamespace[] = "gw_session";
+SemaphoreHandle_t sessionMutex = nullptr;
+
+enum class SessionRead { MISSING, FOUND, ERROR };
+
+SessionRead readSessionCopy(const char *partition, const char *name, uint32_t &value) {
+  nvs_handle_t handle;
+  esp_err_t e = nvs_open_from_partition(partition, name, NVS_READONLY, &handle);
+  if (e == ESP_OK) {
+    uint8_t bytes[4];
+    size_t size = sizeof(bytes);
+    e = nvs_get_blob(handle, kSessionKey, bytes, &size);
+    nvs_close(handle);
+    if (e == ESP_OK && size == sizeof(bytes)) {
+      value = get32(bytes);
+      return SessionRead::FOUND;
+    }
+  }
+  return e == ESP_ERR_NVS_NOT_FOUND ? SessionRead::MISSING : SessionRead::ERROR;
+}
+
+SessionRead sessionFloor(uint32_t &floor) {
+  uint32_t primary = 0, backup = 0;
+  const auto a = readSessionCopy(kNvsPartition, kSessionNamespace, primary);
+  const auto b = readSessionCopy(NVS_DEFAULT_PART_NAME, kSessionBackupNamespace, backup);
+  floor = std::max(primary, backup);
+  if (a == SessionRead::ERROR || b == SessionRead::ERROR) return SessionRead::ERROR;
+  return a == SessionRead::FOUND || b == SessionRead::FOUND ? SessionRead::FOUND : SessionRead::MISSING;
+}
+
+bool writeSessionCopy(const char *partition, const char *name, uint32_t value) {
+  nvs_handle_t handle;
+  if (nvs_open_from_partition(partition, name, NVS_READWRITE, &handle) != ESP_OK) return false;
+  uint8_t bytes[4];
+  put32(bytes, value);
+  const bool saved = nvs_set_blob(handle, kSessionKey, bytes, sizeof(bytes)) == ESP_OK &&
+      nvs_commit(handle) == ESP_OK;
+  nvs_close(handle);
+  uint32_t back = 0;
+  return saved && readSessionCopy(partition, name, back) == SessionRead::FOUND && back == value;
+}
+
+bool advanceSessionFloor(uint32_t value, bool imported) {
+  xSemaphoreTake(sessionMutex, portMAX_DELAY);
+  uint32_t floor = 0;
+  const auto status = sessionFloor(floor);
+  const bool ok = status != SessionRead::ERROR &&
+      (value <= floor ? imported :
+       writeSessionCopy(NVS_DEFAULT_PART_NAME, kSessionBackupNamespace, value) &&
+       writeSessionCopy(kNvsPartition, kSessionNamespace, value));
+  xSemaphoreGive(sessionMutex);
+  return ok;
+}
+
 class NvsStorage final : public ConfigStorage {
  public:
-  bool begin(const char *name, bool readOnly) override { return prefs_.begin(name, readOnly, kNvsPartition); }
-  size_t getBytesLength(const char *key) override { return prefs_.isKey(key) ? prefs_.getBytesLength(key) : 0; }
+  bool begin(const char *name, bool readOnly) override {
+    session_ = !strcmp(name, kSessionNamespace);
+    if (!session_) return prefs_.begin(name, readOnly, kNvsPartition);
+    if (readOnly) {
+      xSemaphoreTake(sessionMutex, portMAX_DELAY);
+      sessionRead_ = sessionFloor(sessionValue_);
+      xSemaphoreGive(sessionMutex);
+    }
+    return true;
+  }
+  size_t getBytesLength(const char *key) override {
+    if (session_) {
+      // SecureLink interprets a nonzero length other than four as unreadable.
+      if (sessionRead_ == SessionRead::ERROR) return 1;
+      return sessionRead_ == SessionRead::FOUND ? 4 : 0;
+    }
+    return prefs_.isKey(key) ? prefs_.getBytesLength(key) : 0;
+  }
   size_t getBytes(const char *key, void *bytes, size_t capacity) override {
+    if (session_) {
+      if (capacity < 4 || sessionRead_ != SessionRead::FOUND) return 0;
+      put32(static_cast<uint8_t *>(bytes), sessionValue_);
+      return 4;
+    }
     const size_t size = prefs_.isKey(key) ? prefs_.getBytes(key, bytes, capacity) : 0;
     if (size >= identity.size() && !strcmp(key, kCredentialKey))
       memcpy(identity.data(), bytes, identity.size());
     return size;
   }
-  size_t putBytes(const char *key, const void *bytes, size_t size) override { return prefs_.putBytes(key, bytes, size); }
-  void end() override { prefs_.end(); }
+  size_t putBytes(const char *key, const void *bytes, size_t size) override {
+    if (session_)
+      return size == 4 && advanceSessionFloor(get32(static_cast<const uint8_t *>(bytes)), false) ? size : 0;
+    return prefs_.putBytes(key, bytes, size);
+  }
+  void end() override {
+    if (!session_) prefs_.end();
+    session_ = false;
+  }
   std::array<uint8_t, kRecordPrefix> identity{};
 
  private:
   Preferences prefs_;
+  bool session_ = false;
+  SessionRead sessionRead_ = SessionRead::MISSING;
+  uint32_t sessionValue_ = 0;
 };
 
 airtime_ledger::Restore loadAirtimeRecord(airtime_ledger::Record &record) {
@@ -230,6 +315,7 @@ struct Completion {
 QueueHandle_t storageQ = nullptr, completionQ = nullptr, pageQ = nullptr, pairingQ = nullptr;
 SemaphoreHandle_t indexMutex = nullptr, viewMutex = nullptr, provisionMutex = nullptr;
 std::atomic<bool> started{false};
+std::atomic<bool> outboxReady{false};
 std::atomic<uint32_t> nextCommand{1};
 constexpr uint64_t kOnlineWindowUs = 300000000ULL;
 std::atomic<uint32_t> waiverRequest{0};  // Command id; the radio worker owns the ledger.
@@ -252,7 +338,11 @@ void lockIndex(void *) { xSemaphoreTake(indexMutex, portMAX_DELAY); }
 void unlockIndex(void *) { xSemaphoreGive(indexMutex); }
 
 bool lookupHook(void *, uint64_t key, uint32_t crc, Lookup &out) {
-  if (!outbox.online() || xSemaphoreTake(indexMutex, 0) != pdTRUE) return false;
+  if (!outboxReady.load()) {
+    out = Lookup::OFFLINE;
+    return true;
+  }
+  if (xSemaphoreTake(indexMutex, 0) != pdTRUE) return false;
   out = outbox.lookup(key, crc);
   xSemaphoreGive(indexMutex);
   return true;
@@ -346,40 +436,20 @@ const char *checkBundle(const GatewayBundle &bundle) {
 }
 
 const char *saveBundle(const GatewayBundle &bundle) {
-    if (const char *error = prepareNvs()) return error;
+  if (const char *error = prepareNvs()) return error;
+  auto verify = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bundle.recordSize]);
+  if (!verify) return "provisioning_out_of_memory";
+  SecretGuard guard{verify.get(), bundle.recordSize};
+  // Preserve the floor even if a reboot interrupts the credential writes.
+  if (bundle.hasFloor && !advanceSessionFloor(bundle.floor, true)) return "session_floor_write_or_readback_failed";
+  const auto save = [&](const char *name, const char *key, const uint8_t *bytes, size_t size) {
     Preferences p;
-    auto buffer = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bundle.recordSize]);
-    if (!buffer) return "provisioning_out_of_memory";
-    uint8_t *verify = buffer.get();
-    SecretGuard guard{verify, bundle.recordSize};
-    bool ok = p.begin(kConfigNamespace, false, kNvsPartition) &&
-              p.putBytes(kConfigKey, bundle.device, sizeof(bundle.device)) == sizeof(bundle.device) &&
-              p.getBytes(kConfigKey, verify, bundle.recordSize) == sizeof(bundle.device) &&
-              !memcmp(verify, bundle.device, sizeof(bundle.device));
-    p.end();
-    ok = ok && p.begin(kCredentialNamespace, false, kNvsPartition) &&
-         p.putBytes(kCredentialKey, bundle.record, bundle.recordSize) == bundle.recordSize &&
-         p.getBytes(kCredentialKey, verify, bundle.recordSize) == bundle.recordSize &&
-         !memcmp(verify, bundle.record, bundle.recordSize);
-    p.end();
-    if (ok && bundle.hasFloor) {
-      // The Gateway session number only moves forward (ADR-071), so Clients
-      // that confirmed a later session never see an older one again.
-      uint8_t b[4] = {};
-      ok = p.begin(kSessionNamespace, false, kNvsPartition);
-      uint32_t stored = 0;
-      if (ok && p.isKey(kSessionKey)) {
-        ok = p.getBytes(kSessionKey, b, 4) == 4;
-        if (ok) stored = get32(b);
-      }
-      if (ok && bundle.floor > stored) {
-        put32(b, bundle.floor);
-        uint8_t back[4] = {};
-        ok = p.putBytes(kSessionKey, b, 4) == 4 && p.getBytes(kSessionKey, back, 4) == 4 && !memcmp(b, back, 4);
-      }
-      p.end();
-    }
-    return ok ? nullptr : "nvs_write_or_readback_failed";
+    return p.begin(name, false, kNvsPartition) && p.putBytes(key, bytes, size) == size &&
+        p.getBytes(key, verify.get(), bundle.recordSize) == size && !memcmp(verify.get(), bytes, size);
+  };
+  return save(kConfigNamespace, kConfigKey, bundle.device, sizeof(bundle.device)) &&
+      save(kCredentialNamespace, kCredentialKey, bundle.record, bundle.recordSize) ?
+      nullptr : "nvs_write_or_readback_failed";
 }
 
 void markRebootRequired() {
@@ -481,19 +551,13 @@ const char *createNetworkJob(const PairingJob &job, StorageStatus &s) {
   if (!bundle) return "pairing_out_of_memory";
   SecretGuard bundleGuard{bundle.get(), sizeof(*bundle)};
   {
-    auto csv = std::unique_ptr<char[]>(new (std::nothrow) char[kGatewayCsvBytes]);
-    if (!csv) return "pairing_out_of_memory";
-    SecretGuard csvGuard{csv.get(), kGatewayCsvBytes};
     PairingRandom random;
     const uint64_t start = nowUs();
     s.pairingHeapBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const bool measuring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
     const char *error = random.seed() ?
         generateGateway(job.settings, mbedtls_ctr_drbg_random, &random.ctx, *bundle) : "pairing_entropy_failed";
-    if (!error) {
-      const size_t size = writeBoardCsv(csv.get(), bundle->device, bundle->record, bundle->recordSize);
-      error = parseGatewayCsv(csv.get(), size, *bundle);
-    }
+    if (!error) error = validateGatewayBundle(*bundle);
     if (!error) error = checkBundle(*bundle);
     s.pairingStackMin = uxTaskGetStackHighWaterMark(nullptr);
     s.pairingHeapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -570,6 +634,7 @@ void storageTask(void *) {
     outbox.setGuard(lockIndex, unlockIndex, nullptr);
     if (const char *error = outbox.begin(file)) snprintf(s.error, sizeof(s.error), "%s", error);
   }
+  outboxReady.store(outbox.online());
   logEvent(outbox.online() ? "Durable outbox online" : "Durable outbox offline; durable records are refused");
   publishStorage(s);
   for (;;) {
@@ -675,7 +740,6 @@ Runtime *rt = nullptr;
 GatewayStatus local;  // Worker copy.
 
 void publish() {
-  local.uptimeUs = nowUs();
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
   local.freeInternal = heap_caps_get_free_size(caps);
   local.largestInternal = heap_caps_get_largest_free_block(caps);
@@ -755,12 +819,32 @@ void copyLink(const MulticlientTelemetry &t) {
   a.refused = acct.totals().refused; a.framesDeferred = acct.totals().framesDeferred;
 }
 
+void trackReception(const RadioEvent &event, const MulticlientTelemetry &before, const MulticlientTelemetry &after) {
+  auto &stats = local.link;
+  if (event.type == RadioEventType::CRC_ERROR) ++stats.rxCrcErrors;
+  if (event.type == RadioEventType::ERROR && event.code == radio_status::packetTooLong) ++stats.rxLengthErrors;
+  if (event.type != RadioEventType::RX_DONE || before.rxPackets == after.rxPackets) return;
+  using namespace multiclient;
+  const auto type = static_cast<MessageType>(event.bytes[3]);
+  const bool request = type == MessageType::PAYLOAD_REQUEST;
+  if (before.authenticated != after.authenticated) {
+    if (request) ++stats.authenticatedRequests;
+  } else if (before.authDrops == after.authDrops) {
+    ++stats.rxFiltered;
+    // This is a header observation before authentication, not replay attribution.
+    if (event.length >= kHeaderSize && (request || type == MessageType::DATA) &&
+        get16(event.bytes) == 0x4D4C && event.bytes[2] == kWireVersion && event.bytes[5] == kHeaderSize &&
+        get16(event.bytes + 6) == local.network && get16(event.bytes + 10) == local.gateway &&
+        get16(event.bytes + 24) == kScheduleVersion && get32(event.bytes + 16) < before.frame)
+      ++stats.rxOlderFrame;
+  }
+}
+
 void radioTask(void *) {
   if (esp_task_wdt_add(nullptr) != ESP_OK) { fail(State::RADIO_RECOVERY, "radio_watchdog_failed"); idleForever(); }
   auto &storage = rt->storage; auto &radio = rt->radio; auto &logger = rt->logger;
   auto &security = rt->security; auto &link = rt->link;
   auto &transport = rt->transport; auto &ledger = transport.ledger;
-  snprintf(local.scheduler, sizeof(local.scheduler), "%s", multiclient::schedulerRuleName(multiclient::kFirmwareSchedulerRule));
   DeviceConfig config{};
   const char *error = NvsConfigStore(storage).load(config);
   if (!error && config.role != DeviceRole::GATEWAY) error = "gateway_requires_gateway_role";
@@ -776,6 +860,17 @@ void radioTask(void *) {
     idleForever();
   }
   local.configured = true; local.profileBound = true;
+  uint32_t floor = 0;
+  xSemaphoreTake(sessionMutex, portMAX_DELAY);
+  const auto floorStatus = sessionFloor(floor);
+  xSemaphoreGive(sessionMutex);
+  if (floorStatus == SessionRead::ERROR || floor == UINT32_MAX) {
+    fail(State::RADIO_RECOVERY, floor == UINT32_MAX ? "session_floor_exhausted" : "session_floor_unreadable");
+    idleForever();
+  }
+  local.sessionFloorMissing = floor == 0;
+  if (local.sessionFloorMissing)
+    Serial.println("[Adaptive] No prior session counter. If reusing credentials after an erase, restore the previous session floor.");
   local.network = config.networkId; local.gateway = config.gatewayId; local.population = security.population();
   local.generationTag = security.generationTag(); local.frequencyKhz = config.rf.frequencyKhz;
   local.txPowerDbm = config.rf.txPowerDbm; local.payloadCeiling = config.payloadCeiling;
@@ -824,8 +919,9 @@ void radioTask(void *) {
   link.emplace(config, transport, logger, rt->payload, security.population(), config.payloadCeiling, security, true,
                kFirmwareAdrRule, multiclient::kFirmwareSchedulerRule);
   local.error[0] = 0;
-  uint32_t lastView = 0;
-  uint64_t nextLedgerWrite = 0, nextCheckpoint = 0;
+  uint32_t lastView = 0, lastLinkLog = 0;
+  uint64_t nextLedgerWrite = 0, nextCheckpoint = 0, lastPoll = 0;
+  MulticlientTelemetry t{};
   int16_t restart = 0;
   for (;;) {
     esp_task_wdt_reset();
@@ -837,17 +933,27 @@ void radioTask(void *) {
       // Keep the link, sessions and airtime charges across the restart.
       restart = probeRadio(radio, config.rf);
       if (!restart) link->radioRestarted();
+      lastPoll = 0;
       continue;
     }
     const uint64_t now = nowUs();
+    auto &stats = local.link;
+    if (lastPoll) stats.worstLoopGapUs = std::max(stats.worstLoopGapUs, uint32_t(now - lastPoll));
+    lastPoll = now;
     const RadioEvent event = transport.poll(now);
+    if (event.hasCompletionTime && !event.completionTimeEstimated)
+      stats.worstIrqPollUs = std::max(stats.worstIrqPollUs, uint32_t(now - event.completedAt(now)));
     sink.setNow(now);
     link->update(now, event, true);
+    const auto updated = link->telemetry();
+    trackReception(event, t, updated);
+    t = updated;
     const uint64_t quietNow = nowUs();
     if (quietNow >= nextLedgerWrite && !radio.irqPending() &&
         link->safeToRefreshDisplay(quietNow, airtime_ledger::kFlashGapUs) &&
         ledger.prepare(quietNow, record)) {
       const bool verified = storeAirtimeRecord(record);
+      stats.worstLedgerWriteUs = std::max(stats.worstLedgerWriteUs, uint32_t(nowUs() - quietNow));
       ledger.confirm(verified);
       if (!verified) {
         logEvent("Adaptive airtime lease write or readback failed");
@@ -858,6 +964,7 @@ void radioTask(void *) {
                ledger.checkpoint(quietNow, record)) {
       // Save the remaining wait once a minute so a reboot resumes it.
       const bool verified = storeAirtimeRecord(record);
+      stats.worstLedgerWriteUs = std::max(stats.worstLedgerWriteUs, uint32_t(nowUs() - quietNow));
       nextCheckpoint = nowUs() + (verified ? 60000000ULL : 5000000ULL);
       if (!verified) logEvent("Adaptive airtime countdown write or readback failed");
     }
@@ -866,12 +973,11 @@ void radioTask(void *) {
       setResult(id, ok, ok ? "Airtime wait cleared by operator attestation"
                            : "Waiver refused: this boot already transmitted or no wait remains");
       logEvent(ok ? "Operator attestation cleared the airtime boot charge" : "Operator airtime waiver refused");
-      Serial.printf("[Airtime] operator waiver %s\n", ok ? "applied" : "refused");
+      logger.text(ok ? "[Airtime] operator waiver applied" : "[Airtime] operator waiver refused");
       nextCheckpoint = 0;
     }
     Completion c;
     while (xQueueReceive(completionQ, &c, 0) == pdTRUE) sink.completed(c.key, c.result);
-    const MulticlientTelemetry t = link->telemetry();
     sink.setSession(t.session);
     if (t.peer.seen) sink.contact(t.peer.peer, t.peer.atUs, t.peer.metrics, t.peer.rssi, t.peer.snr, t.lastDataSf);
     logger.drain();
@@ -888,15 +994,18 @@ void radioTask(void *) {
                   : t.peer.seen ? State::STALE : State::BEACONING_NO_CLIENT_YET;
       local.radioCode = 0;
       publish();
-      static uint32_t lastHeapLog = 0;
-      if (uint32_t(ms - lastHeapLog) >= 30000) {
-        lastHeapLog = ms;
-        Serial.printf("[Heap] free=%lu largest=%lu min=%lu radio_stack=%lu state=%s frame=%lu rx=%lu auth=%lu "
-                      "data=%lu app_ack=%lu airtime_wait=%d\n",
-                      (unsigned long)local.freeInternal, (unsigned long)local.largestInternal,
-                      (unsigned long)local.minimumInternal, (unsigned long)local.radioStackMin, stateName(local.state),
-                      (unsigned long)t.frame, (unsigned long)t.rxPackets, (unsigned long)t.authenticated,
-                      (unsigned long)t.data, (unsigned long)t.accepted, int(t.airtimeWaiting));
+      if (uint32_t(ms - lastLinkLog) >= 30000) {
+        lastLinkLog = ms;
+        char line[kLogLineBytes];
+        snprintf(line, sizeof(line),
+                 "[Adaptive RX] session=%lu frame=%lu rx=%lu crc=%lu length=%lu pre_auth_drop=%lu older_frame=%lu "
+                 "auth_drop=%lu auth_request=%lu data=%lu app_refused=%lu poll_gap_max_us=%lu",
+                 (unsigned long)t.session, (unsigned long)t.frame, (unsigned long)t.rxPackets,
+                 (unsigned long)stats.rxCrcErrors, (unsigned long)stats.rxLengthErrors,
+                 (unsigned long)stats.rxFiltered, (unsigned long)stats.rxOlderFrame,
+                 (unsigned long)t.authDrops, (unsigned long)stats.authenticatedRequests, (unsigned long)t.data,
+                 (unsigned long)t.refused, (unsigned long)stats.worstLoopGapUs);
+        logger.text(line);
       }
     }
     vTaskDelay(1);  // DIO1 completion times are latched in the ISR by the upstream adapter.
@@ -924,13 +1033,14 @@ bool start() {
   indexMutex = xSemaphoreCreateMutex();
   viewMutex = xSemaphoreCreateMutex();
   provisionMutex = xSemaphoreCreateMutex();
+  sessionMutex = xSemaphoreCreateMutex();
   storageQ = xQueueCreate(6, sizeof(StorageJob));
   completionQ = xQueueCreate(8, sizeof(Completion));
   pageQ = xQueueCreate(1, sizeof(RecordPage));
   pairingQ = xQueueCreate(1, sizeof(PairingReply *));
-  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !storageQ || !completionQ || !pageQ || !pairingQ)
+  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
+      !storageQ || !completionQ || !pageQ || !pairingQ)
     return false;
-  local.runtimeStarted = true;
   if (bootMagic != 0x4757424Fu || esp_reset_reason() == ESP_RST_POWERON) { bootMagic = 0x4757424Fu; bootCounter = 0; }
   local.bootCount = ++bootCounter;
   snprintf(local.resetReason, sizeof(local.resetReason), "%s", resetName(esp_reset_reason()));
@@ -1101,8 +1211,7 @@ bool lastResult(CommandResult &out) {
 }
 bool records(uint32_t after, RecordPage &out) {
   if (!storageQ || !pageQ) return false;
-  RecordPage stale;
-  xQueueReceive(pageQ, &stale, 0);
+  xQueueReset(pageQ);
   StorageJob job;
   job.type = JobType::READ;
   job.value = after;
