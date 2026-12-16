@@ -265,11 +265,14 @@ bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   out.generation = get32(header + 8);
   uint32_t checksum = crc32(header, sizeof(header));
   const size_t end = size - kCacheFooter;
+  // Storage owner only (single caller task): keep the card buffers off its
+  // 8 KB stack, which LittleFS::open also needs.
+  static uint8_t bytes[kPackedCardMax];
+  static Card card;
   for (size_t pos = kCacheHeader; pos < end;) {
-    uint8_t bytes[kPackedCardMax];
     const size_t want = std::min(sizeof(bytes), end - pos);
     if (!file.seek(pos) || file.read(bytes, want) != want) return false;
-    Card card;
+    card = {};
     const size_t n = decodeCard(bytes, want, card);
     if (!n || !nodeId(card.node) || out.rows[card.node].length) return false;
     out.rows[card.node] = {uint32_t(pos), uint16_t(n)};
@@ -1110,7 +1113,9 @@ void storageInit() {
       prefs.getBytes(kCredentials, &remote, sizeof(remote)) != sizeof(remote) || !valid(remote)) remote = {};
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
-  BindingIndex cached;
+  // Runs once on the storage owner task; static keeps 1.5 KB off its stack.
+  static BindingIndex cached;
+  cached = {};
   const uint32_t scope = credentialScope(remote);
   if (valid(remote) && !loadBindingIndex(kBindingFile, scope, cached)) {
     const size_t n = prefs.getBytesLength(kCache);
@@ -1125,7 +1130,8 @@ void storageInit() {
       }
     }
   }
-  IntentRef storedIntents[kLastNode + 1]{};
+  static IntentRef storedIntents[kLastNode + 1];
+  for (auto &ref : storedIntents) ref = {};
   for (uint16_t id = 2; id <= kLastNode; ++id) {
     char key[10]; keyFor(key, 'i', id);
     Intent entry{};
