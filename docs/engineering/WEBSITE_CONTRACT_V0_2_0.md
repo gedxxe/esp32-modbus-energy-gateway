@@ -106,7 +106,7 @@ The Gateway reads a bounded response body (at most 1 KiB) and classifies each du
 
 ### 10.2 `sync` size
 
-`candidates` holds at most 16 cards, newest first (`created_at DESC, device_id`), and the response adds `candidates_truncated` (boolean). `bindings` is limited to this Gateway's bound nodes. The Gateway must parse a response with its full population of bindings plus 16 candidates whose text fields are at maximum length in multi-byte UTF-8. If candidates cannot be stored, the Gateway keeps the verified bindings, empties the candidate list and reports `candidates_unavailable`; a candidate problem never stops forwarding. Binding a card that is not in the list is still allowed: the Gateway sends `bind` and the website decides.
+`candidates` holds at most 16 cards ordered by `device_id` (cards carry no creation time), and the response adds `candidates_truncated` (boolean). `bindings` is limited to this Gateway's bound nodes. The Gateway must parse a response with its full population of bindings plus 16 candidates whose text fields are at maximum length in multi-byte UTF-8. If candidates cannot be stored, the Gateway keeps the verified bindings, empties the candidate list and reports `candidates_unavailable`; a candidate problem never stops forwarding. Binding a card that is not in the list is still allowed: the Gateway sends `bind` and the website decides.
 
 ### 10.3 Identity of durable records
 
