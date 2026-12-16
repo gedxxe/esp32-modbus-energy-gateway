@@ -69,6 +69,14 @@ When heap falls below the TLS preflight threshold the firmware releases optional
 
 An earlier build synchronized and bound a test Client with the development website. A silent Gateway triggered the Client Wi-Fi fallback, three HTTPS heartbeats reached the website, and the Client later rejoined LoRa. These observations predate v0.2.1. Physical tests of the new outbox, TLS memory margin, brownout recovery and deduplication with a real meter remain open.
 
+### TLS buffers and custom sdkconfig
+
+The v0.2.2 Adaptive builds use fixed mbedTLS record buffers with 16,384 bytes of incoming content and 4,096 bytes of outgoing content. This saves 12 KiB per open connection and still accepts full-size server records. `esp_http_client_write()` loops over transport writes, and `esp_mbedtls_write()` splits each write into records no larger than the configured outbound limit. Request bodies can span multiple records. [ESP-IDF 5.5.5 HTTP client](https://github.com/espressif/esp-idf/blob/v5.5.5/components/esp_http_client/esp_http_client.c), [ESP-IDF 5.5.5 TLS transport](https://github.com/espressif/esp-idf/blob/v5.5.5/components/esp-tls/esp_tls_mbedtls.c).
+
+The prebuilt configuration enables DTLS, which excludes ESP-IDF's dynamic buffer option. Enabling it would also introduce repeated allocations and frees as this long-running gateway sends and receives records. The dynamic certificate cleanup options depend on dynamic buffers. Keep peer-certificate retention at the prebuilt setting to preserve the TLS feature baseline. ESP-IDF estimates a roughly 4 KiB saving after handshake if retention is disabled, and TLS 1.3 depends on retention. [ESP-IDF 5.5.5 mbedTLS configuration](https://github.com/espressif/esp-idf/blob/v5.5.5/components/mbedtls/Kconfig).
+
+Build the dashboard, then run `python -m platformio run --project-dir firmware -e heltec_v3_adaptive` or select `heltec_v3_adaptive_rotation`. Running `python tools/check_sdkconfig.py <environment>` after the build verifies the installed configuration against its prebuilt baseline. The application also checks the asymmetric buffer option when compiling `tls_budget.h`. See [Dependencies](../DEPENDENCIES.md) for the hybrid build and CI cache. AP+STA heap under the installation's certificate chain still requires a hardware measurement.
+
 ### v0.2.1 memory budget (bench, 2026-12-16)
 
 On a Heltec V3.4 with the station on a phone hotspot, the first v0.2.1 build never reached the website. Its per-slot and per-node tables cost about 45 KB of DRAM against v0.2.0 and left 46.8 KB of internal heap with Wi-Fi up. mbedTLS (symmetric 16 KB records in the prebuilt core) needs two separate blocks of about 16.7 KB plus handshake memory, about 66 KB in total. The current build has 70 KB free with Wi-Fi up:

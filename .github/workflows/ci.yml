@@ -39,7 +39,7 @@ jobs:
 
   source-and-firmware:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -108,13 +108,34 @@ jobs:
         run: git diff --exit-code -- firmware/include/web/assets.h
       - name: Install pinned PlatformIO Core
         run: python -m pip install platformio==6.1.19
-      - name: Build Heltec V3.4 wire-v1 and Adaptive FRESHNESS/ROTATION firmware
+      - name: Build Heltec V3.4 wire-v1 firmware and provisioning image
         env:
           MIDEA_STACK_AUDIT: '1'
         run: |
+          export PLATFORMIO_CORE_DIR="$HOME/.platformio/wire-v1"
+          export PLATFORMIO_BUILD_DIR="$GITHUB_WORKSPACE/firmware/.pio/wire-v1-build"
           python -m platformio run --project-dir firmware -e heltec_v3
+          python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
+      - name: Restore Adaptive Arduino and ESP-IDF package cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.platformio/packages/framework-arduinoespressif32-libs
+            ~/.platformio/packages/framework-espidf
+            firmware/sdkconfig.defaults
+          key: adaptive-hybrid-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/platformio.ini', 'firmware/sdkconfig.adaptive.ini') }}
+      - name: Build Heltec V3.4 Adaptive FRESHNESS and ROTATION firmware
+        env:
+          MIDEA_STACK_AUDIT: '1'
+        run: |
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
+          mv firmware/.pio/wire-v1-build/heltec_v3 firmware/.pio/build/
+      - name: Check effective Adaptive SDK configuration
+        run: |
+          python tools/check_sdkconfig.py --self-test
+          python tools/check_sdkconfig.py heltec_v3_adaptive
+          python tools/check_sdkconfig.py heltec_v3_adaptive_rotation
       - name: Check FreeRTOS task stack budgets
         run: |
           python tools/test_check_stack.py
@@ -123,8 +144,6 @@ jobs:
             python tools/check_stack.py "$target" || status=1
           done
           exit "$status"
-      - name: Generate first-provisioning filesystem image without uploading
-        run: python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
       - name: Verify flash layout, reserved sequence ledger and archive offsets
         run: python tools/check_flash_layout.py
       - name: Create and verify a source + safe flash-image release
