@@ -345,7 +345,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       setState("sync_error", false, "sync_card_invalid_or_cache_full");
       return false;
     }
-    poll = std::clamp(doc["poll_interval_s"].as<uint32_t>(), 5u, 3600u);
+    poll = std::clamp<uint32_t>(doc["poll_interval_s"].as<uint32_t>(), 5, 3600);
   }
   const uint32_t scope = credentialScope(config);
   sealCache(incoming.data.get(), incoming.size, scope, gateway.generationTag);
@@ -595,7 +595,7 @@ void task(void *) {
     const bool staUp = sta.ssid[0] && WiFi.status() == WL_CONNECTED && !stationChanged;
     if (!staUp && sta.ssid[0] && seconds() >= retryWifi) {
       WiFi.begin(sta.ssid, sta.password);
-      wifiDelay = std::max(15u, retrySeconds(wifiDelay));
+      wifiDelay = std::max<uint32_t>(15, retrySeconds(wifiDelay));
       retryWifi = seconds() + wifiDelay;
     }
     if (staUp && !wasConnected) {
