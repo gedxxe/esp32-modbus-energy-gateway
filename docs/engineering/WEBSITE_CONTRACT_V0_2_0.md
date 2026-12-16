@@ -70,6 +70,8 @@ STATION_STATUS grows from 13 to 17 bytes: offset 13 is `u32 device_fingerprint` 
 
 ## 8. Client firmware (v0.2.0)
 
+The transport rules below are superseded by section 10.5.
+
 - Keeps the compile-time `iot_credentials.local.h` (Wi-Fi/HTTPS identity) and the uploaded LoRa file (same card, from its website card).
 - Delivery alternates per boot (decided 2026-12-16 after bench heap measurements). Without PSRAM the Heltec V3 cannot hold the Adaptive-LoRa runtime and a TLS session at the same time (LoRa boot: 30 KB free, 18 KB largest block; Wi-Fi boot: 77 KB free, 34.8 KB largest block). Each boot runs one path only:
   - LoRa boot (default after power-on): Adaptive-LoRa active, HTTPS paused (`lora_transport_active`).
@@ -83,3 +85,48 @@ STATION_STATUS grows from 13 to 17 bytes: offset 13 is `u32 device_fingerprint` 
 ## 9. Evidence required before merge
 
 Website: unit tests, synthetic-database integration tests for every gateway action and the dedup between `/api/iot-ingest` and gateway `ingest`. Gateway and Client: native tests (codec 13/17 bytes, fingerprint vector, forwarder consume rules), firmware builds, cross-repository host tests. Hardware: Client on Wi-Fi, then Wi-Fi removed (LoRa takes over), then restored, with one card on the website and no duplicate readings. Production database migration and deployment need the owner's separate authorization.
+
+## 10. Production audit corrections (v0.2.1, 2026-12-16)
+
+A production-readiness audit of Gateway `3863d25`, Client `9d7c6db` and website `2f0acbb` found ways to lose, stall or misattribute durable records. These rules replace the matching parts of sections 5, 7 and 8. The wire format (Adaptive-LoRa v7, STATION_STATUS 17 bytes) does not change.
+
+### 10.1 Gateway `ingest` response handling
+
+The Gateway reads a bounded response body (at most 1 KiB) and classifies each durable record:
+
+| Website answer | Gateway action |
+| --- | --- |
+| 200 or 201 with a JSON body whose `event_id` equals the submitted event's | Consume (advance the cursor) |
+| 400 `INVALID_IOT_EVENT`, 409 `EVENT_CONFLICT` | Release the record as rejected. Count it and keep the last rejected event ID and code visible on the dashboard and in `sync`. |
+| 425 `IOT_EVENT_TOO_EARLY` (new, `ingest` only) | Hold this record; retry after `Retry-After` seconds (default 60). Other records continue. |
+| 403 (any code), 404, 503 `IOT_GAS_NOT_READY` | Hold this node; other nodes continue. Re-evaluated after every successful `sync`. |
+| 401, 408, 429, other 5xx, any other status, a body that is not the expected JSON, or a transport error | Retry for the whole Gateway with backoff, honouring `Retry-After`. Never release. |
+
+200 or 201 without the matching `event_id` is a Retry, not a Consume. The website returns 425 only on the Gateway path, for a structurally valid event whose time is more than 5 minutes ahead of the server clock; `/api/iot-ingest` keeps its existing 400 answer for Wi-Fi Clients.
+
+### 10.2 `sync` size
+
+`candidates` holds at most 16 cards, newest first (`created_at DESC, device_id`), and the response adds `candidates_truncated` (boolean). `bindings` is limited to this Gateway's bound nodes. The Gateway must parse a response with its full population of bindings plus 16 candidates whose text fields are at maximum length in multi-byte UTF-8. If candidates cannot be stored, the Gateway keeps the verified bindings, empties the candidate list and reports `candidates_unavailable`; a candidate problem never stops forwarding. Binding a card that is not in the list is still allowed: the Gateway sends `bind` and the website decides.
+
+### 10.3 Identity of durable records
+
+- The Gateway keeps, per node, the last device fingerprint reported in STATION_STATUS, in RAM and in a verified NVS copy, so it survives a reboot.
+- Each durable record is tagged at admission with that node's last known fingerprint (0 when none is known). The outbox format carries a version; records written by an older format read as tag 0.
+- A record is forwarded only to a binding whose fingerprint equals the record's tag. A record whose tag differs from the current binding, or is 0, is quarantined: held, counted, and shown on the dashboard with its node and tag. It is never released silently and never sent under another card.
+- The operator resolves quarantine on the Gateway (USB serial or dashboard): attach the quarantined records of a node to a named website card, or discard them. Each action is logged.
+- A temporary NVS read or write error is retried. It never releases a record.
+- A node whose fingerprint is corrected is re-evaluated on the next STATION_STATUS or `sync`, without a reboot.
+
+### 10.4 Forwarding window
+
+One held node or record must not stop other nodes. The window refill skips held, quarantined and finished records. A completed record is never posted again. The contiguous release cursor advances past a slot only after it has been consumed, released as rejected, discarded by the operator, or confirmed unreadable (CRC failure on three reads across at least two boots). Unreadable slots are counted and shown as lost. A node may hold at most half of the outbox ring; beyond that its new records are not admitted (`NOT_ADMITTED`), so healthy nodes keep their capacity.
+
+### 10.5 Client transport choice
+
+This replaces the transport rules in section 8:
+
+- After power-on the Client starts with Wi-Fi when a website header is compiled in and a station network is configured; otherwise it starts with LoRa.
+- **Wi-Fi turn:** success means an accepted heartbeat **and** no durable record waiting more than 10 min for acceptance. After 10 min without success (and at least 10 min after boot) the Client restarts into LoRa.
+- **LoRa turn:** the Client restarts into Wi-Fi after 10 min without a Gateway Beacon, or after a durable record has waited 10 min without Gateway acceptance. Wire v7 has no channel for the Gateway to report website delivery, so after 60 min on LoRa the Client also restarts into a Wi-Fi turn to test the direct path, which then follows the Wi-Fi rule above.
+- The retained mode is accepted only after an intentional software restart (`ESP_RST_SW`). Any other reset, such as brownout, power-on or watchdog, starts from the power-on rule above. Dwell times use 64-bit uptime.
+- If the Adaptive-LoRa runtime cannot start on a LoRa turn, HTTPS is resumed at once and the next restart is a Wi-Fi turn.
