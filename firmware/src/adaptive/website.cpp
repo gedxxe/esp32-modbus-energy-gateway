@@ -383,15 +383,9 @@ struct ResponseHeaders {
   static esp_err_t event(esp_http_client_event_t *event) {
     if (event->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(event->header_key, "Retry-After")) {
       auto &self = *static_cast<ResponseHeaders *>(event->user_data);
+      // The website sends delta-seconds only; an HTTP-date falls back to the
+      // caller's default delay (UINT32_MAX means "not given").
       self.retryAfter = retryAfterSeconds(event->header_value);
-      if (self.retryAfter == UINT32_MAX) {
-        struct tm date{};
-        const char *end = strptime(event->header_value, "%a, %d %b %Y %H:%M:%S GMT", &date);
-        if (end && !*end) {
-          const int64_t wait = int64_t(timegm(&date)) - int64_t(time(nullptr));
-          self.retryAfter = uint32_t(std::clamp<int64_t>(wait, 0, UINT32_MAX));
-        }
-      }
     }
     return ESP_OK;
   }
