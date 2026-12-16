@@ -130,3 +130,12 @@ This replaces the transport rules in section 8:
 - **LoRa turn:** the Client restarts into Wi-Fi after 10 min without a Gateway Beacon, or after a durable record has waited 10 min without Gateway acceptance. Wire v7 has no channel for the Gateway to report website delivery, so after 60 min on LoRa the Client also restarts into a Wi-Fi turn to test the direct path, which then follows the Wi-Fi rule above.
 - The retained mode is accepted only after an intentional software restart (`ESP_RST_SW`). Any other reset, such as brownout, power-on or watchdog, starts from the power-on rule above. Dwell times use 64-bit uptime.
 - If the Adaptive-LoRa runtime cannot start on a LoRa turn, HTTPS is resumed at once and the next restart is a Wi-Fi turn.
+
+### 10.6 `sync` diagnostics
+
+The `sync` request adds one optional object, `diagnostics`, and two optional fields to each `nodes` entry. Every field is optional; the website rejects unknown keys as before.
+
+- `diagnostics`: `rejected_records` (u32), `last_rejected_event_id` (string, at most 64 characters, or null), `last_rejected_code` (string, at most 32 characters, or null), `quarantined_records` (u32), `lost_records` (u32), `candidates_unavailable` (boolean).
+- Each `nodes` entry: `quota_not_admitted` (u32) and `quarantined_records` (u32).
+
+The website stores the latest `diagnostics` object and the per-node counters (migration 019, additive) and shows them on the admin Gateway card. No fallback for a website without these fields is needed, because website v0.13 and Gateway v0.2.1 are released together. The per-node quota of 10.4 is implemented as a refused admission (the radio ACK bit stays clear and the Client keeps the record), not as a Client-visible code.
