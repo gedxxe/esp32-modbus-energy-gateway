@@ -165,6 +165,17 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["lastError"] = site.error;
   web["heapSkips"] = site.heapSkips;
   web["stackMin"] = site.stackMin;
+  JsonObject tls = web["tls"].to<JsonObject>();
+  if (site.tls.freeBefore != adaptive::website::kHeapUnmeasured) {
+    tls["freeBeforeBytes"] = site.tls.freeBefore;
+    tls["largestBeforeBytes"] = site.tls.largestBefore;
+  }
+  if (site.tls.exchangeMin != adaptive::website::kHeapUnmeasured) tls["exchangeMinBytes"] = site.tls.exchangeMin;
+  tls["openAllocFailures"] = site.tls.openAlloc;
+  tls["openConnectFailures"] = site.tls.openConnect;
+  tls["openCertificateFailures"] = site.tls.openCertificate;
+  tls["openTimeoutFailures"] = site.tls.openTimeout;
+  tls["lastMbedTlsCode"] = site.tls.lastMbedTlsCode;
   web["parkedSequence"] = site.parkedSequence;
   web["skippedRecords"] = site.skippedRecords;
   web["lastRejectedEvent"] = site.lastRejectedEvent;
@@ -645,4 +656,15 @@ void adaptiveSerialStatus() {
                 int(s.sessionFloorMissing), (unsigned long)s.link.worstLoopGapUs, (unsigned long)s.link.worstIrqPollUs,
                 (unsigned long)s.link.worstLedgerWriteUs, (unsigned long)s.storage.worstWriteUs,
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
+  adaptive::website::View site;
+  adaptive::website::view(site);
+  const auto measured = [](uint32_t bytes) {
+    return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
+  };
+  Serial.printf("OUTPUT: firmware=\"%s\" website_tls_free_before_bytes=%ld website_tls_largest_before_bytes=%ld "
+                "website_tls_exchange_min_bytes=%ld website_tls_open_alloc=%lu website_tls_open_connect_dns=%lu "
+                "website_tls_open_certificate=%lu website_tls_open_timeout=%lu website_tls_last_mbedtls=%ld\n",
+                adaptive::website::kVersion, measured(site.tls.freeBefore), measured(site.tls.largestBefore),
+                measured(site.tls.exchangeMin), (unsigned long)site.tls.openAlloc, (unsigned long)site.tls.openConnect,
+                (unsigned long)site.tls.openCertificate, (unsigned long)site.tls.openTimeout, long(site.tls.lastMbedTlsCode));
 }

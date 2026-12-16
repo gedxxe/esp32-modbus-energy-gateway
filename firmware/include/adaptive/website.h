@@ -13,6 +13,13 @@ struct Credentials {
 struct WifiSettings {
   char ssid[33]{}, password[65]{};
 };
+constexpr uint32_t kHeapUnmeasured = UINT32_MAX;
+struct TlsDiagnostics {
+  uint32_t freeBefore = kHeapUnmeasured, largestBefore = kHeapUnmeasured;
+  uint32_t exchangeMin = kHeapUnmeasured;
+  uint32_t openAlloc = 0, openConnect = 0, openCertificate = 0, openTimeout = 0;
+  int32_t lastMbedTlsCode = 0;
+};
 struct View {
   bool wifiConfigured = false, credentialsConfigured = false, staConnected = false;
   bool clockReady = false, online = false, settingsPending = false;
@@ -26,6 +33,21 @@ struct View {
   bool candidatesUnavailable = false, candidatesTruncated = false;
   char lastRejectedEvent[64]{}, lastRejectedCode[24]{};
   char state[24] = "starting", error[48]{}, settingsResult[48]{};
+  TlsDiagnostics tls;
+};
+
+// ESP-IDF's minimum-heap reset is global. Pairing and HTTPS share this guard.
+class HeapLowWater {
+ public:
+  HeapLowWater() = default;
+  HeapLowWater(const HeapLowWater &) = delete;
+  HeapLowWater &operator=(const HeapLowWater &) = delete;
+  ~HeapLowWater() { finish(); }
+  void start();
+  uint32_t finish();
+
+ private:
+  bool active_ = false;
 };
 struct NodeView {
   Card card;

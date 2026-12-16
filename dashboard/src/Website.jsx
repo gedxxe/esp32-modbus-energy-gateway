@@ -7,6 +7,16 @@ const labels = {
     installed: "Installed", missing: "Required", wifi: "Factory Wi-Fi", ssid: "Wi-Fi network (SSID)",
     password: "Wi-Fi password", save: "Save Wi-Fi", disconnect: "Forget factory Wi-Fi",
     sync: "Sync now", lastSync: "Last sync", lastForward: "Last forward", error: "Last error",
+    tlsDiagnostics: "Local TLS diagnostics",
+    tlsFreeBefore: "Internal heap free before last TLS open",
+    tlsLargestBefore: "Largest free block before last TLS open",
+    tlsExchangeMin: "Internal heap low-water mark for last completed exchange",
+    tlsAlloc: "TLS open failures due to allocation",
+    tlsConnect: "TLS open failures due to connection or DNS",
+    tlsCertificate: "TLS open failures due to certificate validation",
+    tlsTimeout: "TLS open failures due to timeout",
+    tlsLastCode: "mbedTLS code from last open failure",
+    bytes: "bytes",
     held: "Rejected records", saved: "Settings saved", saving: "Saving settings…",
     invalid: "Select a valid gateway_credentials.json file.", card: "Website card", local: "Local label only",
     bind: "Bind website card", location: "Location", device: "Device ID", fingerprint: "Fingerprint",
@@ -23,7 +33,7 @@ const labels = {
     parked: "Record parked", retrying: "Retrying", bind_card_unavailable: "Card unavailable for binding",
     quarantine: "Quarantined records", lost: "Lost records", quota: "Quota refusals",
     pinnedRecord: "Record blocking outbox release", pinnedNode: "node",
-    candidatesUnavailable: "Candidate list unavailable", candidatesTruncated: "Showing the 16 newest candidates",
+    candidatesUnavailable: "Candidate list unavailable", candidatesTruncated: "Showing the first 16 candidates",
     held_by_website: "Held by website", event_too_early: "Waiting for event time",
     rejected_by_website: "Rejected by website", record_encoding_failed: "Record encoding failed",
     websiteRelease: "Retained records can be downloaded as CSV. Use USB serial to resolve quarantined records.",
@@ -33,6 +43,16 @@ const labels = {
     installed: "Terpasang", missing: "Belum dipasang", wifi: "Wi-Fi pabrik", ssid: "Jaringan Wi-Fi (SSID)",
     password: "Kata sandi Wi-Fi", save: "Simpan Wi-Fi", disconnect: "Hapus pengaturan Wi-Fi pabrik",
     sync: "Sinkronkan sekarang", lastSync: "Sinkronisasi terakhir", lastForward: "Pengiriman terakhir", error: "Kesalahan terakhir",
+    tlsDiagnostics: "Diagnostik TLS lokal",
+    tlsFreeBefore: "Heap internal bebas sebelum pembukaan TLS terakhir",
+    tlsLargestBefore: "Blok bebas terbesar sebelum pembukaan TLS terakhir",
+    tlsExchangeMin: "Heap internal bebas terendah selama pertukaran terakhir yang selesai",
+    tlsAlloc: "Pembukaan TLS gagal karena alokasi memori",
+    tlsConnect: "Pembukaan TLS gagal karena koneksi atau DNS",
+    tlsCertificate: "Pembukaan TLS gagal karena validasi sertifikat",
+    tlsTimeout: "Pembukaan TLS gagal karena tenggat waktu terlampaui",
+    tlsLastCode: "Kode mbedTLS dari kegagalan pembukaan terakhir",
+    bytes: "byte",
     held: "Rekaman ditolak", parked: "Record ditahan", saved: "Pengaturan tersimpan", saving: "Menyimpan pengaturan…",
     invalid: "Pilih file gateway_credentials.json yang valid.", card: "Kartu di situs web", local: "Label lokal saja",
     bind: "Hubungkan kartu situs web", location: "Lokasi", device: "ID perangkat", fingerprint: "Sidik perangkat",
@@ -49,7 +69,7 @@ const labels = {
     retrying: "Mencoba ulang", bind_card_unavailable: "Kartu tidak tersedia untuk dipasangkan",
     quarantine: "Rekaman dikarantina", lost: "Rekaman hilang", quota: "Penolakan karena kuota",
     pinnedRecord: "Rekaman yang menahan pelepasan antrean", pinnedNode: "node",
-    candidatesUnavailable: "Daftar calon kartu tidak tersedia", candidatesTruncated: "Menampilkan 16 calon kartu terbaru",
+    candidatesUnavailable: "Daftar calon kartu tidak tersedia", candidatesTruncated: "Menampilkan 16 calon kartu pertama",
     held_by_website: "Ditahan situs web", event_too_early: "Menunggu waktu rekaman",
     rejected_by_website: "Ditolak situs web", record_encoding_failed: "Gagal mengodekan rekaman",
     websiteRelease: "Rekaman tersimpan dapat diunduh sebagai CSV. Gunakan serial USB untuk menangani rekaman dalam karantina.",
@@ -72,6 +92,7 @@ function readFile(file) {
 
 export function WebsitePanel({ website = {}, token, lang, onError }) {
   const w = websiteWords(lang);
+  const tls = website.tls;
   const [working, setWorking] = useState(false);
   const blocked = working || website.settingsPending;
 
@@ -139,6 +160,26 @@ export function WebsitePanel({ website = {}, token, lang, onError }) {
           {website.candidatesUnavailable && <><dt>{w.card}</dt><dd>{w.candidatesUnavailable}</dd></>}
           {!website.candidatesUnavailable && website.candidatesTruncated && <><dt>{w.card}</dt><dd>{w.candidatesTruncated}</dd></>}
         </dl>
+        {tls && <details>
+          <summary>{w.tlsDiagnostics}</summary>
+          <dl className="facts">
+            {[[w.tlsFreeBefore, tls.freeBeforeBytes], [w.tlsLargestBefore, tls.largestBeforeBytes],
+              [w.tlsExchangeMin, tls.exchangeMinBytes]].map(([label, bytes]) =>
+              <React.Fragment key={label}>
+                <dt>{label}</dt>
+                <dd className="mono">{Number.isFinite(bytes) ? `${bytes} ${w.bytes}` : "\u2014"}</dd>
+              </React.Fragment>
+            )}
+            <dt>{w.tlsAlloc}</dt><dd>{tls.openAllocFailures}</dd>
+            <dt>{w.tlsConnect}</dt><dd>{tls.openConnectFailures}</dd>
+            <dt>{w.tlsCertificate}</dt><dd>{tls.openCertificateFailures}</dd>
+            <dt>{w.tlsTimeout}</dt><dd>{tls.openTimeoutFailures}</dd>
+            <dt>{w.tlsLastCode}</dt>
+            <dd className="mono">{tls.lastMbedTlsCode
+              ? `${tls.lastMbedTlsCode < 0 ? "-" : ""}0x${Math.abs(tls.lastMbedTlsCode).toString(16).padStart(4, "0")}`
+              : "\u2014"}</dd>
+          </dl>
+        </details>}
         <div className="actions">
           <button disabled={blocked || !website.credentialsConfigured}
             onClick={() => run(() => api(token, "/api/command", { type: "website_sync" }))}>{w.sync}</button>

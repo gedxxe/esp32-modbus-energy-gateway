@@ -15,6 +15,7 @@
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
 #include "adaptive/website_contract.h"
+#include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 #include "web/serial_line.h"
 
@@ -541,10 +542,24 @@ static void websiteTests() {
   bounded.holdRecord(0, 1000, 10);
   CHECK(bounded.until(0) == 0);
   uint32_t delay = 0;
+  Backoff backoff;
+  uint64_t now = 100;
+  CHECK(backoff.ready(now));
   for (uint32_t next : {2, 4, 8, 16, 32, 64, 128, 256, 300, 300}) {
     delay = retrySeconds(delay);
     CHECK(delay == next);
+    backoff.retry(now);
+    CHECK(!backoff.ready(now));
+    CHECK(!backoff.ready(now + next - 1));
+    CHECK(backoff.ready(now + next));
+    now += next;
   }
+  backoff.reset();
+  CHECK(backoff.ready(now));
+  backoff.retry(now, 60);
+  CHECK(!backoff.ready(now + 59) && backoff.ready(now + 60));
+  backoff.retry(now + 60);
+  CHECK(!backoff.ready(now + 63) && backoff.ready(now + 64));
 }
 
 static void websiteDurableTests() {
@@ -673,6 +688,21 @@ static void websiteDurableTests() {
 
 static void websiteSyncTests() {
   using namespace gw::adaptive::website;
+  constexpr TlsHeapBudget tls{16 * 1024 + 384, 4 * 1024 + 384, 32 * 1024, 16 * 1024};
+  constexpr size_t benchFree = 70 * 1024, benchLargest = 32461, benchSecond = 25088;
+  CHECK(tls.admits({benchFree, benchLargest, benchSecond}));
+  CHECK(tls.admits({benchFree, benchSecond, 0}));   // Both buffers fit after fragmentation.
+  CHECK(tls.admits({benchFree, tls.in, tls.out}));  // One buffer in each block.
+  CHECK(tls.admits({benchFree, tls.in + tls.out, 0}));
+  CHECK(!tls.admits({benchFree, tls.in - 1, tls.in - 1}));
+  CHECK(!tls.admits({benchFree, tls.in + tls.out - 1, tls.out - 1}));
+  CHECK(!tls.admits({tls.minimumFree() - 1, benchLargest, benchSecond}));
+  CHECK(!tls.admits({70000, benchLargest, benchSecond}));
+  CHECK(tls.admits({tls.minimumFree(), benchLargest, benchSecond}));
+  HeapBlocks blocks;
+  for (size_t bytes : {benchSecond, benchLargest, size_t(1024), benchLargest}) blocks.add(bytes);
+  CHECK(blocks.largest == benchLargest && blocks.second == benchLargest &&
+        blocks.free == 2 * benchLargest + benchSecond + 1024);
   char counters[80];
   CHECK(syncCounters(counters, 0, 0));
   CHECK(!strcmp(counters, ",\"quota_not_admitted\":0,\"quarantined_records\":0"));

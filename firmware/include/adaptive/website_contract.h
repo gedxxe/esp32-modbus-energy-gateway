@@ -4,7 +4,7 @@
 
 namespace gw::adaptive::website {
 
-constexpr char kVersion[] = "LoraExperimental v0.2.1";
+constexpr char kVersion[] = "LoraExperimental v0.2.2";
 constexpr uint16_t kLastNode = 128;
 constexpr size_t kMaxCache = 24000;
 constexpr size_t kIngestResponseMax = 1024;
@@ -171,6 +171,20 @@ inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, Sl
 inline uint32_t retrySeconds(uint32_t previous) {
   return !previous ? 2 : previous >= 150 ? 300 : previous * 2;
 }
+
+class Backoff {
+ public:
+  void retry(uint64_t now, uint32_t minimum = 0) {
+    delay_ = retrySeconds(delay_);
+    until_ = now + (delay_ < minimum ? minimum : delay_);
+  }
+  void reset() { until_ = 0; delay_ = 0; }
+  bool ready(uint64_t now) const { return now >= until_; }
+
+ private:
+  uint64_t until_ = 0;
+  uint32_t delay_ = 0;
+};
 
 inline size_t ingestRequest(uint16_t node, const fort::iot::Event &event, char *out, size_t capacity) {
   if (!nodeId(node) || !event.size || event.size >= sizeof(event.json)) return 0;

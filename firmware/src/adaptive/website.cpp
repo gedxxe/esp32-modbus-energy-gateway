@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
+#include "adaptive/tls_budget.h"
+#include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 
 #include <Arduino.h>
@@ -13,9 +15,16 @@
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
+#include <esp_tls_errors.h>
 #include <esp_timer.h>
+#include <mbedtls/bignum.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509.h>
 #include <nvs_flash.h>
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <ctime>
 #include <memory>
@@ -34,11 +43,12 @@ constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr size_t kRequestMax = 16 * 1024;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-// kHeapReserve is the floor that sync/ingest buffers leave for other tasks.
-// It applies while the TLS session is open, when the v0.2.1 Gateway has
-// about 13 KB free (bench, Heltec V3.4), so 20 KB blocked every sync parse.
-constexpr uint32_t kTlsFree = 56000, kTlsLargest = 24000, kHeapReserve = 8000;
+constexpr TlsHeapBudget kTlsBudget{
+    tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 16 * 1024};
+constexpr size_t kHeapReserve = kTlsBudget.reserve;
+constexpr size_t kHttpSetupReserve = 4096;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
+std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
 uint64_t seconds() { return uint64_t(esp_timer_get_time()) / 1000000; }
 uint32_t utc() {
@@ -52,7 +62,7 @@ struct Buffer {
   bool reserve(size_t n) {
     if (n <= capacity) return true;
     if (heap_caps_get_free_size(kHeapCaps) < n + kHeapReserve) return false;
-    auto *p = static_cast<uint8_t *>(realloc(data.get(), n));
+    auto *p = static_cast<uint8_t *>(heap_caps_realloc(data.get(), n, kHeapCaps));
     if (!p) return false;
     data.release();
     data.reset(p);
@@ -67,15 +77,59 @@ struct Buffer {
   }
 };
 struct GuardedJson : ArduinoJson::Allocator {
-  void *allocate(size_t size) override { return reallocate(nullptr, size); }
-  void deallocate(void *ptr) override { free(ptr); }
-  void *reallocate(void *ptr, size_t size) override {
-    if (!size) { free(ptr); return nullptr; }
-    if (heap_caps_get_free_size(kHeapCaps) < size + kHeapReserve) return nullptr;
-    return realloc(ptr, size);
+  GuardedJson() = default;
+  GuardedJson(char *bytes, size_t size) {
+    void *aligned = bytes;
+    if (std::align(alignof(Block), sizeof(Block), aligned, size)) {
+      arena_ = static_cast<char *>(aligned);
+      capacity_ = size;
+    }
   }
+
+  void *allocate(size_t size) override { return reallocate(nullptr, size); }
+  void deallocate(void *ptr) override {
+    if (!inArena(ptr)) { free(ptr); return; }
+    auto *block = static_cast<Block *>(ptr) - 1;
+    if (end(block) == used_) used_ = reinterpret_cast<char *>(block) - arena_;
+  }
+  void *reallocate(void *ptr, size_t size) override {
+    if (!size) { deallocate(ptr); return nullptr; }
+    if (inArena(ptr)) {
+      auto *block = static_cast<Block *>(ptr) - 1;
+      if (end(block) == used_ && size <= capacity_ - (static_cast<char *>(ptr) - arena_)) {
+        block->size = size;
+        used_ = end(block);
+        return ptr;
+      }
+      if (size <= block->size) return ptr;
+      void *next = allocate(size);
+      if (next) memcpy(next, ptr, block->size);
+      return next;
+    }
+    if (!ptr && arena_) {
+      const size_t offset = (used_ + alignof(Block) - 1) & ~(alignof(Block) - 1);
+      if (offset + sizeof(Block) <= capacity_ && size <= capacity_ - offset - sizeof(Block)) {
+        auto *block = new (arena_ + offset) Block{size};
+        used_ = end(block);
+        return block + 1;
+      }
+    }
+    if (ptr && size <= heap_caps_get_allocated_size(ptr)) return ptr;
+    if (heap_caps_get_free_size(kHeapCaps) < size + kHeapReserve) return nullptr;
+    return heap_caps_realloc(ptr, size, kHeapCaps);
+  }
+
+ private:
+  struct alignas(uint64_t) Block { size_t size; };
+  bool inArena(void *ptr) const {
+    return arena_ && uintptr_t(ptr) - uintptr_t(arena_) < capacity_;
+  }
+  size_t end(const Block *block) const {
+    return reinterpret_cast<const char *>(block + 1) - arena_ + block->size;
+  }
+  char *arena_ = nullptr;
+  size_t capacity_ = 0, used_ = 0;
 };
-GuardedJson allocator;
 struct Intent {
   uint32_t generation = 0, scope = 0;
   char device[65]{};
@@ -116,6 +170,7 @@ struct Lock {
   ~Lock() { xSemaphoreGive(mutex); }
 };
 View published;
+Backoff tlsRetry;  // Website task only. Shared by every HTTPS operation.
 Credentials credentials;
 WifiSettings wifi;
 uint32_t activeScope = 0;
@@ -225,8 +280,7 @@ struct WebsiteScratch {
   uint8_t io[1024];
 };
 // RTC fast memory (8 KB, reachable from both cores, otherwise idle heap here)
-// keeps this website-task scratch out of main DRAM. mbedTLS needs two
-// separate ~16.7 KB record buffers, and main DRAM must still hold one of them.
+// keeps this website-task scratch out of the internal heap used for TLS.
 RTC_FAST_ATTR WebsiteScratch scratch;
 static_assert(sizeof(scratch.transfer) >= sizeof(scratch.event.json) + 64);
 
@@ -403,12 +457,34 @@ bool enqueueSettings(std::unique_ptr<SettingsUpdate> update) {
 
 struct Http {
   esp_http_client_handle_t handle = nullptr;
-  ~Http() { if (handle) esp_http_client_cleanup(handle); }
+  HeapLowWater lowWater;
+  bool attempted = false;
+  ~Http() {
+    if (handle) esp_http_client_cleanup(handle);
+    const uint32_t minimum = lowWater.finish();
+    if (attempted) {
+      Lock lock;
+      published.tls.exchangeMin = minimum;
+    }
+  }
 };
 
-bool hasTlsHeap() {
-  return heap_caps_get_free_size(kHeapCaps) >= kTlsFree &&
-      heap_caps_get_largest_free_block(kHeapCaps) >= kTlsLargest;
+HeapBlocks tlsHeap() {
+  multi_heap_info_t info{};
+  heap_caps_get_info(&info, kHeapCaps);
+  HeapBlocks heap{info.total_free_bytes, info.largest_free_block, 0};
+  if (kTlsBudget.admits(heap) || heap.free < kTlsBudget.minimumFree() || heap.largest < kTlsBudget.in) return heap;
+  // Account for separate allocations when IN and OUT cannot share the
+  // largest block. Most exchanges use the fast path above.
+  HeapBlocks blocks;
+  heap_caps_walk(kHeapCaps, [](walker_heap_into_t, walker_block_info_t block, void *context) {
+    if (!block.used) static_cast<HeapBlocks *>(context)->add(block.size);
+    return true;
+  }, &blocks);
+  heap.free = std::min(heap.free, blocks.free);
+  heap.largest = std::min(heap.largest, blocks.largest);
+  heap.second = blocks.second;
+  return heap;
 }
 
 void dropCandidateCache() {
@@ -418,8 +494,37 @@ void dropCandidateCache() {
   published.candidatesTruncated = false;
 }
 
-bool ensureTlsHeap() {
-  return tlsHeadroom(hasTlsHeap, dropCandidateCache);
+bool ensureTlsHeap(HeapBlocks &heap) {
+  return tlsHeadroom([&] { heap = tlsHeap(); return kTlsBudget.admits(heap); }, dropCandidateCache);
+}
+
+void noteHeapSkip(const HeapBlocks &heap) {
+  Serial.printf("[Website] TLS skipped: internal free=%u largest=%u second=%u\n",
+                unsigned(heap.free), unsigned(heap.largest), unsigned(heap.second));
+  Lock lock;
+  ++published.heapSkips;
+}
+
+void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
+  Lock lock;
+  auto &tls = published.tls;
+  tls.lastMbedTlsCode = code;
+  const int high = code < 0 ? -(-code & 0xff80) : 0;
+  const int low = code < 0 ? -(-code & 0x7f) : 0;
+  if (error == ESP_ERR_NO_MEM || socketError == ENOMEM || socketError == ENOBUFS ||
+      high == MBEDTLS_ERR_SSL_ALLOC_FAILED || high == MBEDTLS_ERR_X509_ALLOC_FAILED ||
+      high == MBEDTLS_ERR_PK_ALLOC_FAILED || high == MBEDTLS_ERR_ECP_ALLOC_FAILED ||
+      low == MBEDTLS_ERR_MPI_ALLOC_FAILED) {
+    ++tls.openAlloc;
+  } else if (flags || high == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ||
+             error == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED || error == ESP_ERR_MBEDTLS_CERT_PARTLY_OK) {
+    ++tls.openCertificate;
+  } else if (error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT || error == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT ||
+             high == MBEDTLS_ERR_SSL_TIMEOUT || socketError == ETIMEDOUT) {
+    ++tls.openTimeout;
+  } else {
+    ++tls.openConnect;
+  }
 }
 
 struct ResponseHeaders {
@@ -437,39 +542,59 @@ struct ResponseHeaders {
 
 int openPost(Http &http, const Credentials &config, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
-  if (!length || length > kSyncRequestMax || !ensureTlsHeap()) return 0;
+  if (!length || length > kSyncRequestMax) return 0;
   esp_http_client_config_t options{};
   options.url = config.endpoint;
   options.method = HTTP_METHOD_POST;
   options.timeout_ms = kIoTimeoutMs;
   options.disable_auto_redirect = true;
   options.crt_bundle_attach = esp_crt_bundle_attach;
-  options.buffer_size = 1024;
-  options.buffer_size_tx = 1024;
+  // esp_http_client streams requests and parses response headers across reads.
+  // The endpoint's Host header is bounded by Credentials::endpoint.
+  options.buffer_size = 512;
+  options.buffer_size_tx = 512;
   options.event_handler = ResponseHeaders::event;
   options.user_data = &responseHeaders;
   http.handle = esp_http_client_init(&options);
-  if (!http.handle) return 0;
+  if (!http.handle) { tlsRetry.retry(seconds()); return 0; }
   char authorization[sizeof(config.bearer) + 7];
   snprintf(authorization, sizeof(authorization), "Bearer %s", config.bearer);
   const bool headers = esp_http_client_set_header(http.handle, "Authorization", authorization) == ESP_OK &&
       esp_http_client_set_header(http.handle, "X-Gateway-Id", config.gateway) == ESP_OK &&
       esp_http_client_set_header(http.handle, "Content-Type", "application/json") == ESP_OK;
   gw::wipe(authorization, sizeof(authorization));
-  if (!headers) return 0;
-  if (!ensureTlsHeap()) {
-    Serial.printf("[Website] open skipped: internal free=%u largest=%u\n",
-                  unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_largest_free_block(kHeapCaps)));
+  if (!headers) { tlsRetry.retry(seconds()); return 0; }
+  HeapBlocks heap;
+  if (!ensureTlsHeap(heap)) {
+    noteHeapSkip(heap);
+    tlsRetry.retry(seconds());
     return 0;
   }
-  if (const esp_err_t err = esp_http_client_open(http.handle, int(length)); err != ESP_OK) {
+  http.lowWater.start();
+  if (!ensureTlsHeap(heap)) {
+    noteHeapSkip(heap);
+    tlsRetry.retry(seconds());
+    return 0;
+  }
+  http.attempted = true;
+  const esp_err_t err = esp_http_client_open(http.handle, int(length));
+  {
+    Lock lock;
+    published.tls.freeBefore = heap.free;
+    published.tls.largestBefore = heap.largest;
+  }
+  if (err != ESP_OK) {
     int tlsCode = 0, tlsFlags = 0;
-    esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
+    const int socketError = esp_http_client_get_errno(http.handle);
+    const esp_err_t detail = esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
+    noteOpenFailure(detail ? detail : err, tlsCode, tlsFlags, socketError);
+    tlsRetry.retry(seconds());
     Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
-                  esp_err_to_name(err), esp_http_client_get_errno(http.handle), unsigned(-tlsCode), unsigned(tlsFlags),
+                  esp_err_to_name(err), socketError, unsigned(-tlsCode), unsigned(tlsFlags),
                   unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
     return 0;
   }
+  tlsRetry.reset();
   for (size_t pos = 0; pos < length;) {
     if (esp_timer_get_time() >= deadline) return 0;
     const int n = esp_http_client_write(http.handle, body + pos, int(length - pos));
@@ -488,25 +613,25 @@ int readHttp(Http &http, int64_t deadline, char *out, size_t capacity) {
   return esp_http_client_read(http.handle, out, capacity);
 }
 
-int post(const Credentials &config, const char *body, size_t length, Buffer *response = nullptr,
-         size_t limit = 0, uint32_t *retryAfter = nullptr) {
+int post(const Credentials &config, const char *body, size_t length, size_t *responseSize = nullptr,
+         uint32_t *retryAfter = nullptr) {
   ResponseHeaders headers;
   Http http;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int64_t declared = 0;
   const int code = openPost(http, config, body, length, deadline, declared, headers);
   if (retryAfter) *retryAfter = headers.retryAfter;
-  if (!code || !response) return code;
+  if (!code || !responseSize) return code;
   // Status-only node holds remain node holds even if their error body is large.
   if (code == 403 || code == 404) return code;
-  if (declared > int64_t(limit)) return -1;
-  auto &chunk = scratch.io;
-  while (response->size < limit) {
-    const int n = readHttp(http, deadline, reinterpret_cast<char *>(chunk),
-                           std::min(sizeof(chunk), limit - response->size));
+  if (declared > int64_t(kIngestResponseMax)) return -1;
+  static_assert(sizeof(scratch.io) >= kIngestResponseMax);
+  auto *response = reinterpret_cast<char *>(scratch.io);
+  while (*responseSize < kIngestResponseMax) {
+    const int n = readHttp(http, deadline, response + *responseSize, kIngestResponseMax - *responseSize);
     if (n < 0) return 0;
     if (!n) return esp_http_client_is_complete_data_received(http.handle) ? code : 0;
-    if (!response->add(chunk, size_t(n), limit)) return -1;
+    *responseSize += size_t(n);
   }
   return esp_http_client_is_complete_data_received(http.handle) ? code : -1;
 }
@@ -555,41 +680,36 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool makeSync(const GatewayStatus &gateway, String &body) {
-  JsonDocument doc(&allocator);
-  doc["action"] = "sync";
-  doc["firmware"] = kVersion;
-  doc["network_id"] = gateway.network;
-  doc["region"] = static_cast<const char *>(gateway.region);
-  doc["frequency_khz"] = gateway.frequencyKhz;
-  static View diagnostics;  // Website task only.
-  view(diagnostics);
-  auto info = doc["diagnostics"].to<JsonObject>();
-  info["rejected_records"] = diagnostics.skippedRecords;
-  if (diagnostics.skippedRecords) {
-    info["last_rejected_event_id"] = diagnostics.lastRejectedEvent;
-    info["last_rejected_code"] = diagnostics.lastRejectedCode;
+bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer &overflow) {
+  auto &base = scratch.transfer;
+  body = base;
+  {
+    View diagnostics;
+    view(diagnostics);
+    GuardedJson allocator(reinterpret_cast<char *>(scratch.io), sizeof(scratch.io));
+    JsonDocument doc(&allocator);
+    doc["action"] = "sync";
+    doc["firmware"] = kVersion;
+    doc["network_id"] = gateway.network;
+    doc["region"] = static_cast<const char *>(gateway.region);
+    doc["frequency_khz"] = gateway.frequencyKhz;
+    auto info = doc["diagnostics"].to<JsonObject>();
+    info["rejected_records"] = diagnostics.skippedRecords;
+    if (diagnostics.skippedRecords) {
+      info["last_rejected_event_id"] = diagnostics.lastRejectedEvent;
+      info["last_rejected_code"] = diagnostics.lastRejectedCode;
+    }
+    info["quarantined_records"] = diagnostics.quarantinedRecords;
+    info["lost_records"] = diagnostics.lostRecords;
+    info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
+    length = measureJson(doc);
+    if (doc.overflowed() || length + 16 > sizeof(base) ||
+        serializeJson(doc, base, sizeof(base)) != length) return false;
   }
-  info["quarantined_records"] = diagnostics.quarantinedRecords;
-  info["lost_records"] = diagnostics.lostRecords;
-  info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
-  const size_t headerSize = measureJson(doc);
-  // Leave room for HTTP client setup before the last pre-handshake heap check.
-  constexpr size_t httpSetupReserve = 4096;
-  auto bodyBudget = [] {
-    const size_t free = heap_caps_get_free_size(kHeapCaps);
-    return free > kTlsFree + httpSetupReserve ? std::min<size_t>(kSyncRequestMax, free - kTlsFree - httpSetupReserve) : size_t(0);
-  };
-  size_t limit = bodyBudget();
-  if (limit < std::min(kSyncRequestMax, gateway.population * 208u + size_t(400))) {
-    dropCandidateCache();
-    limit = bodyBudget();
-  }
-  if (doc.overflowed() || limit < headerSize + 16 ||
-      !body.reserve(std::min(limit, gateway.population * 208u + size_t(400))) ||
-      serializeJson(doc, body) != headerSize) return false;
-  body.remove(body.length() - 1);
-  if (!body.concat(",\"nodes\":[")) return false;
+  constexpr char nodes[] = ",\"nodes\":[";
+  memcpy(body + --length, nodes, sizeof(nodes) - 1);
+  length += sizeof(nodes) - 1;
+  size_t capacity = sizeof(base);
 
   const uint64_t now = uint64_t(esp_timer_get_time());
   bool comma = false;
@@ -620,11 +740,27 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
         comma ? "," : "", unsigned(c.id), (unsigned long)std::min<uint64_t>(age, UINT32_MAX),
         std::round(c.rssi * 4) / 4, std::round(c.snr * 4) / 4, unsigned(c.statusFlags), fingerprint, counts);
     if (n <= 0 || size_t(n) >= sizeof(row)) return false;
-    if (body.length() + size_t(n) + 2 > limit) { start = pos; break; }
-    if (!body.concat(row, size_t(n))) return false;
+    const size_t needed = length + size_t(n) + 2;
+    if (needed > capacity && body == base) {
+      const size_t free = heap_caps_get_free_size(kHeapCaps);
+      const size_t fixed = kTlsBudget.minimumFree() + kHttpSetupReserve;
+      const size_t limit = free > fixed ? std::min(kSyncRequestMax, free - fixed) : 0;
+      if (limit >= needed && overflow.reserve(limit)) {
+        if (kTlsBudget.admits(tlsHeap())) {
+          body = reinterpret_cast<char *>(overflow.data.get());
+          capacity = overflow.capacity;
+          memcpy(body, base, length);
+        } else overflow = {};
+      }
+    }
+    if (needed > capacity) { start = pos; break; }
+    memcpy(body + length, row, size_t(n));
+    length += size_t(n);
     comma = true;
   }
-  return body.concat("]}");
+  memcpy(body + length, "]}", 2);
+  length += 2;
+  return true;
 }
 
 void syncedLocked(uint32_t requestRevision);
@@ -636,9 +772,14 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int code;
   {
-    String body;
-    if (!makeSync(gateway, body)) { setState("sync_error", false, "sync_request_capacity"); return false; }
-    code = openPost(http, config, body.c_str(), body.length(), deadline, declared, headers);
+    Buffer overflow;
+    char *body;
+    size_t length;
+    if (!makeSync(gateway, body, length, overflow)) {
+      setState("sync_error", false, "sync_request_capacity");
+      return false;
+    }
+    code = openPost(http, config, body, length, deadline, declared, headers);
   }
   if (code != 200) {
     httpError("sync", code);
@@ -663,27 +804,34 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
     // list, report candidates_unavailable and keep parsing the bindings.
     const auto dropCandidates = [&] { available = {}; unavailable = true; return true; };
     if (!bound && unavailable) return true;
-    JsonDocument doc(&allocator);
-    const auto nesting = DeserializationOption::NestingLimit(2);
-    if (unavailable && bound) available = {};
-    const auto error = deserializeJson(doc, row, length, nesting);
-    if (error == DeserializationError::NoMemory && bound && available.size) {
-      available = {};
-      unavailable = true;
-      if (deserializeJson(doc, row, length, nesting)) return false;
-    } else if (error) {
-      return bound ? false : dropCandidates();
-    }
     auto &card = scratch.card;
     card = {};
-    if (!readCard(doc.as<JsonObjectConst>(), bound, card)) return bound ? false : dropCandidates();
+    const auto decode = [&] {
+      // The parser owns only the occupied prefix of transfer during this call.
+      GuardedJson allocator(scratch.transfer + length, sizeof(scratch.transfer) - length);
+      JsonDocument doc(&allocator);
+      const auto error = deserializeJson(doc, row, length, DeserializationOption::NestingLimit(2));
+      if (error) return error;
+      return DeserializationError(readCard(doc.as<JsonObjectConst>(), bound, card)
+          ? DeserializationError::Ok : DeserializationError::InvalidInput);
+    };
+    if (unavailable && bound) available = {};
+    auto error = decode();
+    if (error == DeserializationError::NoMemory && bound) {
+      dropCandidates();
+      dropCandidateCache();
+      error = decode();
+    }
+    if (error) return bound ? false : dropCandidates();
     auto &packed = scratch.packed;
     const size_t size = encodeCard(card, packed, sizeof(packed));
     if (!size) return bound ? false : dropCandidates();
     if (!bound) {
       const size_t budget = std::min(kMaxCandidates * kPackedCardMax,
           std::max(available.size + size, available.capacity * 2));
-      if ((budget > available.capacity && heap_caps_get_free_size(kHeapCaps) < kTlsFree + budget) ||
+      // Leave additional space for mandatory binding parsing and file I/O.
+      constexpr size_t bindingWork = 4096;
+      if ((budget > available.capacity && heap_caps_get_free_size(kHeapCaps) < kHeapReserve + bindingWork + budget) ||
           !available.add(packed, size, kMaxCandidates * kPackedCardMax)) return dropCandidates();
       return true;
     }
@@ -692,6 +840,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
     return true;
   }, [&](const char *key, const char *value, size_t length) {
     if (!strcmp(key, "\"poll_interval_s\"")) {
+      GuardedJson allocator;
       JsonDocument doc(&allocator);
       sawPoll = !deserializeJson(doc, value, length) && doc.is<uint32_t>();
       if (sawPoll) poll = std::clamp<uint32_t>(doc.as<uint32_t>(), 5, 3600);
@@ -756,14 +905,6 @@ bool usableBinding(const GatewayStatus &gateway, uint16_t id, Card &card, Client
   return !pendingLocked(id, gateway.generationTag) && bindingLocked(gateway.generationTag, id, card);
 }
 
-struct Backoff {
-  uint64_t until = 0;
-  uint32_t delay = 0;
-  void retry(uint32_t minimum = 0) { delay = retrySeconds(delay); until = seconds() + std::max(delay, minimum); }
-  void reset() { until = 0; delay = 0; }
-  bool ready() const { return seconds() >= until; }
-};
-
 void syncedLocked(uint32_t requestRevision) {
   holds.synced();
   windowDirty = true;
@@ -782,10 +923,12 @@ struct IngestReply {
 
 IngestReply ingest(const Credentials &config, const char *body, size_t size, const fort::iot::Event &event) {
   IngestReply reply;
-  Buffer response;
-  reply.status = post(config, body, size, &response, kIngestResponseMax, &reply.retryAfter);
+  size_t response = 0;
+  reply.status = post(config, body, size, &response, &reply.retryAfter);
+  // The request has already been sent. Reuse its storage for JSON parsing.
+  GuardedJson allocator(scratch.transfer, sizeof(scratch.transfer));
   JsonDocument doc(&allocator);
-  if (singleJsonObject(response.data.get(), response.size) && !deserializeJson(doc, response.data.get(), response.size,
+  if (singleJsonObject(scratch.io, response) && !deserializeJson(doc, scratch.io, response,
                                         DeserializationOption::NestingLimit(4)) && doc.is<JsonObject>()) {
     const JsonString code = doc["error"].as<JsonString>();
     const JsonString receipt = doc["event_id"].as<JsonString>();
@@ -798,7 +941,7 @@ IngestReply ingest(const Credentials &config, const char *body, size_t size, con
 }
 
 bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
-  if (!retry.ready()) return false;
+  if (!retry.ready(seconds())) return false;
   static StoredRecord records[kWindow];  // Website task only.
   uint8_t count;
   {
@@ -860,7 +1003,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
           windowDirty = true;
           break;
         case Delivery::Retry:
-          retry.retry(reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+          retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
           node.state = "retrying";
           break;
       }
@@ -871,7 +1014,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
 }
 
 bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next, Backoff &retry) {
-  if (!gateway.population || !retry.ready()) return false;
+  if (!gateway.population || !retry.ready(seconds())) return false;
   for (uint16_t examined = 0; examined < gateway.population; ++examined) {
     const uint16_t pos = next++ % gateway.population;
     ClientState c;
@@ -903,7 +1046,7 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     if (reply.action == Delivery::Consume) forwarded(c.id);
     else {
       httpError("telemetry", reply.status);
-      if (reply.action == Delivery::Retry) retry.retry(reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+      if (reply.action == Delivery::Retry) retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
       if (reply.action == Delivery::HoldNode) {
         Lock lock;
         holds.holdNode(c.id);
@@ -925,17 +1068,20 @@ bool bind(const Credentials &config, BindingJob &job) {
     return false;
   }
   if (!job.file || job.error) { setState("online", true, job.error ? job.error : "bind_file_unavailable"); return false; }
-  JsonDocument doc(&allocator);
-  doc["action"] = "bind";
-  doc["lora_node_id"] = job.node;
-  doc["device_id"] = static_cast<const char *>(job.intent.device);
-  doc["lora_credential"] = static_cast<const char *>(job.file->csv);
   String body;
-  const size_t length = measureJson(doc);
-  const bool built = !doc.overflowed() && length <= kRequestMax && body.reserve(length) &&
-      serializeJson(doc, body) == length;
-  const auto encodedFile = doc["lora_credential"].as<JsonString>();
-  if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
+  bool built;
+  {
+    GuardedJson allocator(scratch.transfer, sizeof(scratch.transfer));
+    JsonDocument doc(&allocator);
+    doc["action"] = "bind";
+    doc["lora_node_id"] = job.node;
+    doc["device_id"] = static_cast<const char *>(job.intent.device);
+    doc["lora_credential"] = static_cast<const char *>(job.file->csv);
+    const size_t length = measureJson(doc);
+    built = !doc.overflowed() && length <= kRequestMax && body.reserve(length) && serializeJson(doc, body) == length;
+    const auto encodedFile = doc["lora_credential"].as<JsonString>();
+    if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
+  }
   if (!built) {
     if (body.length()) gw::wipe(body.begin(), body.length());
     setState("online", true, "bind_request_capacity");
@@ -955,7 +1101,7 @@ void task(void *) {
   uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
-  uint64_t nextSync = 0, retryWifi = 0, lastHeapNotice = 0, nextBindAt = 0;
+  uint64_t nextSync = 0, retryWifi = 0, nextBindAt = 0;
   Backoff syncRetry, durableRetry;
   uint32_t wifiDelay = 0;
   bool wasConnected = false;
@@ -971,7 +1117,7 @@ void task(void *) {
       Lock lock;
       if (configSeen != configRevision) {
         configSeen = configRevision; remote = credentials;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
       }
       if (wifiSeen != wifiRevision) {
         wifiSeen = wifiRevision; sta = wifi; stationChanged = true;
@@ -1000,6 +1146,7 @@ void task(void *) {
       wifiDelay = 0; retryWifi = seconds() + 2;
       nextSync = 0;
       syncRetry.reset();
+      tlsRetry.reset();
     }
     wasConnected = staUp;
     const bool timeSet = utc() != 0;
@@ -1017,32 +1164,28 @@ void task(void *) {
     if (networkSeen != gateway.generationTag) {
       networkSeen = gateway.generationTag; nextSync = 0; syncRetry.reset();
     }
-    if (!ensureTlsHeap()) {
-      if (!lastHeapNotice || seconds() >= lastHeapNotice + 30) {
-        lastHeapNotice = seconds();
-        Serial.printf("[Website] cycle skipped: internal free=%u largest=%u\n",
-                      unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_largest_free_block(kHeapCaps)));
-        Lock lock;
-        ++published.heapSkips;
-      }
-      setState("heap_wait", running, "website_low_heap");
-      continue;
-    }
     if (refreshSeen != currentRevision) {
       refreshSeen = currentRevision; nextSync = 0; syncRetry.reset();
       nextBindAt = 0;
     }
-    if (pending) continue;
+    if (pending || !tlsRetry.ready(seconds())) continue;
+    HeapBlocks heap;
+    if (!ensureTlsHeap(heap)) {
+      noteHeapSkip(heap);
+      tlsRetry.retry(seconds());
+      setState("heap_wait", running, "website_low_heap");
+      continue;
+    }
     if (problem) {
       Lock lock;
       cacheFailed = false;
-      syncRetry.retry();
+      syncRetry.retry(seconds());
     }
-    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready()) {
+    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds())) {
       if (sync(remote, gateway, currentRevision, poll)) {
         nextSync = seconds() + poll;
         syncRetry.reset();
-      } else syncRetry.retry();
+      } else syncRetry.retry(seconds());
       continue;
     }
     if (!running || syncRevision != currentRevision) continue;
@@ -1071,6 +1214,21 @@ void task(void *) {
   }
 }
 }  // namespace
+
+void HeapLowWater::start() {
+  if (active_ || heapMonitor.test_and_set(std::memory_order_acquire)) return;
+  active_ = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+  if (!active_) heapMonitor.clear(std::memory_order_release);
+}
+
+uint32_t HeapLowWater::finish() {
+  if (!active_) return kHeapUnmeasured;
+  const uint32_t minimum = heap_caps_get_minimum_free_size(kHeapCaps);
+  heap_caps_monitor_local_minimum_free_size_stop();
+  active_ = false;
+  heapMonitor.clear(std::memory_order_release);
+  return minimum;
+}
 
 bool valid(const Credentials &c) {
   constexpr char prefix[] = "https://", path[] = "/api/iot-gateway";

@@ -631,14 +631,15 @@ const char *createNetworkJob(const PairingJob &job, StorageStatus &s) {
     PairingRandom random;
     const uint64_t start = nowUs();
     s.pairingHeapBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const bool measuring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+    website::HeapLowWater heap;
+    heap.start();
     const char *error = random.seed() ?
         generateGateway(job.settings, mbedtls_ctr_drbg_random, &random.ctx, *bundle) : "pairing_entropy_failed";
     if (!error) error = validateGatewayBundle(*bundle);
     if (!error) error = checkBundle(*bundle);
     s.pairingStackMin = uxTaskGetStackHighWaterMark(nullptr);
-    s.pairingHeapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (measuring) heap_caps_monitor_local_minimum_free_size_stop();
+    const uint32_t minimum = heap.finish();
+    s.pairingHeapMin = minimum == website::kHeapUnmeasured ? 0 : minimum;
     s.pairingKeygenMs = uint32_t((nowUs() - start + 999) / 1000);
     if (error) return error;
   }

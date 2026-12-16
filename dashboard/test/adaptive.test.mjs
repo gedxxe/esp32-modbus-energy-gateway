@@ -16,6 +16,11 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     lastRejectedEvent: "test_durable_event", lastRejectedCode: "EVENT_CONFLICT",
     quarantinedRecords: 3, lostRecords: 1, candidatesTruncated: true,
     pinnedSequence: 21, pinnedNode: 2, pinnedReason: "record_profile_mismatch",
+    tls: {
+      freeBeforeBytes: 71424, largestBeforeBytes: 25088, exchangeMinBytes: 17024,
+      openAllocFailures: 1, openConnectFailures: 2, openCertificateFailures: 0,
+      openTimeoutFailures: 3, lastMbedTlsCode: -0x6800,
+    },
   };
   status.clients[0].website = {
     displayName: "Test feeder", location: "Test bench", deviceId: "dev_source",
@@ -65,7 +70,11 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     assert.match(root.textContent, /Rejected records2 · test_durable_event · EVENT_CONFLICT/);
     assert.match(root.textContent, /Quarantined records3Lost records1/);
     assert.match(root.textContent, /Record blocking outbox release#21 \/ node 2\s*\/ record_profile_mismatch/);
-    assert.match(root.textContent, /Showing the 16 newest candidates/);
+    assert.match(root.textContent, /Showing the first 16 candidates/);
+    const tlsDetails = [...root.querySelectorAll("details")]
+      .find((details) => details.querySelector("summary")?.textContent === "Local TLS diagnostics");
+    assert.deepEqual([...tlsDetails.querySelectorAll("dd")].map((value) => value.textContent),
+      ["71424 bytes", "25088 bytes", "17024 bytes", "1", "2", "0", "3", "-0x6800"]);
     const bearer = "A".repeat(43); // Public synthetic test value.
     const uploaded = { schema: 1, endpoint: "https://example.test/api/iot-gateway", gateway_id: "gw_test", bearer };
     const file = root.querySelector('input[type="file"]');
