@@ -112,7 +112,8 @@ struct ClientState {
   bool hasTelemetry = false, hasCheckpoint = false, hasGas = false, hasStatus = false;
   // Last STATION_STATUS heartbeat: lora_app::StatusFlag bits and station profile.
   uint8_t statusFlags = 0, statusProfile = 0;
-  uint32_t statusKey = 0, statusSequence = 0, statuses = 0;
+  uint32_t statusKey = 0, statusSequence = 0, statuses = 0, deviceFingerprint = 0;
+  bool reportsFingerprint = false;
   uint64_t statusUs = 0;
   TelemetryValue live{};
   CheckpointValue checkpoint{};
@@ -169,7 +170,8 @@ class StationSink {
     }
     c->lastKind = r.kind;
     if (r.kind == fort::lora_app::POWER_TELEMETRY) return telemetry(*c, r);
-    if (r.kind == fort::lora_app::STATION_STATUS) return status(*c, r);
+    if (r.kind == fort::lora_app::STATION_STATUS)
+      return status(*c, r, p.size == fort::lora_app::detail::STATUS_BYTES);
     return durable(*c, r, p);
   }
 
@@ -231,12 +233,16 @@ class StationSink {
     return result;
   }
 
-  SinkResult status(ClientState &c, const fort::lora_app::Record &r) {
+  SinkResult status(ClientState &c, const fort::lora_app::Record &r, bool hasFingerprint) {
     ++c.statuses;
     const bool repeat = c.hasStatus && c.statusKey == r.key && c.statusSequence == r.sequence;
-    c.hasStatus = true; c.statusFlags = r.index; c.statusProfile = r.profile;
-    c.statusKey = r.key; c.statusSequence = r.sequence; c.statusUs = nowUs_;
     if (repeat) { ++c.duplicates; return ack(c, SinkReason::STATUS_REPEAT, SinkResult::DUPLICATE); }
+    if (c.hasStatus && c.statusKey == r.key && int32_t(r.sequence - c.statusSequence) < 0)
+      return ack(c, SinkReason::STATUS_NEW, SinkResult::ACCEPTED);
+    c.hasStatus = true; c.statusFlags = r.index; c.statusProfile = r.profile;
+    c.reportsFingerprint = hasFingerprint;
+    c.deviceFingerprint = r.deviceFingerprint;
+    c.statusKey = r.key; c.statusSequence = r.sequence; c.statusUs = nowUs_;
     return ack(c, SinkReason::STATUS_NEW, SinkResult::ACCEPTED);
   }
 

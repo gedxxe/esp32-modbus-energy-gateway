@@ -44,7 +44,8 @@ void profileFields(JsonObject o, uint8_t profile) {
   }
 }
 
-void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c, uint64_t nowUs) {
+void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c, uint64_t nowUs,
+                uint32_t generation) {
   o["position"] = position;
   o["id"] = c.id;
   o["contact"] = c.contact;
@@ -56,6 +57,22 @@ void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c,
   if (c.offers) o["dataAgeMs"] = ageMs(nowUs, c.dataUs);
   o["lastKind"] = kindName(c.lastKind);
   o["lastReason"] = adaptive::sinkReasonName(c.lastReason);
+  adaptive::website::NodeView website;
+  adaptive::website::nodeView(generation, c, website);
+  JsonObject web = o["website"].to<JsonObject>();
+  if (website.card.node) {
+    web["displayName"] = website.card.name;
+    web["location"] = website.card.location;
+    web["deviceId"] = website.card.identity.device;
+  }
+  web["fingerprint"] = website.fingerprint;
+  web["forwarding"] = website.forwarding;
+  if (website.lastForward) web["lastForward"] = website.lastForward;
+  if (c.reportsFingerprint) {
+    char hex[9];
+    adaptive::website::fingerprintText(c.deviceFingerprint, hex);
+    web["reportedFingerprint"] = hex;
+  }
   JsonObject n = o["counts"].to<JsonObject>();
   n["offers"] = c.offers; n["acknowledged"] = c.acknowledged; n["refused"] = c.refused;
   n["durableStored"] = c.durableStored; n["duplicates"] = c.duplicates; n["conflicts"] = c.conflicts;
@@ -111,7 +128,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   JsonDocument d;
   d["stack"] = "adaptive";
   d["board"] = board::name;
-  d["firmware"] = "0.4.0-adaptive.1";
+  d["firmware"] = adaptive::website::kVersion;
   d["adaptiveLoRa"] = adaptive_lora::kFirmwareVersion;
   d["upstreamCommit"] = adaptive::upstreamCommit();
   d["clientCommit"] = adaptive::clientCommit();
@@ -127,6 +144,22 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   d["accessConfigured"] = accessStored;  // false: open AP, first setup
   d["uptimeMs"] = now / 1000;
   d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
+  adaptive::website::View site;
+  adaptive::website::view(site);
+  JsonObject web = d["website"].to<JsonObject>();
+  web["credentialsConfigured"] = site.credentialsConfigured;
+  web["wifiConfigured"] = site.wifiConfigured;
+  web["staConnected"] = site.staConnected;
+  web["clockReady"] = site.clockReady;
+  web["online"] = site.online;
+  web["lastSync"] = site.lastSync;
+  web["lastForward"] = site.lastForward;
+  web["state"] = site.state;
+  web["lastError"] = site.error;
+  web["heapSkips"] = site.heapSkips;
+  web["parkedSequence"] = site.parkedSequence;
+  web["settingsPending"] = site.settingsPending;
+  web["settingsResult"] = site.settingsResult;
   JsonObject c = d["config"].to<JsonObject>();
   c["configured"] = s.configured; c["profileBound"] = s.profileBound; c["network"] = s.network;
   c["gateway"] = s.gateway; c["population"] = s.population;
@@ -207,7 +240,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   for (uint16_t i = 0; i < s.population && i < adaptive::kRegistryLimit; ++i) {
     if (!adaptive::client(i, client)) break;
     JsonDocument one;
-    clientJson(one.to<JsonObject>(), i, client, now);
+    clientJson(one.to<JsonObject>(), i, client, now, s.generationTag);
     if (sendDoc(req, one, i != 0) != ESP_OK) return ESP_FAIL;
   }
   if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
@@ -260,6 +293,23 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
 }
 
 void restartLater(void *) { esp_restart(); }
+
+esp_err_t websiteCandidates(httpd_req_t *req) {
+  if (!authorized(req)) return ESP_OK;
+  streamHeaders(req);
+  if (sendRaw(req, "{\"candidates\":[") != ESP_OK) return ESP_FAIL;
+  for (unsigned i = 0;; ++i) {
+    adaptive::website::Card c;
+    if (!adaptive::website::candidate(i, c)) break;
+    JsonDocument d;
+    d["device_id"] = c.identity.device; d["plant"] = c.plant;
+    d["meter_id"] = c.identity.meter; d["meter_profile"] = c.identity.profile;
+    d["display_name"] = c.name; d["location"] = c.location;
+    if (sendDoc(req, d, i != 0) != ESP_OK) return ESP_FAIL;
+  }
+  if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
 
 esp_err_t adaptivePairing(httpd_req_t *req) {
   using namespace adaptive_lora;
@@ -331,8 +381,13 @@ esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonD
     return text(req, 400, "Client label must fit in 24 bytes on one line");
   if (!d["generation"].is<uint32_t>() || !d["position"].is<uint16_t>())
     return text(req, 400, "Client position required");
+  const char *device = d["device_id"] | "";
+  if ((device[0] || action == adaptive::PairingAction::BIND) &&
+      (!fort::iot::identifier(device) || !adaptive::website::candidateAvailable(device) ||
+       d["position"].as<uint16_t>() > adaptive::website::kLastNode - 2))
+    return text(req, 400, "Select an available website card and a node ID from 2 to 128");
   std::unique_ptr<adaptive::PairingReply> reply(
-      adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>()));
+      adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>(), device));
   if (!reply) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   if (reply->error) return text(req, 400, reply->error);
   if (action == adaptive::PairingAction::DOWNLOAD) {
@@ -348,6 +403,16 @@ esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonD
   JsonDocument result;
   result["position"] = reply->position;
   return json(req, result);
+}
+
+template <size_t N>
+bool readSetting(JsonVariant value, char (&out)[N], bool secret = false) {
+  const auto s = value.as<JsonString>();
+  if (s.isNull()) return false;
+  const bool ok = s.size() < N && strlen(s.c_str()) == s.size();
+  if (ok) memcpy(out, s.c_str(), s.size() + 1);
+  if (secret) wipe(const_cast<char *>(s.c_str()), s.size());
+  return ok;
 }
 
 esp_err_t adaptiveCommand(httpd_req_t *req) {
@@ -401,14 +466,40 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     return pairingCommand(req, adaptive::PairingAction::ADD, d);
   } else if (!strcmp(kind, "unassign_client")) {
     return pairingCommand(req, adaptive::PairingAction::UNASSIGN, d);
+  } else if (!strcmp(kind, "bind_client")) {
+    return pairingCommand(req, adaptive::PairingAction::BIND, d);
   } else if (!strcmp(kind, "download_client")) {
     return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
+  } else if (!strcmp(kind, "website_credentials") || !strcmp(kind, "website_wifi") ||
+             !strcmp(kind, "website_sync")) {
+    bool saved = true;
+    if (!strcmp(kind, "website_credentials")) {
+      adaptive::website::Credentials s;
+      adaptive::SecretGuard guard{&s, sizeof(s)};
+      const bool bearer = readSetting(d["bearer"], s.bearer, true);
+      if (!bearer || d.size() != 5 || !d["schema"].is<unsigned>() || d["schema"].as<unsigned>() != 1 ||
+          !readSetting(d["endpoint"], s.endpoint) || !readSetting(d["gateway_id"], s.gateway) ||
+          !adaptive::website::valid(s)) return text(req, 400, "Invalid gateway credentials file");
+      saved = adaptive::website::save(s);
+    } else if (!strcmp(kind, "website_wifi")) {
+      adaptive::website::WifiSettings s;
+      adaptive::SecretGuard guard{&s, sizeof(s)};
+      const bool password = readSetting(d["password"], s.password, true);
+      if (!password || !readSetting(d["ssid"], s.ssid) || !adaptive::website::valid(s))
+        return text(req, 400, "Invalid station Wi-Fi settings");
+      saved = adaptive::website::save(s);
+    } else adaptive::website::refresh();
+    if (!saved) return text(req, 503, "Website settings queue busy");
+    JsonDocument r;
+    r["queued"] = true;
+    return json(req, r, 202);
   } else if (!strcmp(kind, "access")) {
     id = adaptive::saveAccess(d["password"] | "", d["code"] | "", error);
   } else if (!strcmp(kind, "waive_airtime")) {
     if (strcmp(d["attestation"] | "", "SILENT_ONE_WINDOW")) return text(req, 400, "Attestation required");
     id = adaptive::waiveAirtime(error);
   } else if (!strcmp(kind, "consume")) {
+    if (adaptive::website::ownsOutbox()) return text(req, 400, "The website manages durable record release");
     id = adaptive::consume(d["upTo"] | 0u, error);
   } else if (!strcmp(kind, "reboot")) {
     logEvent("Operator reboot requested from the dashboard");

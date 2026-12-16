@@ -2,19 +2,19 @@
 
 Firmware gateway untuk **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, SX1262 onboard, 902–928 MHz) yang menerima data power meter dan flow meter gas dari [firmware Client Energy Station](https://github.com/gedxxe/esp32-modbus-energy) yang berjalan di board Heltec yang sama.
 
-Gateway menyediakan **access point Wi-Fi dan dashboard lokal**. Gateway **tidak** terhubung sebagai Wi-Fi station, tidak mengunggah ke database dan tidak mengirim ke website Midea; record yang diterima disimpan di outbox durable lokal dan diekspor dari dashboard sebagai CSV.
+Gateway menyediakan dashboard lokal melalui **access point Wi-Fi**. Pada LoraExperimental v0.2.0, build Adaptive dapat bergabung ke Wi-Fi pabrik sebagai station dan mengirim record Client yang terhubung dengan kartu di situs web Midea. Outbox durable dan unduhan CSV tetap tersedia saat offline.
 
 ## Dua stack radio, satu pemilik per image
 
 | Environment build | Protokol radio | Status |
 | --- | --- | --- |
 | `heltec_v3` (default) | Energy Station wire v1 (HMAC, POLL/TELEMETRY, checkpoint) | Perilaku gateway sebelumnya, dipindah dari ESP32-C3 ke Heltec V3.4 |
-| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, scheduler **FRESHNESS** | Branch eksperimen `LoraExperimentalv0.1.0`, cocok dengan Client `LoraExperimentalv0.1.0` |
+| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, scheduler **FRESHNESS** | LoraExperimental v0.2.0, cocok dengan Client v0.2.0 |
 | `heltec_v3_adaptive_rotation` | Stack wire v7 yang sama, scheduler **ROTATION** | Build kontrol untuk perbandingan scheduler |
 
 Gateway Adaptive mengautentikasi seluruh pertukaran Beacon/Request/Grant/DATA/ACK (AES-CCM, tanda tangan P-256, kredensial AL08 terikat profil), mendukung satu Client (point-to-point) atau hingga 128 Client terdaftar (point-to-multipoint), men-decode record aplikasi Client 17/25/29/32 byte dengan codec Client itu sendiri, dan hanya meng-ACK checkpoint daya atau record gas per jam setelah record ditulis dan dibaca ulang dari flash. Dashboard menampilkan Client yang terhubung, data yang diterima beserta waktu capture Client (WIB) dan umur penerimaan di gateway, serta gauge flow meter dengan geometri yang sama dengan firmware Client.
 
-[Catatan engineering Adaptive](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md)
+[Catatan engineering Adaptive v0.2.0](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md)
 
 ## Build dan uji
 
@@ -44,11 +44,13 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 
 Untuk memasangkan Client lain nanti, pilih **Tambah Client** lagi. Cara menjalankan flasher lokal dan opsi CSV lanjutan ada di [panduan commissioning](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing).
 
+Untuk mengaktifkan pengiriman ke situs web, buka **Situs web**, unggah `gateway_credentials.json` dari kartu Gateway, masukkan pengaturan Wi-Fi pabrik, lalu tunggu sinkronisasi pertama. Di **Provisioning**, pilih kartu yang tersedia saat menambah Client, atau hubungkan kartu ke Client yang sudah dipasangkan setelah koneksi kembali.
+
 ## Batasan penting
 
 - Satu kanal LoRa half-duplex bersama. Scheduler mengoordinasikan Client yang terdengar, tetapi itu bukan bukti kapasitas fisik; performa RF multi-Client belum diukur.
 - Record durable baru di-ACK pada giliran berikutnya (ditolak sampai terverifikasi, lalu DUPLICATE). Percobaan pertama memang dilaporkan ke Client sebagai MISSING.
-- Outbox menampung 2048 record durable. Record yang belum diekspor tidak ditimpa; record durable baru ditolak sampai Anda mengekspor, dan Client tetap menyimpannya.
+- Outbox menampung 2048 record durable. Jika penuh, record baru tetap tersimpan di Client. Bila kredensial situs web sudah terpasang, slot dilepas setelah pengiriman dikonfirmasi. Untuk Gateway khusus offline, slot dapat dilepas setelah ekspor CSV.
 - Default 915 MHz adalah setelan software, **bukan** izin memancar di lokasi instalasi.
 - Build firmware dan simulasi host hanya bukti software. Lihat [catatan engineering](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) untuk prosedur commissioning di bench.
 

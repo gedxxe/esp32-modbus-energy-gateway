@@ -23,6 +23,7 @@
 #include <new>
 #include <optional>
 #include "adaptive/pairing_assignments.h"
+#include "adaptive/website.h"
 #include "core/access_settings.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
@@ -299,6 +300,7 @@ struct PairingJob {
   uint32_t generation = 0;
   uint64_t deadline = 0;
   char label[PairingAssignments::kLabel]{};
+  char websiteDevice[65]{};
 };
 struct StorageJob {
   JobType type = JobType::WRITE;
@@ -568,6 +570,7 @@ const char *createNetworkJob(const PairingJob &job, StorageStatus &s) {
   if (const char *error = stageEnrollment(*bundle)) return error;
   if (const char *error = saveBundle(*bundle)) return error;
   markRebootRequired();
+  website::refresh();
   return nullptr;
 }
 
@@ -593,35 +596,59 @@ const char *pairingJob(const PairingJob &job, PairingReply &reply) {
   }
   if (job.generation != table->generationTag()) return "pairing_network_changed";
   uint16_t pos = job.position;
+  const uint16_t node = uint16_t(kWizardGateway + 1 + pos);
+  reply.position = pos;
   if (job.action == PairingAction::ADD) {
     // A retry after a lost HTTP reply must not consume another position.
     // A second operator with stale inventory has to refresh before adding.
     if (pos >= table->capacity()) return "pairing_capacity_full";
     if (table->assigned(pos)) {
-      reply.position = pos;
-      return strcmp(table->label(pos), job.label) ? "pairing_position_changed" : nullptr;
+      if (strcmp(table->label(pos), job.label)) return "pairing_position_changed";
+    } else {
+      if (pos != table->nextFree()) return "pairing_position_changed";
+      table->add(job.label);
+      if (const char *error = saveAssignments(*table)) return error;
+      website::refresh();
     }
-    if (pos != table->nextFree()) return "pairing_position_changed";
-    table->add(job.label);
-  } else if (pos >= table->capacity() || !table->assigned(pos)) {
+  } else if (pos >= table->capacity() || (!table->assigned(pos) && job.action != PairingAction::UNASSIGN)) {
     return "pairing_position_unassigned";
   }
-  if (job.action == PairingAction::UNASSIGN) table->unassign(pos);
-  if (job.action == PairingAction::DOWNLOAD) {
+  if (job.action == PairingAction::UNASSIGN) {
+    if (table->assigned(pos)) {
+      table->unassign(pos);
+      if (const char *error = saveAssignments(*table)) return error;
+    }
+    if (node <= website::kLastNode && !website::unassign(node, job.generation))
+      return "website_unbind_intent_write_failed";
+    website::refresh();
+  }
+  if ((job.action == PairingAction::ADD && job.websiteDevice[0]) || job.action == PairingAction::BIND) {
+    if (!website::saveIntent(node, job.generation, job.websiteDevice)) return "website_bind_intent_write_failed";
+  }
+  if (job.action == PairingAction::DOWNLOAD || job.action == PairingAction::WEBSITE_FILE) {
     PairingRandom random;
     if (!random.seed()) return "pairing_entropy_failed";
     if (const char *error = clientCsv(*bundle, pos, mbedtls_ctr_drbg_random, &random.ctx, reply.csv, reply.csvSize))
       return error;
+    if (job.action == PairingAction::WEBSITE_FILE) return nullptr;
     const time_t utc = time(nullptr);
     table->downloaded(pos, utc >= 1704067200 && uint64_t(utc) <= UINT32_MAX ? uint32_t(utc) : 0,
                       uint32_t(nowUs() / 1000000), bootCounter);
   }
-  reply.position = pos;
-  return saveAssignments(*table);
+  return job.action == PairingAction::DOWNLOAD ? saveAssignments(*table) : nullptr;
+}
+
+const char *websiteFile(uint16_t node, uint32_t generation, PairingReply &reply) {
+  PairingJob job;
+  job.action = PairingAction::WEBSITE_FILE;
+  job.position = node - (kWizardGateway + 1);
+  job.generation = generation;
+  return pairingJob(job, reply);
 }
 
 void storageTask(void *) {
   StorageStatus s;
+  website::storageInit();
   static FsOutboxFile file;
   s.mounted = LittleFS.begin(false, "/littlefs", 4, "archives");
   if (!s.mounted) {
@@ -639,7 +666,7 @@ void storageTask(void *) {
   publishStorage(s);
   for (;;) {
     StorageJob job;
-    if (xQueueReceive(storageQ, &job, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (xQueueReceive(storageQ, &job, pdMS_TO_TICKS(200)) == pdTRUE) {
       switch (job.type) {
         case JobType::WRITE: {
           const uint64_t t0 = nowUs();
@@ -703,6 +730,10 @@ void storageTask(void *) {
           break;
         }
         case JobType::CONSUME: {
+          if (website::ownsOutbox()) {
+            setResult(job.id, false, "website_manages_outbox");
+            break;
+          }
           const bool ok = outbox.consume(job.value);
           setResult(job.id, ok, ok ? "Exported records released for reuse" : "consume_failed_or_beyond_last");
           break;
@@ -721,6 +752,7 @@ void storageTask(void *) {
         }
       }
     }
+    website::storageTick(outbox, websiteFile);
     publishStorage(s);
   }
 }
@@ -1039,7 +1071,7 @@ bool start() {
   completionQ = xQueueCreate(8, sizeof(Completion));
   pageQ = xQueueCreate(1, sizeof(RecordPage));
   pairingQ = xQueueCreate(1, sizeof(PairingReply *));
-  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
+  if (!website::init() || !logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
       !storageQ || !completionQ || !pageQ || !pairingQ)
     return false;
   if (bootMagic != 0x4757424Fu || esp_reset_reason() == ESP_RST_POWERON) { bootMagic = 0x4757424Fu; bootCounter = 0; }
@@ -1063,6 +1095,7 @@ bool start() {
   if (xTaskCreatePinnedToCore(radioTask, "alora-radio", RADIO_STACK, nullptr, RADIO_PRIORITY, nullptr, 1) != pdPASS)
     return false;
   started.store(true);
+  if (!website::start()) Serial.println("[Website] task allocation failed");
   return true;
 }
 
@@ -1173,7 +1206,8 @@ uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const ch
   return queuePairing(JobType::CREATE, std::move(request), error);
 }
 
-PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation) {
+PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation,
+                             const char *websiteDevice) {
   // The single HTTP task issues at most one request at a time. Discard any
   // timed-out reply, including secrets, instead of serving it to a later request.
   if (!pairingQ) return nullptr;
@@ -1191,6 +1225,7 @@ PairingReply *pairingRequest(PairingAction action, uint16_t position, const char
     request->generation = generation;
     request->deadline = deadline;
     if (label) snprintf(request->label, sizeof(request->label), "%s", label);
+    if (websiteDevice) snprintf(request->websiteDevice, sizeof(request->websiteDevice), "%s", websiteDevice);
   }
   const char *error;
   const uint32_t id = queuePairing(JobType::PAIRING, std::move(request), error);
@@ -1220,7 +1255,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "fc6ebff8c6e4ef5e88407ef1d10fc00b9709a216"; }
+const char *clientCommit() { return "c8b590e1a16ea9d37152082a94a20bb943a113ab"; }
 
 } // namespace adaptive
 } // namespace gw

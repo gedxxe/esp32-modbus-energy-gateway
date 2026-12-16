@@ -5,6 +5,7 @@ import { MideaBrand } from "./MideaBrand.jsx";
 import { PowerMeters } from "./PowerMeters.jsx";
 import { PairingWizard } from "./PairingWizard.jsx";
 import { AccessForm } from "./AccessForm.jsx";
+import { WebsitePanel, websiteWords } from "./Website.jsx";
 
 // Adaptive-LoRa wire v7 Gateway console (heltec_v3_adaptive builds).
 // Every value comes from /api/status or /api/records of this gateway. Capture
@@ -35,6 +36,7 @@ const words = {
     resets: "Reset reason / boots since power-on",
     outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
     provisioning: "Provisioning",
+    website: "Website",
     freePosition: "Free (not paired)",
     advancedProvisioning: "Advanced · paste Gateway CSV",
     diagnostics: "Diagnostics",
@@ -135,6 +137,7 @@ const words = {
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
     outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
     provisioning: "Provisioning",
+    website: "Situs web",
     freePosition: "Kosong (belum dipasangkan)",
     advancedProvisioning: "Lanjutan · tempel CSV Gateway",
     diagnostics: "Diagnostik",
@@ -412,6 +415,7 @@ function recordsCsv(records) {
 
 export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError }) {
   const w = words[lang] || words.en;
+  const siteWords = websiteWords(lang);
   const [page, setPage] = useState("overview");
   const [records, setRecords] = useState([]);
   const [recordInfo, setRecordInfo] = useState(null);
@@ -482,6 +486,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
     ["data", "archive"],
     ["power", "diag"],
     ["flow", "signal"],
+    ["website", "signal"],
     ["provisioning", "radio"],
     ["diagnostics", "diag"],
   ];
@@ -606,10 +611,10 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                   <Stat key={label} label={label} value={value} suffix={suffix} detail={detail} />
                 ))}
               </div>
-              <ClientTable clients={clients} population={population} positions={positions} w={w} compact />
+              <ClientTable clients={clients} population={population} positions={positions} w={w} siteWords={siteWords} compact />
             </>
           )}
-          {page === "clients" && <ClientTable clients={clients} population={population} positions={positions} w={w} />}
+          {page === "clients" && <ClientTable clients={clients} population={population} positions={positions} w={w} siteWords={siteWords} />}
           {page === "data" && (
             <section className="panel">
               <div className="actions">
@@ -619,15 +624,15 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                 <button className="secondary" disabled={!records.length} onClick={() => download(recordsCsv(records), "gateway-records.csv", "text/csv")}>
                   {w.exportCsv}
                 </button>
-                <button
+                {!view.website?.credentialsConfigured && <button
                   className="secondary"
                   disabled={busy || !records.length}
                   onClick={() => command({ type: "consume", upTo: records[records.length - 1].sequence }, w.release)}
                 >
                   {w.release}
-                </button>
+                </button>}
               </div>
-              <p className="muted small">{w.releaseHelp}</p>
+              <p className="muted small">{view.website?.credentialsConfigured ? siteWords.websiteRelease : w.releaseHelp}</p>
               {!records.length ? (
                 <Empty text={w.noData} detail={`${w.storage}: ${view.storage?.online ? "online" : view.storage?.error || "offline"}`} />
               ) : (
@@ -673,6 +678,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
             ) : (
               <Empty text={w.noGas} detail="" />
             ))}
+          {page === "website" && <WebsitePanel website={view.website} token={token} lang={lang} onError={onError} />}
           {page === "provisioning" && (
             <>
             <PairingWizard token={token} lang={lang} view={view} inventory={inventory}
@@ -716,7 +722,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                   {view.adaptiveLoRa} · {String(view.upstreamCommit).slice(0, 7)}
                 </dd>
                 <dt>Client contract</dt>
-                <dd className="mono">LoraExperimentalv0.1.0 · {String(view.clientCommit).slice(0, 7)}</dd>
+                <dd className="mono">LoraExperimental v0.2.0 · {String(view.clientCommit).slice(0, 7)}</dd>
                 <dt>Credential generation</dt>
                 <dd className="mono">{view.config?.generation || "—"}</dd>
                 <dt>PHY</dt>
@@ -743,7 +749,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
   );
 }
 
-function ClientTable({ clients, population, positions, w, compact = false }) {
+function ClientTable({ clients, population, positions, w, siteWords, compact = false }) {
   if (!clients.length) return <Empty text={w.noCredentials} detail="" />;
   return (
     <section className="panel">
@@ -753,6 +759,8 @@ function ClientTable({ clients, population, positions, w, compact = false }) {
             <tr>
               <th>{w.client}</th>
               <th>{w.status}</th>
+              {!compact && <th>{siteWords.fingerprint}</th>}
+              {!compact && <th>{siteWords.forwarding}</th>}
               <th>{w.lastContact}</th>
               <th>{w.signal}</th>
               {!compact && <th>{w.sf}</th>}
@@ -767,10 +775,19 @@ function ClientTable({ clients, population, positions, w, compact = false }) {
                 <tr key={c.id} className={"client-" + state}>
                   <td>
                     <b>#{c.id}</b> <small className="muted">pos {c.position}</small>
+                    {(c.website?.displayName || positions?.[c.position]?.label) &&
+                      <div>{c.website?.displayName || positions[c.position].label}</div>}
+                    {c.website?.location && <div className="muted small">{c.website.location}</div>}
+                    {c.website?.deviceId && <div className="mono small">{c.website.deviceId}</div>}
                   </td>
                   <td>
                     <span className={"pill " + state}>{w[state]}</span>
                   </td>
+                  {!compact && <td>
+                    {siteWords[c.website?.fingerprint] || "—"}
+                    {c.website?.reportedFingerprint && <div className="mono small">{c.website.reportedFingerprint}</div>}
+                  </td>}
+                  {!compact && <td>{siteWords[c.website?.forwarding] || "—"}</td>}
                   <td className="mono small">
                     {c.contact ? (
                       <>

@@ -1,5 +1,7 @@
 # Adaptive-LoRa Gateway experiment 0.1.0 (Heltec V3.4)
 
+This document records the v0.1.0 baseline and follow-up commissioning work. Website commissioning and forwarding are covered in [the LoraExperimental v0.2.0 engineering guide](LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md).
+
 Branch `LoraExperimentalv0.1.0` of this repository starts at gateway production `main` = `backup-main` = `01a9c9a5a1d4e244f223d72a0f0ba671aa0a945f`. It implements the Gateway peer of the Energy Station Client branch `LoraExperimentalv0.1.0` at `6a9ad29f954b203cb22b253547893d3899b95be8` (production baseline `5a5d2c476273e6ec6ad3b4e1f72082a2d139b270`), using Adaptive-LoRa `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` (0.3.0-alpha.1). On 2026-12-14 the Client branch head and the upstream `main` head were exactly those commits, so the pinned revisions are also the current ones; no newer upstream code had to be evaluated. No commit touched `main`, the Client repository or the upstream repository.
 
 **Sync update (2026-12-14, later).** The Client branch advanced to `44beb33b0cc35efeb27fe773c6a7d6e476a947b3`, which only adds Serial diagnostics (duty-wait notice, `[Adaptive] heap` line every 30 s). The 12 contract headers are byte-identical, so the Gateway now pins `44beb33`; every test below was re-run against it.

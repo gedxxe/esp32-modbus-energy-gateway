@@ -100,9 +100,10 @@ bool client(uint16_t position, ClientState &out);
 // Copies the CSV (bounded) and queues verification + NVS write. Returns the id.
 uint32_t provision(const char *csv, size_t size, const char *&error);
 uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const char *&error);
-enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD };
+enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD, BIND, WEBSITE_FILE };
 struct PairingReply;
-PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation = 0);
+PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation = 0,
+                             const char *websiteDevice = nullptr);
 uint32_t consume(uint32_t upTo, const char *&error);
 // Queues a verified NVS write of the owner's AP password and access code
 // (8-63 printable characters each). Applied at the next boot.

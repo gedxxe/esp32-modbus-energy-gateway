@@ -2,14 +2,14 @@
 
 Firmware for a **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, onboard SX1262, 902–928 MHz) gateway that receives power-meter and gas flow-meter data from the separate [Energy Station Client firmware](https://github.com/gedxxe/esp32-modbus-energy), which runs on the same Heltec board.
 
-The gateway serves a **local Wi-Fi access point and dashboard**. It does **not** implement a Wi-Fi station connection, database upload or an uplink to the Midea website; received records are kept in a durable local outbox and exported from the dashboard as CSV.
+The Gateway serves its dashboard on a **local Wi-Fi access point**. In LoraExperimental v0.2.0, Adaptive builds can join factory Wi-Fi as a station and forward authorized Client records to the Midea website. The durable outbox and CSV download remain available offline.
 
 ## Two radio stacks, one owner per image
 
 | Build environment | Radio protocol | Status |
 | --- | --- | --- |
 | `heltec_v3` (default) | Energy Station wire v1 (HMAC, POLL/TELEMETRY, checkpoints) | Previous gateway behaviour, retargeted from ESP32-C3 to Heltec V3.4 |
-| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, **FRESHNESS** scheduler | Experimental branch `LoraExperimentalv0.1.0`, matches Client `LoraExperimentalv0.1.0` |
+| `heltec_v3_adaptive` | Adaptive-LoRa 0.3.0-alpha.1 wire v7, schedule 4, **FRESHNESS** scheduler | LoraExperimental v0.2.0, matches the v0.2.0 Client |
 | `heltec_v3_adaptive_rotation` | Same wire v7 stack, **ROTATION** scheduler | Control build for scheduler comparison |
 
 The Adaptive Gateway authenticates every Beacon/Request/Grant/DATA/ACK exchange (AES-CCM, P-256 signatures, AL08 profile-bound credentials), supports one Client (point-to-point) or up to 128 registered Clients (point-to-multipoint), decodes the Client's own 17/25/29/32-byte application records, and only acknowledges a durable power checkpoint or gas hourly record after it was written and read back from flash. The dashboard shows which Clients are connected, the data received with Client capture time (WIB) and gateway reception age, and a flow-meter gauge with the same geometry as the Client firmware.
@@ -17,10 +17,10 @@ The Adaptive Gateway authenticates every Beacon/Request/Grant/DATA/ACK exchange 
 ```text
 Power meter / gas flow meter → Modbus RTU → Heltec V3.4 Client (Energy Station)
       → encrypted Adaptive-LoRa wire v7 (or wire v1) → Heltec V3.4 Gateway
-      → durable outbox + local dashboard (AP 192.168.4.1) → CSV export
+      → durable outbox + local dashboard (AP 192.168.4.1) → CSV export / HTTPS ingest
 ```
 
-[Adaptive engineering record](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) · [Hardware](docs/HARDWARE.md) · [Wire v1 protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md)
+[Adaptive v0.2.0 engineering guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Wire v1 protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md)
 
 ## Build and test
 
@@ -63,11 +63,13 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 
 To pair another Client later, use **Add Client** again. See the [commissioning guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing) for the local flasher and Advanced CSV workflows.
 
+To enable website forwarding, open **Website**, upload the Gateway card's `gateway_credentials.json`, enter the factory Wi-Fi settings and wait for the first sync. In **Provisioning**, choose an available website card when you add a Client, or bind a previously paired Client there after connectivity returns.
+
 ## Limits that matter
 
 - One shared half-duplex LoRa channel. The Adaptive scheduler coordinates the Clients it hears, but it is not proof of physical capacity; multi-Client RF performance is unmeasured.
 - A new durable record is acknowledged on the Client's next turn (refuse-until-verified, then DUPLICATE). The first attempt is reported to the Client as MISSING by design.
-- The outbox holds 2048 durable records. Records that were never exported are not overwritten; new durable records are refused until you export, and the Client keeps them.
+- The outbox holds 2048 durable records. A full outbox leaves new durable records on the Client. With website credentials installed, verified website acceptance releases slots. A Gateway used exclusively offline can release slots after CSV export.
 - The 915 MHz default is a software setting, **not** permission to transmit at the installation site.
 - Firmware builds and host simulations are software evidence only. See [the engineering record](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md) for the bench commissioning procedure.
 

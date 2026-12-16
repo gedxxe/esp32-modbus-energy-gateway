@@ -14,6 +14,7 @@
 #include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
+#include "adaptive/website_contract.h"
 
 using namespace gw::adaptive;
 namespace app = fort::lora_app;
@@ -254,14 +255,26 @@ static void sinkTests() {
   {
     app::Record st; st.kind = app::STATION_STATUS; st.profile = 0;
     st.index = app::STATUS_CLOCK_VALID; st.key = 0x80000003u; st.sequence = 4;
-    const auto sb = bytes(st);
-    CHECK(sb.size() == 13);
+    st.deviceFingerprint = app::deviceFingerprint("dev_source");
+    CHECK(st.deviceFingerprint == 0x7c98d70e);
+    auto sb = bytes(st);
+    CHECK(sb.size() == 17 && sb[13] == 0x0e && sb[14] == 0xd7 && sb[15] == 0x98 && sb[16] == 0x7c);
+    auto legacy = sb;
+    legacy.resize(13);
+    app::Record decoded;
+    CHECK(app::decode(legacy.data(), legacy.size(), decoded) && decoded.deviceFingerprint == 0);
+    CHECK(!app::decode(sb.data(), 16, decoded));
     const size_t before = h.box.stored();
-    CHECK(h.offer(2, sb) == SinkResult::ACCEPTED);
+    CHECK(h.offer(2, legacy) == SinkResult::ACCEPTED);
     CHECK(h.queue.empty() && h.box.stored() == before);
     const auto &c0 = h.sink.client(0);
     CHECK(c0.hasStatus && c0.statusFlags == app::STATUS_CLOCK_VALID && c0.statuses == 1);
+    CHECK(!c0.reportsFingerprint && c0.deviceFingerprint == 0);
     CHECK(c0.live.energy == 501.0 && c0.lastReason == SinkReason::STATUS_NEW);
+    st.sequence++;
+    sb = bytes(st);
+    CHECK(h.offer(2, sb) == SinkResult::ACCEPTED && c0.reportsFingerprint && c0.deviceFingerprint == 0x7c98d70e);
+    CHECK(h.offer(2, legacy) == SinkResult::ACCEPTED && c0.deviceFingerprint == 0x7c98d70e);
     CHECK(h.offer(2, sb) == SinkResult::DUPLICATE && h.sink.client(0).lastReason == SinkReason::STATUS_REPEAT);
     CHECK(h.box.admit(stored(2, sb)) == Admit::INVALID);  // never durable
     auto badStatus = sb; badStatus[4] = 0x80;
@@ -386,6 +399,56 @@ static void accessTests() {
   CHECK(ac::encode(invalid, rec) == 0);                  // never stores an unusable password
 }
 
+static void websiteTests() {
+  using namespace gw::adaptive::website;
+  Card card{};
+  strcpy(card.identity.device, "dev_source");
+  strcpy(card.identity.meter, "meter_test");
+  strcpy(card.identity.profile, fort::profiles::get(7).key);
+  strcpy(card.plant, "TEST");
+  strcpy(card.name, "Test meter");
+  strcpy(card.location, "Bench \"A\"");
+  card.node = 2;
+  card.fingerprint = 0x7c98d70e;
+  uint8_t cache[1024]{};
+  const size_t count = encodeCard(card, cache + kCacheHeader, sizeof(cache) - kCacheHeader - kCacheFooter);
+  const size_t size = kCacheHeader + count + kCacheFooter;
+  CHECK(count > 0);
+  sealCache(cache, size, 0xaabbccdd, 0x11223344);
+  CHECK(get32(cache + 8) == 0x11223344 && validCache(cache, size, 0xaabbccdd));
+  CHECK(!validCache(cache, size, 0xaabbccde) && !validCache(cache, size - 1, 0xaabbccdd));
+  Card saved;
+  memset(saved.identity.device, 'x', sizeof(saved.identity.device));
+  CHECK(decodeCard(cache + kCacheHeader, count, saved) == count &&
+        !strcmp(saved.identity.device, card.identity.device) && !strcmp(saved.name, card.name) &&
+        !strcmp(saved.location, card.location) && saved.node == 2 && saved.fingerprint == 0x7c98d70e &&
+        !memcmp(&saved.identity, &card.identity, sizeof(card.identity)));
+  cache[kCacheHeader + 12] ^= 1;
+  CHECK(!validCache(cache, size, 0xaabbccdd));
+  card.node = 129;
+  CHECK(!encodeCard(card, cache, sizeof(cache)));
+
+  fort::iot::Event event;
+  auto live = telemetry(0x80000001u, 2, 1765166400u, 123.5, false);
+  live.profile = 7;
+  CHECK(app::toWebsiteEvent(live, card.identity, event));
+  char body[1024];
+  const char expected[] = "{\"action\":\"ingest\",\"lora_node_id\":2,\"event\":{"
+      "\"schema_version\":1,\"event_id\":\"live_80000001_00000002\",\"device_id\":\"dev_source\","
+      "\"meter_id\":\"meter_test\",\"meter_profile\":\"schneider-pm5100-dr\",\"event_type\":\"telemetry\","
+      "\"captured_at\":\"2025-12-08T04:00:00Z\",\"quality\":\"valid\",\"readings\":{\"active_energy_kwh\":\"123.500000\"}}}";
+  CHECK(ingestRequest(2, event, body, sizeof(body)) == sizeof(expected) - 1 && !strcmp(body, expected));
+  CHECK(!ingestRequest(1, event, body, sizeof(body)) && !ingestRequest(2, event, body, 20));
+  for (int code : {200, 201}) CHECK(delivery(code) == Delivery::Consume);
+  for (int code : {400, 401, 403, 404, 409, 413}) CHECK(delivery(code) == Delivery::Park);
+  for (int code : {0, 202, 204, 307, 429, 500, 503}) CHECK(delivery(code) == Delivery::Retry);
+  uint32_t delay = 0;
+  for (uint32_t next : {2, 4, 8, 16, 32, 64, 128, 256, 300, 300}) {
+    delay = retrySeconds(delay);
+    CHECK(delay == next);
+  }
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -393,6 +456,7 @@ int main() {
   provisioningTests();
   accessTests();
   europeTests();
+  websiteTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

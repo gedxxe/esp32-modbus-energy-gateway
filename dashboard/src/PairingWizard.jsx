@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, downloadClient, utc } from "./api";
+import { websiteWords } from "./Website.jsx";
 
 const copy = {
   en: {
@@ -13,7 +14,7 @@ const copy = {
     free: "Free (not paired)", assigned: "assigned", available: "free", pending: "Gateway reboot pending",
     download: "Download Client file", remove: "Unassign", cancel: "Cancel", last: "Last download",
     secret: "The Client file is a secret. Use a trusted local commissioning connection, upload the file to the matching Client dashboard, then delete the downloaded copy.",
-    removal: "Unassigning frees the position in this dashboard. The old file still works. Remove it from the old board before reusing the position, or create a new network to invalidate it.",
+    removal: "Unassigning frees the position and queues removal of its website binding. The old radio file still works. Remove it from the old board before reusing the position, or create a new network to invalidate it.",
     noPower: "These antenna and feeder values leave no supported TX power for both boards.",
     custom: "Custom", saved: "Verifying and saving network…", loading: "Loading pairing settings…",
     dipole: "Generic dipole / T-antenna 3.0 dBi", spring: "Small PCB/spring 2.0 dBi",
@@ -40,7 +41,7 @@ const copy = {
     free: "Kosong (belum dipasangkan)", assigned: "terisi", available: "kosong", pending: "Menunggu reboot Gateway",
     download: "Unduh file Client", remove: "Kosongkan", cancel: "Batal", last: "Unduhan terakhir",
     secret: "File Client bersifat rahasia. Gunakan koneksi lokal yang tepercaya, unggah file ke dasbor Client yang sesuai, lalu hapus file unduhannya.",
-    removal: "Mengosongkan posisi hanya mengubah dasbor ini. File lama masih bisa digunakan. Hapus kredensial di perangkat lama sebelum memakai ulang posisi ini, atau buat jaringan baru untuk membatalkannya.",
+    removal: "Pengosongan posisi juga menjadwalkan penghapusan pasangan kartu di situs web. File radio lama masih bisa digunakan. Hapus kredensial di perangkat lama sebelum memakai ulang posisi ini, atau buat jaringan baru untuk membatalkannya.",
     noPower: "Kombinasi antena dan kabel ini tidak menyisakan daya pancar yang diizinkan untuk kedua perangkat.",
     custom: "Kustom", saved: "Memeriksa dan menyimpan jaringan…", loading: "Memuat pengaturan pairing…",
     dipole: "Dipol / antena T generik 3,0 dBi", spring: "Antena PCB/pegas kecil 2,0 dBi",
@@ -81,6 +82,7 @@ function Preset({ title, value, onChange, presets, custom, setCustom, min, max, 
 
 export function PairingWizard({ token, lang, view, inventory, reload, connectionLabel, onError }) {
   const w = copy[lang] || copy.en;
+  const web = websiteWords(lang);
   const [profile, setProfile] = useState(1);
   const [frequency, setFrequency] = useState(922000);
   const [power, setPower] = useState(10);
@@ -93,6 +95,9 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
   const [network, setNetwork] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [label, setLabel] = useState("");
+  const [candidates, setCandidates] = useState([]);
+  const [device, setDevice] = useState("");
+  const [bindPosition, setBindPosition] = useState(null);
   const [unassign, setUnassign] = useState(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(0);
@@ -126,6 +131,19 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
     (!p.filter || filter) && (!replacement || confirmation === "CONFIRM");
   const currentGeneration = inventory?.generation?.toString(16).padStart(8, "0");
   const active = view.config?.configured ? view.config : null;
+  useEffect(() => {
+    let active = true;
+    if (!view.website?.online) {
+      setCandidates([]);
+      setDevice("");
+      setBindPosition(null);
+      return;
+    }
+    api(token, "/api/website/candidates").then((data) => {
+      if (active) setCandidates(data.candidates || []);
+    }).catch(() => { if (active) setCandidates([]); });
+    return () => { active = false; };
+  }, [token, view.website?.online, view.website?.lastSync]);
   // Open the form with the network that is actually running, so a saved
   // setting never looks lost after a reboot.
   function openCreate() {
@@ -198,17 +216,44 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
           <p>{w.secret}</p>
           <form className="actions" onSubmit={(e) => {
             e.preventDefault();
-            if (nextFree === undefined) return;
+            if (bindPosition === null && nextFree === undefined) return;
             run(async () => {
-              const reply = await command({ type: "add_client", position: nextFree, label: label.trim() });
+              const selected = candidates.find((card) => card.device_id === device);
+              if (bindPosition !== null) {
+                if (!selected) return;
+                await command({ type: "bind_client", position: bindPosition, device_id: selected.device_id });
+                setBindPosition(null);
+                setDevice("");
+                await reload();
+                return;
+              }
+              const reply = await command({ type: "add_client", position: nextFree, label: label.trim(),
+                ...(selected ? { device_id: selected.device_id } : {}) });
               setLabel("");
+              setDevice("");
               setOffer(reply.position);
               await reload();
             });
           }}>
-            <label>{w.label}<input maxLength={24} value={label} onChange={(e) => setLabel(e.target.value)} /></label>
-            <button className="primary" disabled={busy || occupied === positions.length ||
-              new TextEncoder().encode(label.trim()).length > 24}>{w.add}</button>
+            {candidates.length > 0 && (bindPosition !== null || nextFree + 2 <= 128) &&
+              <label>{web.card}{bindPosition !== null ? ` · #${positions[bindPosition]?.id}` : ""}
+                <select value={device} onChange={(e) => setDevice(e.target.value)}>
+                  <option value="">{bindPosition === null ? web.local : "—"}</option>
+                  {candidates.map((item) => <option key={item.device_id} value={item.device_id}>
+                    {item.display_name || item.device_id}{item.location ? ` · ${item.location}` : ""} · {item.device_id}
+                  </option>)}
+                </select>
+              </label>}
+            {bindPosition === null ?
+              <>
+                <label>{w.label}<input maxLength={24} value={label} onChange={(e) => setLabel(e.target.value)} /></label>
+                <button className="primary" disabled={busy || occupied === positions.length ||
+                  new TextEncoder().encode(label.trim()).length > 24}>{w.add}</button>
+              </> :
+              <>
+                <button className="primary" disabled={busy || !device}>{web.bind}</button>
+                <button type="button" onClick={() => { setBindPosition(null); setDevice(""); }}>{w.cancel}</button>
+              </>}
           </form>
           {offer !== null && positions[offer]?.assigned && (
             <p><button className="primary" disabled={busy} onClick={() => download(positions[offer])}>
@@ -228,6 +273,8 @@ export function PairingWizard({ token, lang, view, inventory, reload, connection
                   <td>{item.assigned && <div className="actions">
                     <button disabled={busy} aria-label={`${w.download} client-${item.id}.csv`}
                       onClick={() => download(item)}>{w.download}</button>
+                    {candidates.length > 0 && item.id <= 128 && !view.clients?.[item.position]?.website?.deviceId &&
+                      <button disabled={busy} onClick={() => { setBindPosition(item.position); setDevice(""); }}>{web.bind}</button>}
                     <button disabled={busy} onClick={() => setUnassign(item.position)}>{w.remove}</button>
                   </div>}</td>
                 </tr>

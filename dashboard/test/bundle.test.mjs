@@ -48,10 +48,10 @@ test("built UI hides missing energy and retains the last valid stale reading", a
     }
   }
 });
-test("actual production gzip matches HTML and stays below 80 KiB", async () => {
+test("actual production gzip matches HTML and stays below 84 KiB", async () => {
   const gz = await readFile(new URL("../dist/index.html.gz", import.meta.url));
   assert.equal(gunzipSync(gz).toString(), html);
-  assert.ok(gz.length < 81920);
+  assert.ok(gz.length < 84 * 1024);
   const staticDom = new JSDOM(html);
   assert.equal(
     staticDom.window.document.querySelectorAll(

@@ -11,8 +11,10 @@
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
+#include <lwip/sockets.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
+#include "adaptive/website.h"
 #include "board/reference.h"
 #endif
 namespace gw {
@@ -25,12 +27,37 @@ uint32_t commandId = 0;
 View view;
 #endif
 bool webReady = false;
+#if defined(GATEWAY_STACK_ADAPTIVE)
+bool localDashboard(httpd_req_t *req) {
+  sockaddr_storage local{};
+  socklen_t size = sizeof(local);
+  if (getsockname(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr *>(&local), &size) != 0) return false;
+  uint32_t address;
+  if (local.ss_family == AF_INET) address = reinterpret_cast<const sockaddr_in &>(local).sin_addr.s_addr;
+#if CONFIG_LWIP_IPV6
+  else if (local.ss_family == AF_INET6) {
+    // ESP-IDF's dual-stack listener represents an IPv4 peer as ::ffff:a.b.c.d.
+    const auto &ipv6 = reinterpret_cast<const sockaddr_in6 &>(local).sin6_addr;
+    if (!IN6_IS_ADDR_V4MAPPED(&ipv6)) return false;
+    memcpy(&address, ipv6.s6_addr + 12, sizeof(address));
+  }
+#endif
+  else return false;
+  if (address == uint32_t(WiFi.softAPIP())) return true;
+#if defined(GATEWAY_STRESS)
+  return address == htonl(INADDR_LOOPBACK);
+#else
+  return false;
+#endif
+}
+#endif
 esp_err_t text(httpd_req_t *req, int status, const char *body) {
   httpd_resp_set_status(req, status == 401   ? "401 Unauthorized"
                              : status == 503 ? "503 Service Unavailable"
                              : status == 202 ? "202 Accepted"
                              : status == 413 ? "413 Payload Too Large"
                              : status == 400 ? "400 Bad Request"
+                             : status == 403 ? "403 Forbidden"
                                              : "200 OK");
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -38,6 +65,9 @@ esp_err_t text(httpd_req_t *req, int status, const char *body) {
   return httpd_resp_sendstr(req, body);
 }
 bool authorized(httpd_req_t *req) {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  if (!localDashboard(req)) { text(req, 403, "Connect to the Gateway access point"); return false; }
+#endif
   char token[access::kMaxLength + 2]{};
   // First-setup mode (nothing saved yet): no access code, like the open AP.
   if (!accessStored)
@@ -66,6 +96,9 @@ void hex64(uint64_t n, char *out) {
   snprintf(out, 17, "%016llx", (unsigned long long)n);
 }
 esp_err_t index(httpd_req_t *req) {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  if (!localDashboard(req)) return text(req, 403, "Connect to the Gateway access point");
+#endif
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -472,7 +505,12 @@ esp_err_t archiveRecord(httpd_req_t *req) {
 #endif
 } // namespace
 void startWeb() {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  WiFi.persistent(false);  // Verified station settings are owned by the storage task.
+  WiFi.mode(WIFI_AP_STA);
+#else
   WiFi.mode(WIFI_AP);
+#endif
   WiFi.setSleep(false);
   uint8_t entropy[4];
   esp_fill_random(entropy, sizeof(entropy));
@@ -570,6 +608,7 @@ void startWeb() {
                           {"/api/status", HTTP_GET, adaptiveStatus, nullptr},
                           {"/api/command", HTTP_POST, adaptiveCommand, nullptr},
                           {"/api/pairing", HTTP_GET, adaptivePairing, nullptr},
+                          {"/api/website/candidates", HTTP_GET, websiteCandidates, nullptr},
                           {"/api/logs", HTTP_GET, logs, nullptr},
                           {"/api/records", HTTP_GET, adaptiveRecords, nullptr}};
 #else

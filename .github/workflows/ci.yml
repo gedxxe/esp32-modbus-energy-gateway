@@ -90,7 +90,7 @@ jobs:
       - name: Check out the pinned Adaptive-LoRa and Client trees (read-only, full history)
         run: |
           git clone --filter=blob:none https://github.com/gedxxe/Adaptive-LoRa.git .peer-adaptive
-          git clone --filter=blob:none --branch LoraExperimentalv0.1.0 https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
+          git clone --filter=blob:none --no-checkout https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
       - name: Adaptive Gateway core and Client-Gateway compatibility (both schedulers)
         run: |
           export ADAPTIVE_LORA_MBEDTLS_DIR="$RUNNER_TEMP/mbedtls"
