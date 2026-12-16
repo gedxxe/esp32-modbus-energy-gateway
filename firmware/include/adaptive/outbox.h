@@ -10,8 +10,8 @@
 // write is never acknowledged. A slot is reused only after the local consumer
 // marked it exported (consumed cursor); otherwise admit() reports FULL and the
 // Client keeps the record (its cursor does not advance). Slots whose magic,
-// CRC, sequence position or application bytes are invalid are counted as
-// corrupt and treated as free.
+// CRC, sequence position or application bytes are invalid remain reserved
+// inside the active range until explicitly retired.
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,7 +22,7 @@ namespace gw { namespace adaptive {
 constexpr size_t kSlotBytes = 64;
 constexpr size_t kOutboxSlots = 2048;
 constexpr size_t kRecordBytes = fort::lora_app::MAX_BYTES;
-constexpr uint8_t kSlotVersion = 1;
+constexpr uint8_t kSlotVersion = 2;
 static_assert(kRecordBytes == 32, "The Client application ceiling is 32 bytes");
 
 inline uint32_t crc32(const uint8_t *bytes, size_t length, uint32_t crc = 0) {
@@ -61,31 +61,37 @@ struct StoredRecord {
   uint32_t generation = 0;  // Credential generation tag of the Gateway.
   uint32_t session = 0;     // Gateway session number at reception (persisted, monotonic).
   uint32_t uptimeS = 0;     // Gateway uptime at reception, seconds. Not a wall clock.
+  uint32_t identityTag = 0; // Last reported website device fingerprint at admission.
   uint8_t length = 0;
   uint8_t bytes[kRecordBytes] = {};
 };
 
 // Slot layout, little endian:
 //  0 'G' 'W' version length | 4 sequence | 8 client | 10 generation | 14 session
-// 18 uptimeS | 22 payload[32] | 54 crc32(0..53) | 58 six zero bytes
+// 18 uptimeS | 22 payload[32] | 54 identity tag | 58 crc32(0..57) | 62 two zero bytes
+// Version 1 has CRC at 54 and zero padding starting at 58.
 inline void encodeSlot(const StoredRecord &r, uint8_t (&s)[kSlotBytes]) {
   memset(s, 0, sizeof(s));
   s[0] = 'G'; s[1] = 'W'; s[2] = kSlotVersion; s[3] = r.length;
   put32(s + 4, r.sequence); put16(s + 8, r.client); put32(s + 10, r.generation);
   put32(s + 14, r.session); put32(s + 18, r.uptimeS);
   memcpy(s + 22, r.bytes, r.length <= kRecordBytes ? r.length : 0);
-  put32(s + 54, crc32(s, 54));
+  put32(s + 54, r.identityTag);
+  put32(s + 58, crc32(s, 58));
 }
 
 // Validates framing and CRC; the caller still decodes the application bytes.
 inline bool decodeSlot(const uint8_t (&s)[kSlotBytes], StoredRecord &out) {
-  if (s[0] != 'G' || s[1] != 'W' || s[2] != kSlotVersion || !s[3] || s[3] > kRecordBytes) return false;
-  if (get32(s + 54) != crc32(s, 54)) return false;
-  for (size_t i = 58; i < kSlotBytes; ++i) if (s[i]) return false;
+  if (s[0] != 'G' || s[1] != 'W' || (s[2] != 1 && s[2] != kSlotVersion) ||
+      !s[3] || s[3] > kRecordBytes) return false;
+  const size_t crcOffset = s[2] == 1 ? 54 : 58;
+  if (get32(s + crcOffset) != crc32(s, crcOffset)) return false;
+  for (size_t i = crcOffset + 4; i < kSlotBytes; ++i) if (s[i]) return false;
   for (size_t i = 22 + s[3]; i < 54; ++i) if (s[i]) return false;
   StoredRecord r;
   r.length = s[3]; r.sequence = get32(s + 4); r.client = get16(s + 8); r.generation = get32(s + 10);
   r.session = get32(s + 14); r.uptimeS = get32(s + 18);
+  r.identityTag = s[2] == 1 ? 0 : get32(s + 54);
   memcpy(r.bytes, s + 22, r.length);
   if (!r.sequence || !r.client) return false;
   out = r;
@@ -106,16 +112,33 @@ class OutboxFile {
   // false only for an unreadable cursor; an absent cursor is value 0.
   virtual bool readCursor(uint32_t &value) = 0;
   virtual bool writeCursor(uint32_t value) = 0;
+  // Independent metadata keeps retirement and explicit retagging from
+  // rewriting the radio-acknowledged payload.
+  virtual bool readState(size_t index, uint8_t *bytes, size_t length) = 0;
+  virtual bool writeState(size_t index, const uint8_t *bytes, size_t length) = 0;
+  virtual bool readLast(uint32_t &value) = 0;
+  virtual bool writeLast(uint32_t value) = 0;
+};
+
+constexpr size_t kOutboxStateBytes = 16;
+enum class SlotRead : uint8_t { Valid, Damaged, IoError };
+enum class Retired : uint8_t { None, Accepted, Rejected, Discarded, Lost };
+struct SlotState {
+  uint32_t attachment = 0;
+  Retired retired = Retired::None;
+  uint8_t failedReads = 0;
+  bool failedOnTwoBoots = false;
 };
 
 enum class Lookup : uint8_t { NONE, SAME, CONFLICT, OFFLINE };
-enum class Admit : uint8_t { STORED, ALREADY, CONFLICT, FULL, INVALID, IO_ERROR, OFFLINE };
+enum class Admit : uint8_t { STORED, ALREADY, CONFLICT, FULL, INVALID, IO_ERROR, OFFLINE, NOT_ADMITTED };
 inline const char *admitName(Admit a) {
   switch (a) {
     case Admit::STORED: return "stored";
     case Admit::ALREADY: return "already_stored";
     case Admit::CONFLICT: return "conflict";
     case Admit::FULL: return "outbox_full";
+    case Admit::NOT_ADMITTED: return "quota_not_admitted";
     case Admit::INVALID: return "invalid";
     case Admit::IO_ERROR: return "io_error";
     case Admit::OFFLINE: return "storage_offline";
@@ -132,6 +155,9 @@ class Outbox {
     slots_ = slots > kOutboxSlots ? kOutboxSlots : slots;
     if (!slots_) return "outbox_capacity";
     memset(entries_, 0, sizeof(entries_));
+    memset(tags_, 0, sizeof(tags_));
+    memset(verified_, 0, sizeof(verified_));
+    memset(failedThisBoot_, 0, sizeof(failedThisBoot_));
     const size_t bytes = slots_ * kSlotBytes;
     size_t size = file.open();
     if (!size) {
@@ -139,10 +165,10 @@ class Outbox {
       size = file.open();
     }
     if (size != bytes) return "outbox_size_mismatch";
-    if (!file.readCursor(consumed_)) return "outbox_cursor_unreadable";
+    if (!file.readCursor(consumed_) || !file.readLast(last_)) return "outbox_cursor_unreadable";
     uint8_t slot[kSlotBytes];
     for (size_t i = 0; i < slots_; ++i) {
-      if (!file.read(i * kSlotBytes, slot, sizeof(slot))) return "outbox_read_failed";
+      if (!file.read(i * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; continue; }
       if (empty(slot)) continue;
       StoredRecord r;
       fort::lora_app::Record app;
@@ -152,10 +178,13 @@ class Outbox {
         continue;
       }
       entries_[i] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), r.sequence};
+      tags_[i] = r.identityTag;
+      setVerified(i, true);
       ++stored_;
       if (r.sequence > last_) last_ = r.sequence;
     }
     if (consumed_ > last_) last_ = consumed_;  // Sequence numbers never move backwards.
+    if (last_ - consumed_ > slots_) return "outbox_active_range_invalid";
     file_ = &file;
     online_ = true;
     return nullptr;
@@ -167,9 +196,9 @@ class Outbox {
   // outside it, so the lock is held only for the in-RAM update.
   using LockFn = void (*)(void *);
   void setGuard(LockFn lock, LockFn unlock, void *context) { lock_ = lock; unlock_ = unlock; guard_ = context; }
-  Lookup lookup(uint64_t key, uint32_t crc) const {
+  Lookup lookup(uint64_t key, uint32_t crc, uint32_t identityTag = 0) const {
     for (size_t i = 0; i < slots_; ++i)
-      if (entries_[i].sequence && entries_[i].key == key)
+      if (verified(i) && entries_[i].sequence && entries_[i].key == key && tags_[i] == identityTag)
         return entries_[i].crc == crc ? Lookup::SAME : Lookup::CONFLICT;
     return Lookup::NONE;
   }
@@ -182,11 +211,16 @@ class Outbox {
         !fort::lora_app::decode(r.bytes, r.length, app) || !durableKind(app.kind)) return Admit::INVALID;
     const uint64_t key = recordKey(r.client, r.generation, app);
     const uint32_t crc = crc32(r.bytes, r.length);
-    const Lookup found = lookup(key, crc);
+    const Lookup found = lookup(key, crc, r.identityTag);
     if (found == Lookup::SAME) return Admit::ALREADY;
     if (found == Lookup::CONFLICT) return Admit::CONFLICT;
     if (last_ == UINT32_MAX) return Admit::FULL;
     r.sequence = last_ + 1;
+    size_t nodeRecords = 0;
+    for (size_t i = 0; i < slots_; ++i)
+      nodeRecords += entries_[i].sequence > consumed_ && uint16_t(entries_[i].key >> 48) == r.client;
+    if (nodeRecords >= slots_ / 2) return Admit::NOT_ADMITTED;
+    if (last_ - consumed_ >= slots_) return Admit::FULL;
     const size_t index = (r.sequence - 1) % slots_;
     if (entries_[index].sequence && entries_[index].sequence > consumed_) return Admit::FULL;
     uint8_t slot[kSlotBytes], check[kSlotBytes];
@@ -198,24 +232,99 @@ class Outbox {
       ++ioErrors_;
       return Admit::IO_ERROR;
     }
+    uint32_t last = 0;
+    if (!file_->writeLast(r.sequence) || !file_->readLast(last) || last != r.sequence) {
+      ++ioErrors_;
+      return Admit::IO_ERROR;
+    }
+    failedThisBoot_[index / 8] &= uint8_t(~(1u << (index % 8)));
     if (lock_) lock_(guard_);
     if (!entries_[index].sequence) ++stored_;
     entries_[index] = {key, crc, r.sequence};
+    tags_[index] = r.identityTag;
+    setVerified(index, true);
     last_ = r.sequence;
     if (unlock_) unlock_(guard_);
     return Admit::STORED;
   }
 
+  static uint32_t contiguousRelease(uint32_t current, uint32_t sequence, Retired retired) {
+    return retired != Retired::None && uint64_t(sequence) == uint64_t(current) + 1 ? sequence : current;
+  }
+
   // Reads the record with this append number, if it is still retained.
-  bool read(uint32_t sequence, StoredRecord &out) {
-    if (!online_ || !sequence || sequence > last_) return false;
+  SlotRead inspect(uint32_t sequence, StoredRecord &out) {
+    if (!online_ || !sequence || sequence > last_) return SlotRead::IoError;
     const size_t index = (sequence - 1) % slots_;
-    if (entries_[index].sequence != sequence) return false;
     uint8_t slot[kSlotBytes];
     StoredRecord r;
-    if (!file_->read(index * kSlotBytes, slot, sizeof(slot)) || !decodeSlot(slot, r) || r.sequence != sequence)
-      return false;
+    if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) return SlotRead::IoError;
+    fort::lora_app::Record app;
+    if (!decodeSlot(slot, r) || r.sequence != sequence ||
+        !fort::lora_app::decode(r.bytes, r.length, app) || !durableKind(app.kind)) {
+      if (entries_[index].sequence == sequence && verified(index)) {
+        if (lock_) lock_(guard_);
+        setVerified(index, false);
+        if (unlock_) unlock_(guard_);
+      }
+      return SlotRead::Damaged;
+    }
+    // A slot missed by a transient read error during boot can recover without
+    // a restart. The radio sees it only after this byte/CRC validation.
+    if (entries_[index].sequence != sequence || !verified(index)) {
+      if (lock_) lock_(guard_);
+      if (!entries_[index].sequence) ++stored_;
+      entries_[index] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), sequence};
+      tags_[index] = r.identityTag;
+      setVerified(index, true);
+      if (unlock_) unlock_(guard_);
+    }
     out = r;
+    return SlotRead::Valid;
+  }
+
+  bool read(uint32_t sequence, StoredRecord &out) { return inspect(sequence, out) == SlotRead::Valid; }
+
+  bool readState(uint32_t sequence, SlotState &out) {
+    out = {};
+    if (!online_ || sequence <= consumed_ || sequence > last_) return false;
+    uint8_t row[kOutboxStateBytes];
+    if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) return false;
+    if (empty(row)) return true;
+    if (get32(row + 12) != crc32(row, 12) || row[8] > uint8_t(Retired::Lost) ||
+        row[9] > 3 || row[10] > 1 || row[11]) return false;
+    if (get32(row) == sequence) out = {get32(row + 4), Retired(row[8]), row[9], bool(row[10])};
+    return true;
+  }
+
+  bool updateState(uint32_t sequence, const SlotState &state) {
+    if (!online_ || sequence <= consumed_ || sequence > last_) return false;
+    const size_t index = (sequence - 1) % slots_;
+    uint8_t row[kOutboxStateBytes]{}, back[kOutboxStateBytes];
+    put32(row, sequence);
+    put32(row + 4, state.attachment);
+    row[8] = uint8_t(state.retired);
+    row[9] = state.failedReads;
+    row[10] = state.failedOnTwoBoots;
+    put32(row + 12, crc32(row, 12));
+    const bool ok = file_->writeState(index, row, sizeof(row)) &&
+        file_->readState(index, back, sizeof(back)) && !memcmp(row, back, sizeof(row));
+    if (!ok) ++ioErrors_;
+    return ok;
+  }
+
+  bool noteDamaged(uint32_t sequence, SlotState &state) {
+    const size_t index = (sequence - 1) % slots_;
+    const uint8_t mask = 1u << (index % 8);
+    SlotState next = state;
+    if (next.failedReads && !(failedThisBoot_[index / 8] & mask)) next.failedOnTwoBoots = true;
+    if (next.failedReads < 3) ++next.failedReads;
+    if (next.failedReads == 3 && next.failedOnTwoBoots) next.retired = Retired::Lost;
+    if (next.failedReads == state.failedReads && next.failedOnTwoBoots == state.failedOnTwoBoots &&
+        next.retired == state.retired) return true;
+    if (!updateState(sequence, next)) return false;
+    failedThisBoot_[index / 8] |= mask;
+    state = next;
     return true;
   }
 
@@ -251,7 +360,13 @@ class Outbox {
   }
 
  private:
-  static bool empty(const uint8_t (&s)[kSlotBytes]) {
+  bool verified(size_t index) const { return verified_[index / 8] & (1u << (index % 8)); }
+  void setVerified(size_t index, bool value) {
+    const uint8_t mask = 1u << (index % 8);
+    if (value) verified_[index / 8] |= mask;
+    else verified_[index / 8] &= uint8_t(~mask);
+  }
+  template <size_t N> static bool empty(const uint8_t (&s)[N]) {
     for (uint8_t b : s) if (b) return false;
     return true;
   }
@@ -263,6 +378,9 @@ class Outbox {
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
   Entry entries_[kOutboxSlots] = {};
+  uint32_t tags_[kOutboxSlots]{};
+  uint8_t verified_[kOutboxSlots / 8]{};
+  uint8_t failedThisBoot_[kOutboxSlots / 8]{};
 };
 
 }} // namespace gw::adaptive

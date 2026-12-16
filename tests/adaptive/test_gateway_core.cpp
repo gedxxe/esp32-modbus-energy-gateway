@@ -15,6 +15,8 @@
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
 #include "adaptive/website_contract.h"
+#include "adaptive/website_sync.h"
+#include "web/serial_line.h"
 
 using namespace gw::adaptive;
 namespace app = fort::lora_app;
@@ -41,6 +43,24 @@ struct MemoryFile final : OutboxFile {
     if (corruptWrite) data[off + 30] ^= 0x40;  // Torn/bit-flipped write that still "succeeds".
     return true;
   }
+  std::vector<uint8_t> metadata;
+  uint32_t last = 0;
+  bool failMetadata = false;
+  bool readState(size_t index, uint8_t *bytes, size_t size) override {
+    const size_t offset = index * size;
+    if (offset >= metadata.size()) memset(bytes, 0, size);
+    else memcpy(bytes, metadata.data() + offset, size);
+    return true;
+  }
+  bool writeState(size_t index, const uint8_t *bytes, size_t size) override {
+    if (failMetadata) return false;
+    const size_t offset = index * size;
+    if (offset + size > metadata.size()) metadata.resize(offset + size);
+    memcpy(metadata.data() + offset, bytes, size);
+    return true;
+  }
+  bool readLast(uint32_t &value) override { value = last; return true; }
+  bool writeLast(uint32_t value) override { last = value; return true; }
   bool readCursor(uint32_t &v) override { v = cursorExists ? cursor : 0; return true; }
   bool writeCursor(uint32_t v) override { if (failCursor) return false; cursor = v; cursorExists = true; return true; }
 };
@@ -127,8 +147,9 @@ static void outboxTests() {
   CHECK(box.admit(stored(2, bytes(conflict))) == Admit::CONFLICT);
   CHECK(box.admit(stored(3, a)) == Admit::STORED);  // Same timestamp, different Client: distinct record.
   CHECK(box.admit(stored(2, a, 0x11111100)) == Admit::STORED);  // Reprovisioned generation: distinct.
-  CHECK(box.admit(stored(2, b)) == Admit::STORED && box.stored() == 4);
-  CHECK(box.admit(stored(2, c)) == Admit::FULL);  // Nothing exported yet: never overwrite.
+  CHECK(box.admit(stored(2, b)) == Admit::NOT_ADMITTED && box.stored() == 3);
+  CHECK(box.admit(stored(3, b)) == Admit::STORED && box.stored() == 4);
+  CHECK(box.admit(stored(4, c)) == Admit::FULL);  // Nothing exported yet: never overwrite.
   CHECK(box.admit(stored(2, bytes(telemetry(1, 1, 1796145327u, 1, false)))) == Admit::INVALID);
   StoredRecord r;
   CHECK(box.read(1, r) && r.client == 2 && r.length == 17 && !memcmp(r.bytes, a.data(), 17));
@@ -143,9 +164,9 @@ static void outboxTests() {
   CHECK(again.lookup(key, crc32(c.data(), c.size())) == Lookup::SAME);
   CHECK(again.lookup(key, crc32(e.data(), e.size())) == Lookup::CONFLICT);
   // A failed or silently corrupted write is never reported stored.
-  CHECK(again.admit(stored(2, e)) == Admit::STORED);  // seq 6 into slot of seq 2 (consumed)
+  CHECK(again.admit(stored(3, e)) == Admit::STORED);  // seq 6 into slot of seq 2 (consumed)
   f.corruptWrite = true;
-  CHECK(again.admit(stored(2, g)) == Admit::FULL);   // seq 7 would hit unconsumed seq 3
+  CHECK(again.admit(stored(4, g)) == Admit::FULL);   // seq 7 would hit unconsumed seq 3
   CHECK(again.consume(6));
   CHECK(again.admit(stored(2, g)) == Admit::IO_ERROR && again.ioErrors() == 1);
   f.corruptWrite = false;
@@ -439,27 +460,226 @@ static void websiteTests() {
       "\"captured_at\":\"2025-12-08T04:00:00Z\",\"quality\":\"valid\",\"readings\":{\"active_energy_kwh\":\"123.500000\"}}}";
   CHECK(ingestRequest(2, event, body, sizeof(body)) == sizeof(expected) - 1 && !strcmp(body, expected));
   CHECK(!ingestRequest(1, event, body, sizeof(body)) && !ingestRequest(2, event, body, 20));
-  for (int code : {200, 201}) CHECK(delivery(code) == Delivery::Consume);
-  for (int code : {400, 409, 413, 415, 422}) CHECK(delivery(code) == Delivery::Skip);
-  for (int code : {403, 404}) CHECK(delivery(code) == Delivery::Hold);
-  for (int code : {0, 202, 204, 307, 401, 429, 500, 503}) CHECK(delivery(code) == Delivery::Retry);
-  // The cursor only moves over a contiguous run of finished records, so a
-  // record held for one Client never releases the records behind it.
-  {
-    const uint32_t none[] = {0};
-    CHECK(releasable(10, none, 0) == 10);
-    const uint32_t gap[] = {12, 13, 15};
-    CHECK(releasable(10, gap, 3) == 10);       // 11 still pending: nothing released
-    const uint32_t run[] = {13, 11, 12, 15};
-    CHECK(releasable(10, run, 4) == 13);       // order does not matter; 14 stops the run
-    const uint32_t stale[] = {5, 9, 11};
-    CHECK(releasable(10, stale, 3) == 11);     // entries at or below the cursor are ignored
-  }
+  struct ReplyCase { int status; const char *code, *receipt; Delivery action; };
+  for (const auto &c : {
+      ReplyCase{200, "", event.id, Delivery::Consume}, {201, "", event.id, Delivery::Consume},
+      {200, "", "wrong_receipt", Delivery::Retry}, {201, "", "", Delivery::Retry},
+      {400, "INVALID_IOT_EVENT", "", Delivery::Reject}, {409, "EVENT_CONFLICT", "", Delivery::Reject},
+      {400, "", "", Delivery::Retry}, {409, "NODE_TAKEN", "", Delivery::Retry},
+      {425, "IOT_EVENT_TOO_EARLY", "", Delivery::HoldRecord}, {425, "", "", Delivery::Retry},
+      {403, "anything", "", Delivery::HoldNode}, {404, "", "", Delivery::HoldNode},
+      {503, "IOT_GAS_NOT_READY", "", Delivery::HoldNode}, {503, "", "", Delivery::Retry},
+      {0, "", "", Delivery::Retry}, {408, "", "", Delivery::Retry}, {429, "", "", Delivery::Retry},
+      {401, "", "", Delivery::Retry}, {202, "", "", Delivery::Retry}, {415, "", "", Delivery::Retry},
+      {500, "", "", Delivery::Retry}, {307, "", "", Delivery::Retry}, {413, "", "", Delivery::Retry},
+  }) CHECK(delivery(c.status, c.code, c.receipt, event.id) == c.action);
+  for (const auto *value : {"<html>ok</html>", "{\"event_id\":\"expected\"", "{}{}"})
+    CHECK(!singleJsonObject(reinterpret_cast<const uint8_t *>(value), strlen(value)));
+  const char validReceipt[] = " { \"event_id\":\"x}x\" } \r\n";
+  CHECK(singleJsonObject(reinterpret_cast<const uint8_t *>(validReceipt), sizeof(validReceipt) - 1));
+  CHECK(bindIntent(false, false, false) == BindIntent::Send);  // No candidate-list lookup.
+  CHECK(bindIntent(false, true, true) == BindIntent::AlreadySatisfied);
+  CHECK(bindIntent(false, true, false) == BindIntent::NodeOccupied);
+
+  CHECK(retryAfterSeconds("120") == 120 && retryAfterSeconds("0") == 0);
+  CHECK(retryAfterSeconds("") == UINT32_MAX && retryAfterSeconds("junk") == UINT32_MAX &&
+        retryAfterSeconds("9999999999999") == UINT32_MAX);
+  ForwardingHolds holds;
+  StoredRecord first{}, next{}, other{};
+  first.client = next.client = 2; first.sequence = 1; next.sequence = 2;
+  other.client = 3; other.sequence = 3;
+  holds.holdRecord(first.sequence, 100, 68);
+  CHECK(!holds.ready(first, 167) && holds.ready(first, 168) && holds.ready(next, 100));
+  holds.holdRecord(next.sequence, 100, UINT32_MAX);
+  CHECK(!holds.ready(next, 159) && holds.ready(next, 160));
+  holds.holdNode(2);
+  CHECK(!holds.ready(first, 200) && !holds.ready(next, 200) && holds.ready(other, 100));
+  holds.synced();
+  CHECK(holds.ready(first, 200) && !holds.ready(first, 167));
+  holds.holdNode(2);
+  holds.retryNode(2);
+  CHECK(holds.ready(first, 200));
   uint32_t delay = 0;
   for (uint32_t next : {2, 4, 8, 16, 32, 64, 128, 256, 300, 300}) {
     delay = retrySeconds(delay);
     CHECK(delay == next);
   }
+}
+
+static void websiteDurableTests() {
+  using namespace gw::adaptive::website;
+  static Outbox box, restarted;
+  MemoryFile f;
+  CHECK(box.begin(f, 256) == nullptr);
+  const auto first = bytes(checkpoint(DAY, 0, 500));
+  auto record = stored(2, first);
+  record.identityTag = 0x12345678;
+  CHECK(box.admit(record) == Admit::STORED);
+  const uint32_t generation = record.generation;
+  CHECK(!quarantined(record, 0, generation, 0x12345678));
+  CHECK(quarantined(record, 0, generation, 0xabcdef01));
+
+  // All records after a held head can finish and persist across a restart.
+  for (uint32_t i = 0; i < 81; ++i) {
+    record = stored(3, bytes(checkpoint(DAY + i, 0, 500 + i)));
+    record.identityTag = 0xabcdef01;
+    CHECK(box.admit(record) == Admit::STORED);
+  }
+  for (uint32_t seq = box.lastSequence(); seq > 1; --seq) {
+    SlotState state;
+    state.retired = Retired::Accepted;
+    CHECK(box.updateState(seq, state));
+  }
+  CHECK(restarted.begin(f, 256) == nullptr && restarted.consumed() == 0);
+  unsigned reposts = 0;
+  for (uint32_t seq = 2; seq <= restarted.lastSequence(); ++seq) {
+    SlotState state;
+    if (!restarted.readState(seq, state) || state.retired == Retired::None) ++reposts;
+  }
+  CHECK(reposts == 0 && restarted.lastSequence() == 82);
+
+  SlotState head;
+  CHECK(restarted.readState(1, head) && head.retired == Retired::None);
+  CHECK(restarted.read(1, record) && record.identityTag == 0x12345678);
+  CHECK(resolveQuarantined(restarted, record, head, generation, 0xabcdef01, 0x12345678, false) == Resolution::Ineligible);
+  f.failMetadata = true;
+  CHECK(resolveQuarantined(restarted, record, head, generation, 0xabcdef01, 0xabcdef01, false) == Resolution::StorageError);
+  CHECK(restarted.readState(1, head) && !head.attachment && head.retired == Retired::None);
+  f.failMetadata = false;
+  CHECK(resolveQuarantined(restarted, record, head, generation, 0xabcdef01, 0xabcdef01, false) == Resolution::Applied);
+  CHECK(restarted.readState(1, head) && head.attachment == 0xabcdef01 &&
+        !quarantined(record, head.attachment, generation, 0xabcdef01));
+  CHECK(resolveQuarantined(restarted, record, head, generation, 0x87654321, 0, true) == Resolution::Applied);
+  CHECK(restarted.readState(1, head) && head.retired == Retired::Discarded);
+  uint32_t end = restarted.consumed();
+  for (uint32_t seq = end + 1; seq <= restarted.lastSequence(); ++seq) {
+    SlotState state;
+    if (restarted.readState(seq, state)) end = Outbox::contiguousRelease(end, seq, state.retired);
+  }
+  CHECK(end == 82 && restarted.consume(end));
+
+  // Verify NVS persistence before using a new fallback tag.
+  IdentityState identity{generation, 0x12345678, true};
+  CHECK(!rememberFingerprint(identity, generation, 0xabcdef01, [](const void *, size_t) { return false; }));
+  CHECK(identity.fingerprint == 0x12345678 && restarted.consumed() == 82);
+  CHECK(rememberFingerprint(identity, generation, 0xabcdef01, [&](const void *data, size_t size) {
+    const auto *value = static_cast<const uint8_t *>(data);
+    return size == 8 && get32(value) == generation && get32(value + 4) == 0xabcdef01;
+  }));
+  CHECK(identity.fingerprint == 0xabcdef01);
+
+  // Legacy rings have the same size and their original CRC layout is readable.
+  MemoryFile legacy;
+  CHECK(legacy.create(8 * kSlotBytes));
+  uint8_t slot[kSlotBytes];
+  record = stored(2, first);
+  record.sequence = 1;
+  encodeSlot(record, slot);
+  slot[2] = 1;
+  memset(slot + 58, 0, 6);
+  put32(slot + 54, crc32(slot, 54));
+  CHECK(legacy.write(0, slot, sizeof(slot)));
+  CHECK(box.begin(legacy, 8) == nullptr && box.lastSequence() == 1);
+  CHECK(box.read(1, record) && !record.identityTag && quarantined(record, 0, generation, 0xabcdef01));
+  record.identityTag = 0xabcdef01;
+  CHECK(box.admit(record) == Admit::STORED); // New identity in a reused node and capture slot.
+  CHECK(legacy.last == 2);
+  legacy.data[kSlotBytes + 24] ^= 1; // CRC failure in an acknowledged last slot.
+  CHECK(box.inspect(2, record) == SlotRead::Damaged);
+  SlotState damaged;
+  CHECK(box.readState(2, damaged));
+  CHECK(box.noteDamaged(2, damaged) && box.noteDamaged(2, damaged) && box.noteDamaged(2, damaged));
+  CHECK(damaged.failedReads == 3 && damaged.retired == Retired::None && !damaged.failedOnTwoBoots);
+  CHECK(restarted.begin(legacy, 8) == nullptr && restarted.lastSequence() == 2);
+  CHECK(restarted.readState(2, damaged) && damaged.failedReads == 3);
+  CHECK(restarted.inspect(2, record) == SlotRead::Damaged && restarted.noteDamaged(2, damaged) &&
+        damaged.failedOnTwoBoots && damaged.retired == Retired::Lost);
+  CHECK(restarted.consumed() == 0);
+
+  MemoryFile quota;
+  CHECK(box.begin(quota, 8) == nullptr);
+  for (unsigned i = 0; i < 4; ++i)
+    CHECK(box.admit(stored(2, bytes(checkpoint(DAY + i, 0, 500 + i)))) == Admit::STORED);
+  CHECK(box.admit(stored(2, bytes(checkpoint(DAY + 4, 0, 504)))) == Admit::NOT_ADMITTED);
+  CHECK(box.admit(stored(3, first)) == Admit::STORED && box.lastSequence() == 5);
+}
+
+static void websiteSyncTests() {
+  using namespace gw::adaptive::website;
+  std::string text, escaped;
+  for (unsigned i = 0; i < 80; ++i) { text += "\xF0\x9F\x94\x8B"; escaped += "\\uD83D\\uDD0B"; }
+  const std::string id(64, 'A'), meter(64, 'B'), profile(64, 'C'), plant(64, 'D');
+  auto base = [&](const std::string &name) {
+    return "\"device_id\":\"" + id + "\",\"meter_id\":\"" + meter + "\",\"meter_profile\":\"" + profile +
+        "\",\"plant\":\"" + plant + "\",\"display_name\":\"" + name + "\",\"location\":\"" + name + "\"";
+  };
+  std::string payload = "{\"poll_interval_s\":60,\"bindings\":[";
+  char fingerprint[9];
+  fingerprintText(app::deviceFingerprint(id.c_str()), fingerprint);
+  for (unsigned n = 2; n <= kLastNode; ++n) {
+    if (n > 2) payload += ',';
+    payload += "{\"lora_node_id\":" + std::to_string(n) + ",\"device_fingerprint\":\"" + fingerprint + "\"," + base(text) + "}";
+  }
+  payload += "],\"candidates\":[";
+  const size_t candidateStart = payload.size();
+  for (size_t n = 0; n < kMaxCandidates; ++n) {
+    if (n) payload += ',';
+    payload += "{" + base(n % 2 ? escaped : text) + "}";
+  }
+  payload += "],\"candidates_truncated\":true}";
+  struct Reader {
+    const std::string &s;
+    size_t at = 0;
+    int read() { return at == s.size() ? -1 : uint8_t(s[at++]); }
+  };
+  CHECK(payload.size() > 32 * 1024 && payload.size() < kSyncBodyMax);
+  for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    std::string wire = payload;
+    if (scenario == 2) wire.insert(candidateStart, "{\"display_name\":\"" + std::string(kSyncRowMax, 'Z') + "\"},");
+    Reader reader{wire};
+    size_t bound = 0, candidate = 0, cacheBytes = kCacheHeader + kCacheFooter;
+    bool unavailable = false, tail = false, poll = false, truncated = false;
+    CHECK(readSync(reader, [&](bool binding, const char *row, size_t size) {
+      const std::string json(row, size);
+      if (binding) ++bound; else ++candidate;
+      CHECK(json.find(id) != std::string::npos && json.find(meter) != std::string::npos &&
+            json.find(profile) != std::string::npos && json.find(plant) != std::string::npos);
+      CHECK(json.find(text) != std::string::npos || json.find(escaped) != std::string::npos);
+      Card card;
+      strcpy(card.identity.device, id.c_str()); strcpy(card.identity.meter, meter.c_str());
+      strcpy(card.identity.profile, profile.c_str()); strcpy(card.plant, plant.c_str());
+      strcpy(card.name, text.c_str()); strcpy(card.location, text.c_str());
+      if (binding) {
+        card.node = uint16_t(bound + 1);
+        card.fingerprint = app::deviceFingerprint(id.c_str());
+      }
+      uint8_t packed[kPackedCardMax];
+      const auto written = encodeCard(card, packed, sizeof(packed));
+      CHECK(written == sizeof(packed));
+      Card roundtrip;
+      CHECK(decodeCard(packed, written, roundtrip) == written &&
+            !strcmp(roundtrip.name, text.c_str()) && !strcmp(roundtrip.location, text.c_str()));
+      if (binding) cacheBytes += written;
+      return binding || scenario != 1;
+    }, [&](const char *key, const char *value, size_t size) {
+      if (!strcmp(key, "\"poll_interval_s\"")) poll = std::string(value, size) == "60";
+      if (!strcmp(key, "\"candidates_truncated\"")) truncated = std::string(value, size) == "true";
+    }, unavailable, tail));
+    CHECK(bound == kLastNode - 1 && cacheBytes == kBindingCacheMax && poll && truncated && !tail);
+    CHECK(unavailable == (scenario != 0) && candidate == (scenario == 0 ? kMaxCandidates : scenario == 1 ? 1 : 0));
+  }
+}
+
+static void serialLineTests() {
+  gw::SerialLine<8> input;
+  for (char c : std::string("command")) CHECK(input.push(c) == gw::SerialLineResult::Reading);
+  CHECK(input.push('x') == gw::SerialLineResult::Reading && input.data()[0] == 0);
+  CHECK(input.push('\r') == gw::SerialLineResult::Rejected);
+  CHECK(input.push('\n') == gw::SerialLineResult::Reading);
+  CHECK(input.push('o') == gw::SerialLineResult::Reading && input.push('k') == gw::SerialLineResult::Reading);
+  CHECK(input.push('\n') == gw::SerialLineResult::Ready && !strcmp(input.data(), "ok"));
+  input.clear();
+  for (unsigned i = 0; i < 8; ++i) CHECK(!input.data()[i]);
 }
 
 int main() {
@@ -470,6 +690,9 @@ int main() {
   accessTests();
   europeTests();
   websiteTests();
+  websiteDurableTests();
+  websiteSyncTests();
+  serialLineTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

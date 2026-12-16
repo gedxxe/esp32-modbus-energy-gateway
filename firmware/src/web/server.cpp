@@ -8,6 +8,8 @@
 #include <Preferences.h>
 #include "core/access_settings.h"
 #include "app/oled_status.h"
+#include "serial_line.h"
+#include <cstddef>
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
@@ -27,6 +29,37 @@ uint32_t commandId = 0;
 View view;
 #endif
 bool webReady = false;
+
+// ArduinoJson owns decoded strings even on parse failure. Track allocation
+// lengths so both discarded reallocations and document destruction wipe them.
+class ProvisionAllocator final : public ArduinoJson::Allocator {
+  struct alignas(std::max_align_t) Header { size_t size; };
+ public:
+  void *allocate(size_t size) override {
+    if (size > SIZE_MAX - sizeof(Header)) return nullptr;
+    auto *p = static_cast<Header *>(malloc(sizeof(Header) + size));
+    if (!p) return nullptr;
+    p->size = size;
+    return p + 1;
+  }
+  void deallocate(void *ptr) override {
+    if (!ptr) return;
+    auto *p = static_cast<Header *>(ptr) - 1;
+    wipe(ptr, p->size);
+    free(p);
+  }
+  void *reallocate(void *ptr, size_t size) override {
+    if (!size) { deallocate(ptr); return nullptr; }
+    if (!ptr) return allocate(size);
+    void *next = allocate(size);
+    if (!next) return nullptr;
+    const size_t old = (static_cast<Header *>(ptr) - 1)->size;
+    memcpy(next, ptr, old < size ? old : size);
+    deallocate(ptr);
+    return next;
+  }
+};
+
 #if defined(GATEWAY_STACK_ADAPTIVE)
 bool localDashboard(httpd_req_t *req) {
   sockaddr_storage local{};
@@ -344,7 +377,8 @@ esp_err_t command(httpd_req_t *req) {
     }
     pos += size_t(n);
   }
-  JsonDocument d;
+  ProvisionAllocator allocator;
+  JsonDocument d(&allocator);
   DeserializationError e = deserializeJson(d, body, pos, DeserializationOption::NestingLimit(4));
   wipe(body, sizeof(body));
   if (e)
@@ -625,17 +659,20 @@ void startWeb() {
 }
 void serviceWeb() {
   // Long enough for a website credentials file on one line.
-  static char line[512]{};
-  static size_t used = 0;
+  static SerialLine<512> input;
   while (Serial.available()) {
-    char ch = char(Serial.read());
-    if (ch == '\r' || ch == '\n') {
-      line[used] = 0;
-      if (!used) continue;
+    const auto result = input.push(char(Serial.read()));
+    if (result == SerialLineResult::Rejected) {
+      Serial.println("OUTPUT: command rejected: line too long or contains a NUL byte");
+      continue;
+    }
+    if (result == SerialLineResult::Ready) {
+      char *line = input.data();
       if (!strcmp(line, "help"))
         Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help"
 #if defined(GATEWAY_STACK_ADAPTIVE)
                        " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
+                       " | website-quarantine | website-attach <node> <device_id> | website-discard <node>"
 #endif
                        ". Other settings use the authorized local dashboard.");
       else if (!strcmp(line, "status")) {
@@ -655,10 +692,8 @@ void serviceWeb() {
       else if (!strncmp(line, "website-", 8))
         adaptiveSerialWebsite(line);
 #endif
-      wipe(line, sizeof(line));
-      used = 0;
-    } else if (used < sizeof(line) - 1)
-      line[used++] = ch;
+      input.clear();
+    }
   }
   if (!webReady)
     delay(10);

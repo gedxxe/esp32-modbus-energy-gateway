@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
+#include "adaptive/website_sync.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <LittleFS.h>
+#include <atomic>
 #include <WiFi.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
@@ -13,18 +16,22 @@
 #include <nvs_flash.h>
 #include <algorithm>
 #include <cctype>
+#include <ctime>
 #include <memory>
 #include <new>
+#include <strings.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "core/bytes.h"
+#include "app/runtime.h"
 
 namespace gw::adaptive::website {
 namespace {
 constexpr char kNamespace[] = "gw_website", kPartition[] = "gw_nvs";
 constexpr char kCredentials[] = "credentials", kWifi[] = "wifi", kCache[] = "bindings";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
-constexpr size_t kRequestMax = 16 * 1024, kResponseMax = 32 * 1024;
+constexpr size_t kRequestMax = 16 * 1024;
+constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t kTlsFree = 56000, kTlsLargest = 24000, kHeapReserve = 20000;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
@@ -86,10 +93,6 @@ struct Forward {
   uint32_t at = 0;
   const char *state = nullptr;
 };
-struct Pin {
-  uint32_t generation = 0;
-  uint8_t identity[32]{};
-};
 struct SettingsUpdate {
   bool isWifi = false;
   Credentials credentials;
@@ -97,7 +100,13 @@ struct SettingsUpdate {
   ~SettingsUpdate() { gw::wipe(&credentials, sizeof(credentials)); gw::wipe(&wifi, sizeof(wifi)); }
 };
 
-SemaphoreHandle_t mutex = nullptr;
+SemaphoreHandle_t mutex = nullptr, cardQueryMutex = nullptr, cardDone = nullptr;
+struct CardQuery {
+  uint32_t ticket = 0, answered = 0, generation = 0;
+  uint16_t node = 0;
+  Card card;
+};
+CardQuery query;
 struct Lock {
   Lock() { xSemaphoreTake(mutex, portMAX_DELAY); }
   ~Lock() { xSemaphoreGive(mutex); }
@@ -108,32 +117,65 @@ WifiSettings wifi;
 uint32_t activeScope = 0;
 uint32_t configRevision = 0, wifiRevision = 0, revision = 1, completedSyncRevision = 0;
 std::unique_ptr<SettingsUpdate> settingsUpdate;
-Buffer bindings, candidates, pendingCache;
+Buffer candidates;
+struct BindingRow { uint32_t offset = 0; uint16_t length = 0; };
+struct BindingIndex {
+  uint32_t generation = 0;
+  bool loaded = false;
+  BindingRow rows[kLastNode + 1]{};
+  uint32_t tags[kLastNode + 1]{};
+};
+BindingIndex bindings;
+struct PendingCache {
+  uint32_t scope = 0;
+  bool changed = false, candidatesUnavailable = false, candidatesTruncated = false;
+  Buffer candidates;
+};
+PendingCache pendingCache;
 bool cachePending = false, cacheFailed = false;
 uint32_t pendingRevision = 0;
 Forward forwards[kLastNode + 1]{};
 IntentRef intents[kLastNode + 1]{};
 uint16_t wantBindNode = 0;
 BindingJob bindingReply;
-uint32_t pinSeq = 0, pinnedSeq = 0;
-uint16_t pinNode = 0;
-Pin wantPin;
-bool pinFailed = false;
-// Forwarding window, filled by the storage owner (the only outbox reader).
+// The storage owner publishes a small window. There is at most one pending
+// website completion until its independent outbox marker has verified.
 StoredRecord window[kWindow];
 uint8_t windowCount = 0;
-bool windowDirty = true, consumeWanted = false;
-// Finished sequences above the outbox cursor (forwarded or skipped). If the
-// set is full the newest entry is dropped; that record is sent again later
-// and the website answers 200 duplicate.
-uint32_t doneSeqs[kDoneCapacity]{};
-uint8_t doneCount = 0;
-// Records held after 403/404, retried after a pause.
-struct Held { uint32_t sequence = 0; uint64_t until = 0; };
-Held held[kWindow]{};
-// Clients whose records cannot be sent until the next sync (no binding,
-// fingerprint mismatch). The window skips them so other Clients continue.
-bool blockedNode[kLastNode + 1]{};
+bool windowDirty = true, quarantineBusy = false;
+struct Completion {
+  uint32_t sequence = 0;
+  uint16_t node = 0;
+  Retired kind = Retired::None;
+  char event[64]{}, code[24]{};
+};
+Completion completion;
+uint32_t inFlight = 0;
+ForwardingHolds holds;
+uint32_t quotaRefusals[kLastNode + 1]{};
+struct QuarantineCount { uint32_t count = 0, tag = 0; };
+QuarantineCount quarantine[kLastNode + 1]{};
+struct QuarantineJob {
+  QuarantineAction action = QuarantineAction::List;
+  uint16_t node = 0;
+  char device[65]{};
+  bool pending = false;
+};
+QuarantineJob quarantineJob;
+
+struct ReportedIdentity {
+  std::atomic<uint32_t> generation{0}, fingerprint{0};
+  std::atomic<bool> seen{false};
+};
+ReportedIdentity reports[kLastNode + 1]{}, verifiedIdentity[kLastNode + 1]{};
+IdentityState identities[kLastNode + 1]{};  // Storage owner only.
+uint16_t identityNext = 2;
+struct DeliveryDiagnostics {
+  uint32_t rejected = 0, lastRejectedSequence = 0, retiredLost = 0, lostThrough = 0;
+  char event[64]{}, code[24]{};
+};
+DeliveryDiagnostics savedDiagnostics;
+bool diagnosticsLoaded = false;
 bool nvsReady = false;
 
 uint32_t credentialScope(const Credentials &c) {
@@ -147,27 +189,106 @@ bool pendingLocked(uint16_t node, uint32_t generation) {
 }
 void keyFor(char (&key)[10], char prefix, uint16_t node) { snprintf(key, sizeof(key), "%c%u", prefix, unsigned(node)); }
 
-bool same(const Buffer &a, const Buffer &b) {
-  return a.size == b.size && (!a.size || !memcmp(a.data.get(), b.data.get(), a.size));
-}
+// Both the outbound website task and the storage owner may read the verified
+// binding cache. HTTP requests obtain a copy through the storage owner.
 bool bindingLocked(uint32_t generation, uint16_t node, Card &card) {
-  if (!bindings.size || get32(bindings.data.get() + 8) != generation) return false;
-  const size_t end = bindings.size - kCacheFooter;
+  if (!nodeId(node) || bindings.generation != generation) return false;
+  const BindingRow row = bindings.rows[node];
+  if (!row.length) return false;
+  uint8_t bytes[kPackedCardMax];
+  File file = LittleFS.open(kBindingFile, "r");
+  return file && file.seek(row.offset) && file.read(bytes, row.length) == row.length &&
+      decodeCard(bytes, row.length, card) == row.length && card.node == node &&
+      card.fingerprint == bindings.tags[node];
+}
+
+// Compare the streamed snapshot against the active file. Open the staging
+// file only at the first difference, so an unchanged poll does not erase
+// flash. The storage owner validates the complete result before activation.
+class BindingStage {
+ public:
+  bool append(const uint8_t *bytes, size_t size) {
+    if (size > kPackedCardMax) return false;
+    if (!staged_) {
+      uint8_t previous[kPackedCardMax];
+      if (prior_ && prior_.read(previous, size) == size && !memcmp(previous, bytes, size)) {
+        offset_ += size;
+        return true;
+      }
+      if (!copyPrefix()) return false;
+    }
+    if (staged_.write(bytes, size) != size) return false;
+    offset_ += size;
+    return true;
+  }
+
+  bool finish() {
+    // Removing rows can leave a verified prefix with bytes beyond it. The
+    // staged replacement must end at the newly computed footer.
+    if (!staged_ && prior_ && prior_.size() != offset_ && !copyPrefix()) return false;
+    changed = bool(staged_);
+    staged_.close();
+    prior_.close();
+    return true;
+  }
+
+  bool changed = false;
+
+ private:
+  bool copyPrefix() {
+    staged_ = LittleFS.open(kBindingTemp, "w");
+    if (!staged_) return false;
+    if (offset_ && (!prior_ || !prior_.seek(0))) return false;
+    uint8_t chunk[256];
+    for (size_t copied = 0; copied < offset_;) {
+      const size_t n = std::min(sizeof(chunk), offset_ - copied);
+      if (prior_.read(chunk, n) != n || staged_.write(chunk, n) != n) return false;
+      copied += n;
+    }
+    prior_.close();
+    return true;
+  }
+
+  File prior_ = LittleFS.open(kBindingFile, "r");
+  File staged_;
+  size_t offset_ = 0;
+};
+
+bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
+  File file = LittleFS.open(path, "r");
+  const size_t size = file ? file.size() : 0;
+  if (size < kCacheHeader + kCacheFooter || size > kBindingCacheMax) return false;
+  uint8_t header[kCacheHeader];
+  if (file.read(header, sizeof(header)) != sizeof(header) || memcmp(header, "WC01", 4) ||
+      get32(header + 4) != scope) return false;
+  out = {};
+  out.generation = get32(header + 8);
+  uint32_t checksum = crc32(header, sizeof(header));
+  const size_t end = size - kCacheFooter;
   for (size_t pos = kCacheHeader; pos < end;) {
-    const bool match = get16(bindings.data.get() + pos) == node;
-    const size_t n = decodeCard(bindings.data.get() + pos, end - pos, card);
-    if (!n) return false;
-    if (match) return true;
+    uint8_t bytes[kPackedCardMax];
+    const size_t want = std::min(sizeof(bytes), end - pos);
+    if (!file.seek(pos) || file.read(bytes, want) != want) return false;
+    Card card;
+    const size_t n = decodeCard(bytes, want, card);
+    if (!n || !nodeId(card.node) || out.rows[card.node].length) return false;
+    out.rows[card.node] = {uint32_t(pos), uint16_t(n)};
+    out.tags[card.node] = card.fingerprint;
+    checksum = crc32(bytes, n, checksum);
     pos += n;
   }
-  return false;
+  uint8_t footer[kCacheFooter];
+  if (!file.seek(end) || file.read(footer, sizeof(footer)) != sizeof(footer) || get32(footer) != checksum)
+    return false;
+  out.loaded = true;
+  return true;
 }
-bool candidateLocked(unsigned index, Card &out, const char *device) {
+bool candidateLocked(unsigned index, Card &out) {
   if (!published.online) return false;
   for (size_t pos = 0; pos < candidates.size;) {
     const size_t n = decodeCard(candidates.data.get() + pos, candidates.size - pos, out);
     if (!n) break;
-    if (device ? !strcmp(out.identity.device, device) : index-- == 0) return true;
+    if (index-- == 0) return true;
     pos += n;
   }
   return false;
@@ -182,6 +303,44 @@ bool writeVerified(const char *key, const void *value, size_t size, bool secret 
   if (secret) gw::wipe(back.get(), size);
   return ok;
 }
+bool loadDiagnostics() {
+  if (diagnosticsLoaded) return true;
+  nvs_handle_t handle;
+  if (!nvsReady || nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &handle) != ESP_OK) return false;
+  DeliveryDiagnostics saved;
+  size_t size = sizeof(saved);
+  const esp_err_t result = nvs_get_blob(handle, "delivery", &saved, &size);
+  nvs_close(handle);
+  if (result != ESP_ERR_NVS_NOT_FOUND &&
+      (result != ESP_OK || size != sizeof(saved) || !memchr(saved.event, 0, sizeof(saved.event)) ||
+       !memchr(saved.code, 0, sizeof(saved.code)))) return false;
+  if (result == ESP_OK) savedDiagnostics = saved;
+  diagnosticsLoaded = true;
+  Lock lock;
+  published.skippedRecords = savedDiagnostics.rejected;
+  published.parkedSequence = savedDiagnostics.lastRejectedSequence;
+  published.lostRecords = savedDiagnostics.retiredLost;
+  strlcpy(published.lastRejectedEvent, savedDiagnostics.event, sizeof(published.lastRejectedEvent));
+  strlcpy(published.lastRejectedCode, savedDiagnostics.code, sizeof(published.lastRejectedCode));
+  return true;
+}
+
+bool persistRejection(const Completion &item) {
+  if (!loadDiagnostics()) return false;
+  if (savedDiagnostics.lastRejectedSequence == item.sequence &&
+      !strcmp(savedDiagnostics.event, item.event) && !strcmp(savedDiagnostics.code, item.code)) return true;
+  DeliveryDiagnostics next = savedDiagnostics;
+  ++next.rejected;
+  next.lastRejectedSequence = item.sequence;
+  strlcpy(next.event, item.event, sizeof(next.event));
+  strlcpy(next.code, item.code, sizeof(next.code));
+  // Persist the rejection before the completion marker. If we lose power
+  // between the two writes, replaying the same rejection counts it once.
+  if (!writeVerified("delivery", &next, sizeof(next))) return false;
+  savedDiagnostics = next;
+  return true;
+}
+
 void setState(const char *state, bool online, const char *error = nullptr) {
   Lock lock;
   strlcpy(published.state, state, sizeof(published.state));
@@ -219,9 +378,28 @@ struct Http {
   ~Http() { if (handle) esp_http_client_cleanup(handle); }
 };
 
-int post(const Credentials &config, const char *body, size_t length, Buffer *response = nullptr) {
+struct ResponseHeaders {
+  uint32_t retryAfter = UINT32_MAX;
+  static esp_err_t event(esp_http_client_event_t *event) {
+    if (event->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(event->header_key, "Retry-After")) {
+      auto &self = *static_cast<ResponseHeaders *>(event->user_data);
+      self.retryAfter = retryAfterSeconds(event->header_value);
+      if (self.retryAfter == UINT32_MAX) {
+        struct tm date{};
+        const char *end = strptime(event->header_value, "%a, %d %b %Y %H:%M:%S GMT", &date);
+        if (end && !*end) {
+          const int64_t wait = int64_t(timegm(&date)) - int64_t(time(nullptr));
+          self.retryAfter = uint32_t(std::clamp<int64_t>(wait, 0, UINT32_MAX));
+        }
+      }
+    }
+    return ESP_OK;
+  }
+};
+
+int openPost(Http &http, const Credentials &config, const char *body, size_t length,
+             int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
   if (!length || length > kRequestMax) return 0;
-  const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   esp_http_client_config_t options{};
   options.url = config.endpoint;
   options.method = HTTP_METHOD_POST;
@@ -230,7 +408,9 @@ int post(const Credentials &config, const char *body, size_t length, Buffer *res
   options.crt_bundle_attach = esp_crt_bundle_attach;
   options.buffer_size = 1024;
   options.buffer_size_tx = 1024;
-  Http http{esp_http_client_init(&options)};
+  options.event_handler = ResponseHeaders::event;
+  options.user_data = &responseHeaders;
+  http.handle = esp_http_client_init(&options);
   if (!http.handle) return 0;
   char authorization[sizeof(config.bearer) + 7];
   snprintf(authorization, sizeof(authorization), "Bearer %s", config.bearer);
@@ -245,24 +425,60 @@ int post(const Credentials &config, const char *body, size_t length, Buffer *res
     if (n <= 0) return 0;
     pos += size_t(n);
   }
-  const int64_t declared = esp_http_client_fetch_headers(http.handle);
+  declared = esp_http_client_fetch_headers(http.handle);
   if (declared < 0 || esp_timer_get_time() >= deadline) return 0;
-  const int code = esp_http_client_get_status_code(http.handle);
-  if (code != 200 || !response) return code;
-  if (declared > int64_t(kResponseMax)) return -1;
+  return esp_http_client_get_status_code(http.handle);
+}
+
+int readHttp(Http &http, int64_t deadline, char *out, size_t capacity) {
+  const int64_t remainingMs = (deadline - esp_timer_get_time()) / 1000;
+  if (remainingMs <= 0) return -1;
+  esp_http_client_set_timeout_ms(http.handle, int(std::min<int64_t>(kIoTimeoutMs, remainingMs)));
+  return esp_http_client_read(http.handle, out, capacity);
+}
+
+int post(const Credentials &config, const char *body, size_t length, Buffer *response = nullptr,
+         size_t limit = 0, uint32_t *retryAfter = nullptr) {
+  ResponseHeaders headers;
+  Http http;
+  const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
+  int64_t declared = 0;
+  const int code = openPost(http, config, body, length, deadline, declared, headers);
+  if (retryAfter) *retryAfter = headers.retryAfter;
+  if (!code || !response) return code;
+  // Status-only node holds remain node holds even if their error body is large.
+  if (code == 403 || code == 404) return code;
+  if (declared > int64_t(limit)) return -1;
   uint8_t chunk[1024];
-  for (;;) {
-    const int64_t remainingMs = (deadline - esp_timer_get_time()) / 1000;
-    if (remainingMs <= 0) return 0;
-    esp_http_client_set_timeout_ms(http.handle, int(std::min<int64_t>(kIoTimeoutMs, remainingMs)));
-    // fetch_headers can cache all or part of the body from the same packet.
-    // Drain that buffer even if the parser already reports a complete body.
-    const int n = esp_http_client_read(http.handle, reinterpret_cast<char *>(chunk), sizeof(chunk));
+  while (response->size < limit) {
+    const int n = readHttp(http, deadline, reinterpret_cast<char *>(chunk),
+                           std::min(sizeof(chunk), limit - response->size));
     if (n < 0) return 0;
     if (!n) return esp_http_client_is_complete_data_received(http.handle) ? code : 0;
-    if (!response->add(chunk, size_t(n), kResponseMax)) return -1;
+    if (!response->add(chunk, size_t(n), limit)) return -1;
   }
+  return esp_http_client_is_complete_data_received(http.handle) ? code : -1;
 }
+
+struct SyncInput {
+  Http &http;
+  int64_t deadline;
+  char buffer[512];
+  size_t pos = 0, size = 0;
+  bool complete = false;
+  int read() {
+    if (pos == size) {
+      const int n = readHttp(http, deadline, buffer, sizeof(buffer));
+      if (n <= 0) {
+        complete = n == 0 && esp_http_client_is_complete_data_received(http.handle);
+        return -1;
+      }
+      pos = 0;
+      size = size_t(n);
+    }
+    return uint8_t(buffer[pos++]);
+  }
+};
 
 bool readCard(JsonObjectConst item, bool bound, Card &c) {
   auto copy = [&](const char *key, char *out, size_t size) {
@@ -288,18 +504,6 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool packCards(JsonArrayConst items, bool bound, Buffer &out) {
-  if (items.isNull()) return false;
-  uint8_t row[6 + 4 * 65 + 2 * 321];
-  for (JsonObjectConst item : items) {
-    Card c;
-    if (!readCard(item, bound, c)) return false;
-    const size_t n = encodeCard(c, row, sizeof(row));
-    if (!n || !out.add(row, n, kMaxCache - (bound ? kCacheFooter : 0))) return false;
-  }
-  return true;
-}
-
 bool makeSync(const GatewayStatus &gateway, String &body) {
   JsonDocument doc(&allocator);
   doc["action"] = "sync";
@@ -307,83 +511,152 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
   doc["network_id"] = gateway.network;
   doc["region"] = static_cast<const char *>(gateway.region);
   doc["frequency_khz"] = gateway.frequencyKhz;
-  JsonArray nodes = doc["nodes"].to<JsonArray>();
-  const uint64_t now = uint64_t(esp_timer_get_time());
-  for (uint16_t i = 0; i < gateway.population; ++i) {
-    ClientState c;
-    if (!client(i, c) || !c.contact || !nodeId(c.id) || !c.metrics ||
-        !std::isfinite(c.rssi) || !std::isfinite(c.snr)) continue;
-    auto item = nodes.add<JsonObject>();
-    item["lora_node_id"] = c.id;
-    item["seen_age_s"] = now > c.contactUs ? (now - c.contactUs) / 1000000 : 0;
-    item["rssi"] = c.rssi;
-    item["snr"] = c.snr;
-    item["status_flags"] = c.statusFlags;
-    if (c.reportsFingerprint) {
-      char hex[9];
-      fingerprintText(c.deviceFingerprint, hex);
-      item["device_fingerprint"] = hex;
-    } else item["device_fingerprint"] = nullptr;
+  View diagnostics;
+  view(diagnostics);
+  auto info = doc["diagnostics"].to<JsonObject>();
+  info["rejected_records"] = diagnostics.skippedRecords;
+  if (diagnostics.skippedRecords) {
+    info["last_rejected_event_id"] = diagnostics.lastRejectedEvent;
+    info["last_rejected_code"] = diagnostics.lastRejectedCode;
   }
-  const size_t n = measureJson(doc);
-  return !doc.overflowed() && n <= kRequestMax && body.reserve(n) && serializeJson(doc, body) == n;
+  info["quarantined_records"] = diagnostics.quarantinedRecords;
+  info["lost_records"] = diagnostics.lostRecords;
+  info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
+  const size_t headerSize = measureJson(doc);
+  if (doc.overflowed() || !body.reserve(std::min(kRequestMax, gateway.population * 180u + size_t(400))) ||
+      serializeJson(doc, body) != headerSize) return false;
+  body.remove(body.length() - 1);
+  if (!body.concat(",\"nodes\":[")) return false;
+
+  const uint64_t now = uint64_t(esp_timer_get_time());
+  bool comma = false;
+  // Large optional counters can push 127 diagnostic rows over the 16 KiB
+  // server request limit. Continue at the first unsent row on the next poll.
+  static uint16_t start = 0;
+  for (uint16_t i = 0; i < gateway.population; ++i) {
+    const uint16_t pos = (start + i) % gateway.population;
+    ClientState c;
+    if (!client(pos, c) || !c.contact || !nodeId(c.id) || !c.metrics ||
+        !std::isfinite(c.rssi) || !std::isfinite(c.snr)) continue;
+    char fingerprint[12] = "null";
+    if (c.reportsFingerprint) {
+      snprintf(fingerprint, sizeof(fingerprint), "\"%08lx\"", (unsigned long)c.deviceFingerprint);
+    }
+    uint32_t quota, held;
+    {
+      Lock lock;
+      quota = quotaRefusals[c.id];
+      held = quarantine[c.id].count;
+    }
+    char counts[80]{};
+    if (quota || held) snprintf(counts, sizeof(counts),
+        ",\"quota_not_admitted\":%lu,\"quarantined_records\":%lu", (unsigned long)quota, (unsigned long)held);
+    const uint64_t age = now > c.contactUs ? (now - c.contactUs) / 1000000 : 0;
+    char row[236];
+    const int n = snprintf(row, sizeof(row),
+        "%s{\"lora_node_id\":%u,\"seen_age_s\":%lu,\"rssi\":%g,\"snr\":%g,"
+        "\"status_flags\":%u,\"device_fingerprint\":%s%s}",
+        comma ? "," : "", unsigned(c.id), (unsigned long)std::min<uint64_t>(age, UINT32_MAX),
+        std::round(c.rssi * 4) / 4, std::round(c.snr * 4) / 4, unsigned(c.statusFlags), fingerprint, counts);
+    if (n <= 0 || size_t(n) >= sizeof(row)) return false;
+    if (body.length() + size_t(n) + 2 > kRequestMax) { start = pos; break; }
+    if (!body.concat(row, size_t(n))) return false;
+    comma = true;
+  }
+  return body.concat("]}");
 }
 
+void syncedLocked(uint32_t requestRevision);
+
 bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
-  Buffer response;
+  ResponseHeaders headers;
+  Http http;
+  int64_t declared = 0;
+  const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int code;
   {
     String body;
     if (!makeSync(gateway, body)) { setState("sync_error", false, "sync_request_capacity"); return false; }
-    code = post(config, body.c_str(), body.length(), &response);
+    code = openPost(http, config, body.c_str(), body.length(), deadline, declared, headers);
   }
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
     return false;
   }
-  Buffer incoming, available;
-  {
-    JsonDocument doc(&allocator);
-    if (deserializeJson(doc, response.data.get(), response.size, DeserializationOption::NestingLimit(4)) ||
-        !doc["poll_interval_s"].is<uint32_t>()) {
-      setState("sync_error", false, "sync_response_invalid_or_too_large");
-      return false;
-    }
-    const uint8_t zero[kCacheHeader]{};
-    const uint8_t trailer[kCacheFooter]{};
-    if (!incoming.add(zero, sizeof(zero), kMaxCache) ||
-        !packCards(doc["bindings"].as<JsonArrayConst>(), true, incoming) ||
-        !incoming.add(trailer, sizeof(trailer), kMaxCache) ||
-        !packCards(doc["candidates"].as<JsonArrayConst>(), false, available)) {
-      setState("sync_error", false, "sync_card_invalid_or_cache_full");
-      return false;
-    }
-    poll = std::clamp<uint32_t>(doc["poll_interval_s"].as<uint32_t>(), 5, 3600);
-  }
   const uint32_t scope = credentialScope(config);
-  sealCache(incoming.data.get(), incoming.size, scope, gateway.generationTag);
-  if (!validCache(incoming.data.get(), incoming.size, scope)) {
-    setState("sync_error", false, "sync_duplicate_node");
+  BindingStage stage;
+  uint8_t header[kCacheHeader] = {'W', 'C', '0', '1'};
+  put32(header + 4, scope);
+  put32(header + 8, gateway.generationTag);
+  if (!stage.append(header, sizeof(header))) {
+    setState("sync_error", false, "binding_cache_stage_failed");
     return false;
   }
-  {
+  uint32_t checksum = crc32(header, sizeof(header));
+  Buffer available;
+  bool unavailable = false, discardedTail = false, truncated = false, sawPoll = false;
+  SyncInput input{http, deadline, {}, 0, 0, false};
+  const bool parsed = readSync(input, [&](bool bound, const char *row, size_t length) {
+    JsonDocument doc(&allocator);
+    const auto nesting = DeserializationOption::NestingLimit(2);
+    if (unavailable && bound) available = {};
+    const auto error = deserializeJson(doc, row, length, nesting);
+    if (error == DeserializationError::NoMemory && bound && available.size) {
+      available = {};
+      unavailable = true;
+      if (deserializeJson(doc, row, length, nesting)) return false;
+    } else if (error) return false;
+    Card card;
+    if (!readCard(doc.as<JsonObjectConst>(), bound, card)) return false;
+    uint8_t packed[kPackedCardMax];
+    const size_t size = encodeCard(card, packed, sizeof(packed));
+    if (!size) return false;
+    if (!bound) return available.add(packed, size, kMaxCandidates * kPackedCardMax);
+    if (!stage.append(packed, size)) return false;
+    checksum = crc32(packed, size, checksum);
+    return true;
+  }, [&](const char *key, const char *value, size_t length) {
+    if (!strcmp(key, "\"poll_interval_s\"")) {
+      JsonDocument doc(&allocator);
+      sawPoll = !deserializeJson(doc, value, length) && doc.is<uint32_t>();
+      if (sawPoll) poll = std::clamp<uint32_t>(doc.as<uint32_t>(), 5, 3600);
+    }
+    if (!strcmp(key, "\"candidates_truncated\"")) {
+      if (length == 4 && !memcmp(value, "true", 4)) truncated = true;
+      else if (length != 5 || memcmp(value, "false", 5)) unavailable = true;
+    }
+  }, unavailable, discardedTail);
+  if (discardedTail && (!parsed || !sawPoll)) {
     Lock lock;
-    if (revision != requestRevision || cachePending) return false;
-    candidates = std::move(available);
-    if (!same(incoming, bindings)) {
-      pendingCache = std::move(incoming);
-      pendingRevision = requestRevision;
-      cachePending = true;
-      published.online = false;
-      strlcpy(published.state, "saving_bindings", sizeof(published.state));
-    } else {
-      completedSyncRevision = requestRevision;
-      published.lastSync = utc();
+    if (revision == requestRevision && bindings.loaded && bindings.generation == gateway.generationTag &&
+        activeScope == scope) {
+      candidates = {};
+      published.candidatesUnavailable = true;
+      published.candidatesTruncated = false;
       published.online = true;
+      completedSyncRevision = requestRevision;
       strlcpy(published.state, "online", sizeof(published.state));
+      return true;  // Preserve the previous verified bindings and node holds.
     }
   }
+  uint8_t footer[kCacheFooter];
+  put32(footer, checksum);
+  if (!parsed || (!input.complete && !discardedTail) || !sawPoll ||
+      !stage.append(footer, sizeof(footer)) || !stage.finish()) {
+    setState("sync_error", false, "sync_bindings_invalid_or_incomplete");
+    return false;
+  }
+  Lock lock;
+  if (revision != requestRevision || cachePending) return false;
+  pendingCache.scope = scope;
+  pendingCache.changed = stage.changed;
+  pendingCache.candidatesUnavailable = unavailable;
+  pendingCache.candidatesTruncated = truncated;
+  if (!unavailable) pendingCache.candidates = std::move(available);
+  pendingRevision = requestRevision;
+  cachePending = true;
+  wakeWebsiteStorage();
   return true;
 }
 
@@ -407,54 +680,42 @@ bool usableBinding(const GatewayStatus &gateway, uint16_t id, Card &card, Client
 struct Backoff {
   uint64_t until = 0;
   uint32_t delay = 0;
-  void retry() { delay = retrySeconds(delay); until = seconds() + delay; }
+  void retry(uint32_t minimum = 0) { delay = retrySeconds(delay); until = seconds() + std::max(delay, minimum); }
   void reset() { until = 0; delay = 0; }
   bool ready() const { return seconds() >= until; }
 };
 
-bool doneLocked(uint32_t sequence) {
-  for (uint8_t i = 0; i < doneCount; ++i) if (doneSeqs[i] == sequence) return true;
-  return false;
-}
-bool heldLocked(uint32_t sequence, uint64_t now) {
-  for (const auto &h : held) if (h.sequence == sequence && now < h.until) return true;
-  return false;
-}
-void hold(uint32_t sequence, uint32_t pauseSeconds) {
-  Lock lock;
-  Held *slot = &held[0];
-  for (auto &h : held) {
-    if (h.sequence == sequence || !h.sequence) { slot = &h; break; }
-    if (h.until < slot->until) slot = &h;
-  }
-  *slot = {sequence, seconds() + pauseSeconds};
-}
-void blockNode(uint16_t node, const char *state) {
-  forwardState(node, state);
-  if (!nodeId(node)) return;
-  Lock lock;
-  if (!blockedNode[node]) { blockedNode[node] = true; windowDirty = true; }
-}
-// A record is finished: forwarded (website stored it or already had it) or
-// skipped (the website can never accept it). Either way it may be released.
-void finish(const StoredRecord &record, bool forwardedOk, const char *state) {
-  if (forwardedOk) forwarded(record.client);
-  else forwardState(record.client, state);
-  Lock lock;
-  if (!doneLocked(record.sequence)) {
-    if (doneCount < kDoneCapacity) doneSeqs[doneCount++] = record.sequence;
-    else {
-      uint8_t newest = 0;
-      for (uint8_t i = 1; i < doneCount; ++i) if (doneSeqs[i] > doneSeqs[newest]) newest = i;
-      if (record.sequence < doneSeqs[newest]) doneSeqs[newest] = record.sequence;
-    }
-  }
-  if (!forwardedOk) {
-    ++published.skippedRecords;
-    published.parkedSequence = record.sequence;
-  }
-  consumeWanted = true;
+void syncedLocked(uint32_t requestRevision) {
+  holds.synced();
   windowDirty = true;
+  published.lastSync = utc();
+  published.online = true;
+  completedSyncRevision = requestRevision;
+  strlcpy(published.state, "online", sizeof(published.state));
+}
+
+struct IngestReply {
+  Delivery action = Delivery::Retry;
+  int status = 0;
+  uint32_t retryAfter = UINT32_MAX;
+  char code[24]{};
+};
+
+IngestReply ingest(const Credentials &config, const char *body, size_t size, const fort::iot::Event &event) {
+  IngestReply reply;
+  Buffer response;
+  reply.status = post(config, body, size, &response, kIngestResponseMax, &reply.retryAfter);
+  JsonDocument doc(&allocator);
+  if (singleJsonObject(response.data.get(), response.size) && !deserializeJson(doc, response.data.get(), response.size,
+                                        DeserializationOption::NestingLimit(4)) && doc.is<JsonObject>()) {
+    const JsonString code = doc["error"].as<JsonString>();
+    const JsonString receipt = doc["event_id"].as<JsonString>();
+    if (!code.isNull() && code.size() < sizeof(reply.code) && code.size() == strlen(code.c_str()))
+      memcpy(reply.code, code.c_str(), code.size() + 1);
+    const char *id = !receipt.isNull() && receipt.size() == strlen(receipt.c_str()) ? receipt.c_str() : "";
+    reply.action = delivery(reply.status, reply.code, id, event.id);
+  } else reply.action = delivery(reply.status, "", "", event.id);
+  return reply;
 }
 
 bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
@@ -463,25 +724,22 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
   uint8_t count;
   {
     Lock lock;
+    if (completion.sequence || quarantineBusy) return false;
     count = windowCount;
     for (uint8_t i = 0; i < count; ++i) records[i] = window[i];
   }
-  const uint64_t now = seconds();
   for (uint8_t i = 0; i < count; ++i) {
     const StoredRecord &record = records[i];
+    Card card;
     {
       Lock lock;
-      if (doneLocked(record.sequence) || heldLocked(record.sequence, now)) continue;
+      if (quarantineBusy || !holds.ready(record, seconds()) ||
+          pendingLocked(record.client, gateway.generationTag) ||
+          !bindingLocked(gateway.generationTag, record.client, card) ||
+          record.generation != gateway.generationTag || !record.identityTag || record.identityTag != card.fingerprint)
+        continue;
+      inFlight = record.sequence;
     }
-    if (record.generation != gateway.generationTag) {
-      // The binding of an older network is unknown: never guess the card.
-      finish(record, false, "record_from_previous_network");
-      continue;
-    }
-    Card card;
-    ClientState c;
-    if (!usableBinding(gateway, record.client, card, c)) { blockNode(record.client, "waiting_for_binding"); continue; }
-    if (!strcmp(fingerprint(card, c), "mismatch")) { blockNode(record.client, "fingerprint_mismatch"); continue; }
     fort::lora_app::Record app;
     fort::iot::Event event;
     char body[sizeof(event.json) + 64];
@@ -489,55 +747,45 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
     if (fort::lora_app::decode(record.bytes, record.length, app) &&
         fort::lora_app::toWebsiteEvent(app, card.identity, event))
       n = ingestRequest(record.client, event, body, sizeof(body));
-    if (!n) { finish(record, false, "record_identity_invalid"); continue; }
-    // A generation/node retains its first forwarded identity. A website-side
-    // reassignment must never retag older records acknowledged by the radio.
-    Pin pin{};
-    pin.generation = record.generation;
-    if (mbedtls_sha256(reinterpret_cast<const uint8_t *>(&card.identity), sizeof(card.identity), pin.identity, 0))
-      return false;
+    const IngestReply reply = n ? ingest(config, body, n, event) : IngestReply{};
+    if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
     {
       Lock lock;
-      if (pinnedSeq != record.sequence || memcmp(&wantPin, &pin, sizeof(pin))) {
-        if (!pinSeq) { wantPin = pin; pinSeq = record.sequence; pinNode = record.client; }
-        return false;  // the storage owner verifies the pin first
+      inFlight = 0;
+      auto &node = forwards[record.client];
+      switch (reply.action) {
+        case Delivery::Consume:
+        case Delivery::Reject:
+          completion.sequence = record.sequence;
+          completion.node = record.client;
+          completion.kind = reply.action == Delivery::Consume ? Retired::Accepted : Retired::Rejected;
+          strlcpy(completion.event, event.id, sizeof(completion.event));
+          strlcpy(completion.code, reply.code, sizeof(completion.code));
+          retry.reset();
+          break;
+        case Delivery::HoldRecord:
+          holds.holdRecord(record.sequence, seconds(), reply.retryAfter);
+          node.state = "event_too_early";
+          windowDirty = true;
+          break;
+        case Delivery::HoldNode:
+          holds.holdNode(record.client);
+          node.state = "held_by_website";
+          windowDirty = true;
+          break;
+        case Delivery::Retry:
+          retry.retry(reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+          node.state = n ? "retrying" : "record_encoding_failed";
+          break;
       }
-    }
-    bool pinBad;
-    {
-      Lock lock;
-      pinBad = pinFailed;
-      if (pinBad) strlcpy(published.error, "binding_pin_mismatch_or_write_failed", sizeof(published.error));
-    }
-    if (pinBad) { finish(record, false, "record_identity_changed"); continue; }
-    const int code = post(config, body, n);
-    switch (delivery(code)) {
-      case Delivery::Consume:
-        finish(record, true, "forwarded");
-        retry.reset();
-        break;
-      case Delivery::Skip:
-        httpError("ingest", code);
-        finish(record, false, "rejected_by_website");
-        break;
-      case Delivery::Hold:
-        httpError("ingest", code);
-        hold(record.sequence, 60);
-        forwardState(record.client, "held_by_website");
-        break;
-      case Delivery::Retry:
-        httpError("ingest", code);
-        retry.retry();
-        forwardState(record.client, "retrying");
-        break;
     }
     return true;
   }
   return false;
 }
 
-bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next) {
-  if (!gateway.population) return false;
+bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next, Backoff &retry) {
+  if (!gateway.population || !retry.ready()) return false;
   for (uint16_t examined = 0; examined < gateway.population; ++examined) {
     const uint16_t pos = next++ % gateway.population;
     ClientState c;
@@ -546,11 +794,11 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     Card card;
     {
       Lock lock;
-      if (pendingLocked(c.id, gateway.generationTag) || forwards[c.id].telemetryUs == live.receivedUs ||
+      if (holds.nodeHeld(c.id) || pendingLocked(c.id, gateway.generationTag) || forwards[c.id].telemetryUs == live.receivedUs ||
           !bindingLocked(gateway.generationTag, c.id, card))
         continue;
     }
-    if (!strcmp(fingerprint(card, c), "mismatch")) continue;
+    if (strcmp(fingerprint(card, c), "match")) continue;
     fort::lora_app::Record app{};
     app.kind = fort::lora_app::POWER_TELEMETRY;
     app.profile = live.profile; app.key = live.key; app.sequence = live.sequence;
@@ -565,9 +813,17 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
       forwards[c.id].telemetryUs = live.receivedUs;
     }
     if (!n) continue;
-    const int code = post(config, body, n);
-    if (delivery(code) == Delivery::Consume) forwarded(c.id);
-    else httpError("telemetry", code);
+    const IngestReply reply = ingest(config, body, n, event);
+    if (reply.action == Delivery::Consume) forwarded(c.id);
+    else {
+      httpError("telemetry", reply.status);
+      if (reply.action == Delivery::Retry) retry.retry(reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+      if (reply.action == Delivery::HoldNode) {
+        Lock lock;
+        holds.holdNode(c.id);
+        windowDirty = true;
+      }
+    }
     return true;
   }
   return false;
@@ -687,7 +943,7 @@ void task(void *) {
     }
     if (refreshSeen != currentRevision) {
       refreshSeen = currentRevision; nextSync = 0; syncRetry.reset();
-      durableRetry.reset(); nextBindAt = 0;
+      nextBindAt = 0;
     }
     if (pending) continue;
     if (problem) {
@@ -722,9 +978,9 @@ void task(void *) {
       }
       nextBindAt = seconds() + 5;
     }
-    if (liveTurn && forwardTelemetry(remote, gateway, nextLive)) { liveTurn = false; continue; }
+    if (liveTurn && forwardTelemetry(remote, gateway, nextLive, durableRetry)) { liveTurn = false; continue; }
     if (forwardDurable(remote, gateway, durableRetry)) { liveTurn = true; continue; }
-    forwardTelemetry(remote, gateway, nextLive);
+    forwardTelemetry(remote, gateway, nextLive, durableRetry);
   }
 }
 }  // namespace
@@ -758,7 +1014,12 @@ bool valid(const WifiSettings &s) {
   }
   return true;
 }
-bool init() { mutex = xSemaphoreCreateMutex(); return mutex; }
+bool init() {
+  mutex = xSemaphoreCreateMutex();
+  cardQueryMutex = xSemaphoreCreateMutex();
+  cardDone = xSemaphoreCreateBinary();
+  return mutex && cardQueryMutex && cardDone;
+}
 bool start() {
   return mutex && xTaskCreatePinnedToCore(task, "gw-website", 12288, nullptr, 1, nullptr, 0) == pdPASS;
 }
@@ -783,11 +1044,46 @@ bool view(View &out) {
   out = published;
   return true;
 }
+bool queryCard(uint32_t generation, uint16_t node, Card &card) {
+  if (!cardQueryMutex || xSemaphoreTake(cardQueryMutex, pdMS_TO_TICKS(75)) != pdTRUE) return false;
+  xSemaphoreTake(cardDone, 0);
+  uint32_t ticket;
+  {
+    Lock lock;
+    query.generation = generation;
+    query.node = node;
+    ticket = ++query.ticket;
+  }
+  wakeWebsiteStorage();
+  bool found = false;
+  if (xSemaphoreTake(cardDone, pdMS_TO_TICKS(150)) == pdTRUE) {
+    Lock lock;
+    if (query.answered == ticket && query.card.node == node) {
+      card = query.card;
+      found = true;
+    }
+  }
+  {
+    Lock lock;
+    if (query.ticket == ticket) query.node = 0;
+  }
+  xSemaphoreGive(cardQueryMutex);
+  return found;
+}
+
 void nodeView(uint32_t generation, const ClientState &c, NodeView &out) {
   if (!mutex || !nodeId(c.id)) return;
+  bool bound;
+  {
+    Lock lock;
+    bound = bindings.generation == generation && bindings.rows[c.id].length;
+  }
+  if (bound) queryCard(generation, c.id, out.card);
   Lock lock;
-  if (!bindingLocked(generation, c.id, out.card)) {
-    out.card = {};
+  out.quarantinedRecords = quarantine[c.id].count;
+  out.quarantineTag = quarantine[c.id].tag;
+  out.quotaNotAdmitted = quotaRefusals[c.id];
+  if (!out.card.node) {
     if (pendingLocked(c.id, generation)) out.forwarding = "binding_pending";
     return;
   }
@@ -800,13 +1096,7 @@ void nodeView(uint32_t generation, const ClientState &c, NodeView &out) {
 bool candidate(unsigned index, Card &out) {
   if (!mutex) return false;
   Lock lock;
-  return candidateLocked(index, out, nullptr);
-}
-bool candidateAvailable(const char *device) {
-  if (!mutex) return false;
-  Lock lock;
-  Card entry;
-  return candidateLocked(0, entry, device);
+  return candidateLocked(index, out);
 }
 bool ownsOutbox() {
   if (!mutex) return false;
@@ -826,11 +1116,21 @@ void storageInit() {
       prefs.getBytes(kCredentials, &remote, sizeof(remote)) != sizeof(remote) || !valid(remote)) remote = {};
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
-  const size_t n = prefs.getBytesLength(kCache);
-  Buffer cached;
-  if (n && n <= kMaxCache && valid(remote) && cached.reserve(n) &&
-      prefs.getBytes(kCache, cached.data.get(), n) == n && validCache(cached.data.get(), n, credentialScope(remote)))
-    cached.size = n;
+  BindingIndex cached;
+  const uint32_t scope = credentialScope(remote);
+  if (valid(remote) && !loadBindingIndex(kBindingFile, scope, cached)) {
+    const size_t n = prefs.getBytesLength(kCache);
+    Buffer legacy;
+    if (n && n <= kMaxCache && legacy.reserve(n) && prefs.getBytes(kCache, legacy.data.get(), n) == n &&
+        validCache(legacy.data.get(), n, scope)) {
+      File stage = LittleFS.open(kBindingTemp, "w");
+      if (stage && stage.write(legacy.data.get(), n) == n) {
+        stage.close();
+        if (loadBindingIndex(kBindingTemp, scope, cached) && !LittleFS.rename(kBindingTemp, kBindingFile))
+          cached = {};
+      }
+    }
+  }
   IntentRef storedIntents[kLastNode + 1]{};
   for (uint16_t id = 2; id <= kLastNode; ++id) {
     char key[10]; keyFor(key, 'i', id);
@@ -846,7 +1146,7 @@ void storageInit() {
   ++configRevision; ++wifiRevision; ++revision;
   published.credentialsConfigured = valid(remote);
   published.wifiConfigured = sta.ssid[0];
-  bindings = std::move(cached);
+  bindings = cached;
   memcpy(intents, storedIntents, sizeof(intents));
 }
 
@@ -921,11 +1221,170 @@ bool unassign(uint16_t node, uint32_t generation) {
   return true;
 }
 
+void reportFingerprint(uint16_t node, uint32_t generation, uint32_t fingerprint) {
+  if (!nodeId(node)) return;
+  reports[node].generation.store(generation);
+  reports[node].fingerprint.store(fingerprint);
+  reports[node].seen.store(true);
+}
+
+bool knownFingerprint(uint16_t node, uint32_t generation, uint32_t &fingerprint) {
+  if (!nodeId(node)) return false;
+  const auto &source = reports[node].seen.load() ? reports[node] : verifiedIdentity[node];
+  if (!source.seen.load()) return false;
+  fingerprint = source.generation.load() == generation ? source.fingerprint.load() : 0;
+  return true;
+}
+
+void publishVerifiedIdentity(uint16_t node, const IdentityState &state) {
+  auto &entry = verifiedIdentity[node];
+  entry.generation.store(state.generation);
+  entry.fingerprint.store(state.fingerprint);
+  entry.seen.store(true);
+}
+
+bool saveIdentity(uint16_t node, uint32_t generation, uint32_t fingerprint) {
+  auto &saved = identities[node];
+  if (saved.loaded && saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  char key[10];
+  keyFor(key, 'f', node);
+  if (!rememberFingerprint(saved, generation, fingerprint, [&](const void *value, size_t size) {
+    return writeVerified(key, value, size);
+  })) return false;
+  publishVerifiedIdentity(node, saved);
+  Lock lock;
+  holds.retryNode(node);
+  windowDirty = true;
+  return true;
+}
+
+bool tagAdmission(StoredRecord &record, bool reportsIdentity) {
+  if (!nodeId(record.client)) return true;
+  const uint16_t node = record.client;
+  const auto &latest = reports[node];
+  if (latest.seen.load() && latest.generation.load() == record.generation) {
+    const uint32_t current = latest.fingerprint.load();
+    if (!saveIdentity(node, record.generation, current)) return false;
+    if (!reportsIdentity) record.identityTag = current;
+    return true;
+  }
+  if (reportsIdentity) return saveIdentity(node, record.generation, record.identityTag);
+  auto &saved = identities[node];
+  if (!saved.loaded) {
+    if (!nvsReady) return false;
+    char key[10];
+    keyFor(key, 'f', node);
+    nvs_handle_t nvs;
+    if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &nvs) != ESP_OK) return false;
+    uint8_t value[8];
+    size_t size = sizeof(value);
+    const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
+    nvs_close(nvs);
+    if (result == ESP_OK && size == sizeof(value)) saved = {get32(value), get32(value + 4), true};
+    else if (result == ESP_ERR_NVS_NOT_FOUND) saved = {0, 0, true};
+    else return false;
+    publishVerifiedIdentity(node, saved);
+  }
+  record.identityTag = saved.generation == record.generation ? saved.fingerprint : 0;
+  return true;
+}
+void noteQuota(uint16_t node) {
+  if (!nodeId(node)) return;
+  Lock lock;
+  ++quotaRefusals[node];
+}
+bool archiveQuarantined(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag) {
+  tag = record.identityTag;
+  SlotState state;
+  if (!nodeId(record.client) || !outbox.readState(record.sequence, state) || state.retired != Retired::None)
+    return false;
+  if (state.attachment) tag = state.attachment;
+  Lock lock;
+  return quarantined(record, state.attachment, generation,
+                     bindings.generation == generation ? bindings.tags[record.client] : 0);
+}
+
+bool requestQuarantine(QuarantineAction action, uint16_t node, const char *device) {
+  if (!mutex || (action != QuarantineAction::List && !nodeId(node)) ||
+      (action == QuarantineAction::Attach && !fort::iot::identifier(device))) return false;
+  Lock lock;
+  if (quarantineJob.pending) return false;
+  quarantineJob.action = action;
+  quarantineJob.node = node;
+  if (device) strlcpy(quarantineJob.device, device, sizeof(quarantineJob.device));
+  quarantineJob.pending = true;
+  wakeWebsiteStorage();
+  return true;
+}
+
+void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob &job) {
+  uint32_t tags[kLastNode + 1]{};
+  uint32_t attachment = 0;
+  {
+    Lock lock;
+    if (bindings.generation == generation) memcpy(tags, bindings.tags, sizeof(tags));
+    if (job.action == QuarantineAction::Attach) {
+      Card target;
+      if (bindingLocked(generation, job.node, target) && !strcmp(target.identity.device, job.device))
+        attachment = target.fingerprint;
+    }
+  }
+  if (job.action == QuarantineAction::Attach && !attachment) {
+    logEvent("website-attach refused: named card does not match verified binding");
+    Serial.println("OUTPUT: website-attach refused: the named card is not the node's verified binding");
+    return;
+  }
+  uint32_t count = 0, errors = 0;
+  for (uint64_t seq = uint64_t(outbox.consumed()) + 1; seq <= outbox.lastSequence(); ++seq) {
+    SlotState state;
+    if (!outbox.readState(uint32_t(seq), state)) { ++errors; continue; }
+    if (state.retired != Retired::None) continue;
+    StoredRecord record;
+    if (!outbox.read(uint32_t(seq), record)) { ++errors; continue; }
+    if (!nodeId(record.client) || (job.node && record.client != job.node) ||
+        !quarantined(record, state.attachment, generation, tags[record.client])) continue;
+    if (job.action == QuarantineAction::List) {
+      Serial.printf("OUTPUT: sequence=%lu node=%u tag=%08lx\n", (unsigned long)seq,
+                    unsigned(record.client), (unsigned long)(state.attachment ? state.attachment : record.identityTag));
+    } else {
+      const Resolution result = resolveQuarantined(outbox, record, state, generation, tags[record.client],
+                                                   attachment, job.action == QuarantineAction::Discard);
+      if (result == Resolution::StorageError) ++errors;
+      if (result != Resolution::Applied) continue;
+    }
+    ++count;
+  }
+  const char *action = job.action == QuarantineAction::Attach ? "website-attach" :
+      job.action == QuarantineAction::Discard ? "website-discard" : "website-quarantine";
+  Serial.printf("OUTPUT: %s node=%u records=%lu storage_errors=%lu\n", action, unsigned(job.node),
+                (unsigned long)count, (unsigned long)errors);
+  if (job.action != QuarantineAction::List) {
+    char message[112];
+    if (job.action == QuarantineAction::Attach)
+      snprintf(message, sizeof(message), "%s node=%u tag=%08lx records=%lu storage_errors=%lu", action,
+               unsigned(job.node), (unsigned long)attachment, (unsigned long)count, (unsigned long)errors);
+    else
+      snprintf(message, sizeof(message), "%s node=%u records=%lu storage_errors=%lu", action, unsigned(job.node),
+               (unsigned long)count, (unsigned long)errors);
+    logEvent(message);
+    Lock lock;
+    windowDirty = true;
+  }
+}
+
 void storageTick(Outbox &outbox, MakeFile makeFile) {
+  {
+    Lock lock;
+    if (query.node && query.answered != query.ticket) {
+      query.card = {};
+      if (!bindingLocked(query.generation, query.node, query.card)) query.card = {};
+      query.answered = query.ticket;
+      xSemaphoreGive(cardDone);
+    }
+  }
   std::unique_ptr<SettingsUpdate> update;
-  Buffer persist;
-  uint32_t cacheRevision = 0, bindRevision = 0, pinning = 0;
-  bool wantConsume = false;
+  PendingCache persist;
+  uint32_t cacheRevision = 0, bindRevision = 0;
   uint16_t bindNode = 0;
   {
     Lock lock;
@@ -933,8 +1392,6 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     bindNode = wantBindNode;
     wantBindNode = 0;
     bindRevision = revision;
-    wantConsume = consumeWanted;
-    pinning = pinSeq;
     if (cachePending) {
       persist = std::move(pendingCache);
       cacheRevision = pendingRevision;
@@ -969,27 +1426,23 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       ++revision;
     }
   }
-  if (persist.size) {
-    bool current;
-    {
-      Lock lock;
-      current = cacheRevision == revision;
-    }
-    const bool ok = current && writeVerified(kCache, persist.data.get(), persist.size);
+  if (cacheRevision) {
+    static BindingIndex verified;
+    const bool intact = loadBindingIndex(persist.changed ? kBindingTemp : kBindingFile, persist.scope, verified);
     Lock lock;
     cachePending = false;
-    if (cacheRevision == revision && ok) {
-      bindings = std::move(persist);
-      for (auto &blocked : blockedNode) blocked = false;
-      windowDirty = true;
-      published.lastSync = utc();
-      published.online = true;
-      completedSyncRevision = cacheRevision;
-      strlcpy(published.state, "online", sizeof(published.state));
-    } else if (cacheRevision == revision) {
-      cacheFailed = true;
-      strlcpy(published.state, "sync_error", sizeof(published.state));
-      strlcpy(published.error, "binding_cache_write_or_readback_failed", sizeof(published.error));
+    if (cacheRevision == revision) {
+      if (intact && (!persist.changed || LittleFS.rename(kBindingTemp, kBindingFile))) {
+        bindings = verified;
+        candidates = std::move(persist.candidates);
+        published.candidatesUnavailable = persist.candidatesUnavailable;
+        published.candidatesTruncated = persist.candidatesTruncated;
+        syncedLocked(cacheRevision);
+      } else {
+        cacheFailed = true;
+        strlcpy(published.state, "sync_error", sizeof(published.state));
+        strlcpy(published.error, "binding_cache_write_or_readback_failed", sizeof(published.error));
+      }
     }
   }
   if (bindNode) {
@@ -1004,7 +1457,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         job.intent.unbind <= 1 && memchr(job.intent.device, 0, sizeof(job.intent.device)) &&
         fort::iot::identifier(job.intent.device)) {
       prefs.end();
-      bool already = false, eligible = false, candidateFound = false;
+      bool eligible = false;
+      BindIntent action = BindIntent::NodeOccupied;
       GatewayStatus gateway;
       if (status(gateway)) {
         Lock lock;
@@ -1015,13 +1469,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
           Card current;
           const bool bound = bindingLocked(job.intent.generation, bindNode, current);
           const bool sameDevice = bound && !strcmp(current.identity.device, job.intent.device);
-          already = job.intent.unbind ? !sameDevice : sameDevice;
-          candidateFound = job.intent.unbind ? sameDevice :
-              !bound && candidateLocked(0, current, job.intent.device);
+          action = bindIntent(job.intent.unbind, bound, sameDevice);
         }
       }
-      if (already) cancelIntent(bindNode);
-      else if (eligible && candidateFound) {
+      if (eligible && action == BindIntent::AlreadySatisfied) cancelIntent(bindNode);
+      else if (eligible && action == BindIntent::Send) {
         if (!job.intent.unbind) {
           job.file.reset(new (std::nothrow) PairingReply);
           if (job.file) job.error = makeFile(bindNode, job.intent.generation, *job.file);
@@ -1031,86 +1483,186 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       } else if (eligible) forwardState(bindNode, "bind_card_unavailable");
     }
   }
-  if (pinning) {
-    Pin requested;
-    uint16_t node;
-    {
+  uint32_t generation = 0;
+  GatewayStatus gateway;
+  if (status(gateway) && gateway.configured) generation = gateway.generationTag;
+
+  // A live report is eventually persisted even if that node has no durables.
+  // Scan for one changed identity per tick to bound storage work.
+  for (uint16_t n = 2; n <= kLastNode; ++n) {
+    const uint16_t node = identityNext;
+    identityNext = node == kLastNode ? 2 : node + 1;
+    if (!reports[node].seen.load()) continue;
+    const uint32_t reportedGeneration = reports[node].generation.load();
+    const uint32_t tag = reports[node].fingerprint.load();
+    auto &saved = identities[node];
+    if (saved.loaded && saved.generation == reportedGeneration && saved.fingerprint == tag) continue;
+    if (!saveIdentity(node, reportedGeneration, tag)) {
       Lock lock;
-      requested = wantPin;
-      node = pinNode;
+      strlcpy(published.error, "fingerprint_write_or_readback_failed", sizeof(published.error));
     }
-    bool ready = false;
-    if (nodeId(node)) {
-      char key[10]; keyFor(key, 'p', node);
-      Preferences prefs;
-      Pin old;
-      bool exists = false, readable = true;
-      if (prefs.begin(kNamespace, true, kPartition) && prefs.isKey(key)) {
-        exists = true;
-        readable = prefs.getBytes(key, &old, sizeof(old)) == sizeof(old);
-      }
-      prefs.end();
-      ready = readable && ((!exists || old.generation != requested.generation) ?
-          writeVerified(key, &requested, sizeof(requested)) : !memcmp(&old, &requested, sizeof(old)));
+    break;
+  }
+  static uint64_t nextDiagnosticsRead = 0;
+  if (!diagnosticsLoaded && seconds() >= nextDiagnosticsRead && !loadDiagnostics()) {
+    nextDiagnosticsRead = seconds() + 5;
+    Lock lock;
+    strlcpy(published.error, "delivery_diagnostics_read_failed", sizeof(published.error));
+  }
+  QuarantineJob operation;
+  Completion finished;
+  {
+    Lock lock;
+    if (!inFlight) {
+      operation = quarantineJob;
+      quarantineJob = {};
+      quarantineBusy = operation.pending;
+    }
+    finished = completion;
+  }
+  if (!outbox.online()) {
+    if (operation.pending) {
+      Serial.println("OUTPUT: quarantine action unavailable: outbox storage is offline");
+      Lock lock;
+      quarantineBusy = false;
+    }
+    return;
+  }
+  if (operation.pending) {
+    resolveQuarantine(outbox, generation, operation);
+    Lock lock;
+    quarantineBusy = false;
+    if (operation.action != QuarantineAction::List) windowCount = 0;
+  }
+
+  static uint64_t nextWriteTry = 0, nextScan = 0;
+  const uint64_t now = seconds();
+  if (finished.sequence && now >= nextWriteTry) {
+    SlotState recordState;
+    bool ok = outbox.readState(finished.sequence, recordState) &&
+              (finished.kind != Retired::Rejected || persistRejection(finished));
+    if (ok) {
+      recordState.retired = finished.kind;
+      ok = outbox.updateState(finished.sequence, recordState);
     }
     Lock lock;
-    pinFailed = !ready;
-    pinnedSeq = pinning;
-    pinSeq = 0;
-  }
-  if (wantConsume) {
-    static uint64_t nextConsumeTry = 0;
-    uint32_t target;
-    {
-      Lock lock;
-      target = releasable(outbox.consumed(), doneSeqs, doneCount);
-    }
-    if (target <= outbox.consumed()) {
-      Lock lock;
-      consumeWanted = false;
-    } else if (seconds() >= nextConsumeTry) {
-      const bool ok = outbox.consume(target);
-      Lock lock;
-      if (ok) {
-        uint8_t kept = 0;
-        for (uint8_t i = 0; i < doneCount; ++i) if (doneSeqs[i] > target) doneSeqs[kept++] = doneSeqs[i];
-        doneCount = kept;
-        windowDirty = true;
-        nextConsumeTry = 0;
+    if (ok) {
+      if (finished.kind == Retired::Accepted) {
+        published.lastForward = utc();
+        forwards[finished.node].at = published.lastForward;
+        forwards[finished.node].state = "forwarded";
       } else {
-        strlcpy(published.error, "consume_write_or_readback_failed", sizeof(published.error));
-        nextConsumeTry = seconds() + 5;
+        published.skippedRecords = savedDiagnostics.rejected;
+        published.parkedSequence = finished.sequence;
+        strlcpy(published.lastRejectedEvent, finished.event, sizeof(published.lastRejectedEvent));
+        strlcpy(published.lastRejectedCode, finished.code, sizeof(published.lastRejectedCode));
+        forwards[finished.node].state = "rejected_by_website";
       }
+      completion = {};
+      windowCount = 0;
+      windowDirty = true;
+      nextWriteTry = 0;
+    } else {
+      strlcpy(published.error, "outbox_completion_readback_failed", sizeof(published.error));
+      nextWriteTry = now + 5;
     }
   }
-  // Cache the next unfinished records so HTTPS never reads flash and the
-  // dashboard's independent page requests cannot race the website cursor.
-  static uint32_t examinedLast = 0, examinedCursor = 0;
+
+  static uint32_t examinedLast = 0, examinedGeneration = 0;
   bool refill;
   {
     Lock lock;
     refill = windowDirty;
     windowDirty = false;
   }
-  if (outbox.online() && (refill || outbox.lastSequence() != examinedLast || outbox.consumed() != examinedCursor)) {
-    examinedLast = outbox.lastSequence();
-    examinedCursor = outbox.consumed();
-    StoredRecord found[kWindow];
-    uint8_t count = 0;
-    const uint64_t first = std::max(uint64_t(examinedCursor) + 1, uint64_t(outbox.oldestRetained()));
-    const uint64_t last = std::min(uint64_t(examinedLast), first + kScanLimit - 1);
-    for (uint64_t n = first; n <= last && count < kWindow; ++n) {
-      StoredRecord record{};
-      if (!outbox.read(uint32_t(n), record)) continue;
-      Lock lock;
-      if (doneLocked(record.sequence)) continue;
-      if (nodeId(record.client) && blockedNode[record.client]) continue;
-      found[count++] = record;
-    }
+  if (!refill && outbox.lastSequence() == examinedLast && generation == examinedGeneration && now < nextScan)
+    return;
+  examinedLast = outbox.lastSequence();
+  examinedGeneration = generation;
+  nextScan = now + 5;
+
+  // Read disposition before payload. The sequence-keyed marker survives
+  // reboot, and cannot be mistaken for the next record at this ring position.
+  const uint32_t cursor = outbox.consumed();
+  uint32_t release = cursor;
+  uint32_t lost = 0, contiguousLost = 0;
+  StoredRecord found[kWindow];
+  uint8_t count = 0;
+  QuarantineCount counts[kLastNode + 1]{};
+  uint32_t tags[kLastNode + 1]{}, awaitingMarker = 0;
+  bool eligible[kLastNode + 1]{};
+  {
     Lock lock;
-    for (uint8_t i = 0; i < count; ++i) window[i] = found[i];
-    windowCount = count;
+    awaitingMarker = completion.sequence;
+    for (uint16_t id = 2; id <= kLastNode; ++id) {
+      if (!bindings.tags[id] || bindings.generation != generation) continue;
+      tags[id] = bindings.tags[id];
+      eligible[id] = !holds.nodeHeld(id) && !pendingLocked(id, generation);
+    }
   }
+  for (uint64_t seq = uint64_t(cursor) + 1; seq <= examinedLast; ++seq) {
+    if ((seq - cursor) % 64 == 0) vTaskDelay(1);
+    if (seq == awaitingMarker) continue;
+    SlotState recordState;
+    if (!outbox.readState(uint32_t(seq), recordState)) continue;
+    if (recordState.retired == Retired::None) {
+      StoredRecord record;
+      const SlotRead result = outbox.inspect(uint32_t(seq), record);
+      if (result == SlotRead::Damaged) {
+        if (recordState.failedReads < 3 || !recordState.failedOnTwoBoots)
+          outbox.noteDamaged(uint32_t(seq), recordState);
+      } else if (result == SlotRead::Valid && nodeId(record.client)) {
+        if (recordState.failedReads) {
+          recordState.failedReads = 0;
+          recordState.failedOnTwoBoots = false;
+          if (!outbox.updateState(uint32_t(seq), recordState)) continue;
+        }
+        const auto node = record.client;
+        if (quarantined(record, recordState.attachment, generation, tags[node])) {
+          ++counts[node].count;
+          counts[node].tag = recordState.attachment ? recordState.attachment : record.identityTag;
+        } else if (count < kWindow && eligible[node]) {
+          Lock lock;
+          const uint32_t deadline = holds.until(uint32_t(seq));
+          if (now < deadline) nextScan = std::min(nextScan, uint64_t(deadline));
+          else if (seq != completion.sequence) {
+            if (recordState.attachment) {
+              record.identityTag = recordState.attachment;
+              record.generation = generation;
+            }
+            found[count++] = record;
+          }
+        }
+      }
+    }
+    if (recordState.retired == Retired::Lost && seq > savedDiagnostics.lostThrough) {
+      ++lost;
+      if (seq == uint64_t(release) + 1) ++contiguousLost;
+    }
+    release = Outbox::contiguousRelease(release, uint32_t(seq), recordState.retired);
+  }
+  bool counted = true;
+  uint32_t lostTotal = savedDiagnostics.retiredLost + lost;
+  if (contiguousLost) {
+    DeliveryDiagnostics next = savedDiagnostics;
+    next.retiredLost += contiguousLost;
+    next.lostThrough = release;
+    counted = diagnosticsLoaded && writeVerified("delivery", &next, sizeof(next));
+    if (counted) savedDiagnostics = next;
+  }
+  const bool released = release > cursor && counted && outbox.consume(release);
+  Lock lock;
+  published.lostRecords = lostTotal;
+  if (released) {
+    for (uint64_t seq = uint64_t(cursor) + 1; seq <= release; ++seq) holds.released(uint32_t(seq));
+  } else if (release > cursor) {
+    strlcpy(published.error, "consume_write_or_readback_failed", sizeof(published.error));
+  }
+  memcpy(quarantine, counts, sizeof(counts));
+  published.quarantinedRecords = 0;
+  for (const auto &q : counts) published.quarantinedRecords += q.count;
+  for (uint8_t i = 0; i < count; ++i) window[i] = found[i];
+  windowCount = count;
 }
 }  // namespace gw::adaptive::website
 #endif

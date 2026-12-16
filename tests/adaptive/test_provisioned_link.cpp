@@ -142,6 +142,24 @@ struct MemoryFile final : gwa::OutboxFile {
   bool create(size_t n) override { data.assign(n, 0); exists = true; return true; }
   bool read(size_t o, uint8_t *b, size_t n) override { if (o + n > data.size()) return false; memcpy(b, data.data() + o, n); return true; }
   bool write(size_t o, const uint8_t *b, size_t n) override { if (o + n > data.size()) return false; memcpy(data.data() + o, b, n); return true; }
+  std::vector<uint8_t> metadata;
+  uint32_t last = 0;
+  bool failMetadata = false;
+  bool readState(size_t index, uint8_t *bytes, size_t size) override {
+    const size_t offset = index * size;
+    if (offset >= metadata.size()) memset(bytes, 0, size);
+    else memcpy(bytes, metadata.data() + offset, size);
+    return true;
+  }
+  bool writeState(size_t index, const uint8_t *bytes, size_t size) override {
+    if (failMetadata) return false;
+    const size_t offset = index * size;
+    if (offset + size > metadata.size()) metadata.resize(offset + size);
+    memcpy(metadata.data() + offset, bytes, size);
+    return true;
+  }
+  bool readLast(uint32_t &value) override { value = last; return true; }
+  bool writeLast(uint32_t value) override { last = value; return true; }
   bool readCursor(uint32_t &v) override { v = cursor; return true; }
   bool writeCursor(uint32_t v) override { cursor = v; return true; }
 };

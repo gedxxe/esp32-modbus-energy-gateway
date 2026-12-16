@@ -4,41 +4,111 @@
 
 namespace gw::adaptive::website {
 
-constexpr char kVersion[] = "LoraExperimental v0.2.0";
+constexpr char kVersion[] = "LoraExperimental v0.2.1";
 constexpr uint16_t kLastNode = 128;
 constexpr size_t kMaxCache = 24000;
+constexpr size_t kIngestResponseMax = 1024;
 
 inline bool nodeId(unsigned node) { return node >= 2 && node <= kLastNode; }
 inline void fingerprintText(uint32_t value, char (&out)[9]) {
   snprintf(out, sizeof(out), "%08lx", static_cast<unsigned long>(value));
 }
 
-// Consume: stored or duplicate. Skip: the website will never accept these
-// bytes (400, 409, 413, 415, 422): release the record, count it, keep going.
-// Hold: this Client's card or binding is not usable now (403, 404): leave the
-// record, retry it later, and keep forwarding other Clients. Retry: gateway
-// credential, rate limit, server or connection problem, for every record.
-enum class Delivery { Consume, Skip, Hold, Retry };
-inline Delivery delivery(int status) {
-  if (status == 201 || status == 200) return Delivery::Consume;
-  if (status == 403 || status == 404) return Delivery::Hold;
-  if (status == 401 || status == 429 || status < 400 || status >= 500) return Delivery::Retry;
-  return Delivery::Skip;
+// Classify only known application responses as terminal. Node and record
+// holds leave the release cursor unchanged.
+enum class Delivery { Consume, Reject, HoldRecord, HoldNode, Retry };
+inline bool singleJsonObject(const uint8_t *bytes, size_t size) {
+  auto space = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  size_t pos = 0;
+  while (pos < size && space(bytes[pos])) ++pos;
+  if (pos == size || bytes[pos] != '{') return false;
+  bool quoted = false, escaped = false;
+  size_t depth = 0;
+  for (; pos < size; ++pos) {
+    const auto c = bytes[pos];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (c == '\\') escaped = true;
+      else if (c == '"') quoted = false;
+    } else if (c == '"') quoted = true;
+    else if (c == '{') ++depth;
+    else if (c == '}' && --depth == 0) {
+      while (++pos < size && space(bytes[pos])) {}
+      return pos == size;
+    }
+  }
+  return false;
 }
 
-// Records are forwarded from a small window of unconsumed records, so one
-// Client waiting for its binding never stops the others. The outbox cursor
-// only moves over a contiguous run of finished records after `consumed`.
-constexpr size_t kWindow = 8, kDoneCapacity = 64;
-constexpr uint32_t kScanLimit = 256;
-inline uint32_t releasable(uint32_t consumed, const uint32_t *done, size_t count) {
-  uint32_t next = consumed;
-  for (bool advanced = true; advanced;) {
-    advanced = false;
-    for (size_t i = 0; i < count; ++i)
-      if (done[i] == next + 1) { ++next; advanced = true; }
+inline Delivery delivery(int status, const char *code, const char *receipt, const char *event) {
+  if ((status == 201 || status == 200) && *event && !strcmp(receipt, event)) return Delivery::Consume;
+  if ((status == 400 && !strcmp(code, "INVALID_IOT_EVENT")) ||
+      (status == 409 && !strcmp(code, "EVENT_CONFLICT"))) return Delivery::Reject;
+  if (status == 425 && !strcmp(code, "IOT_EVENT_TOO_EARLY")) return Delivery::HoldRecord;
+  if (status == 403 || status == 404 || (status == 503 && !strcmp(code, "IOT_GAS_NOT_READY")))
+    return Delivery::HoldNode;
+  return Delivery::Retry;
+}
+
+constexpr size_t kWindow = 8, kMaxCandidates = 16;
+inline uint32_t retryAfterSeconds(const char *value) {
+  uint32_t seconds = 0;
+  if (!*value) return UINT32_MAX;
+  for (; *value; ++value) {
+    if (*value < '0' || *value > '9' || seconds > (UINT32_MAX - uint32_t(*value - '0')) / 10) return UINT32_MAX;
+    seconds = seconds * 10 + uint32_t(*value - '0');
   }
-  return next;
+  return seconds;
+}
+inline bool quarantined(const StoredRecord &r, uint32_t attachment, uint32_t currentGeneration, uint32_t binding) {
+  const uint32_t tag = attachment ? attachment : r.identityTag;
+  return !tag || (attachment == 0 && r.generation != currentGeneration) || (binding && tag != binding);
+}
+
+struct IdentityState {
+  uint32_t generation = 0, fingerprint = 0;
+  bool loaded = false;
+};
+
+template <typename Verify>
+bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fingerprint, Verify verify) {
+  if (saved.loaded && saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  uint8_t value[8];
+  put32(value, generation);
+  put32(value + 4, fingerprint);
+  if (!verify(value, sizeof(value))) return false;
+  saved = {generation, fingerprint, true};
+  return true;
+}
+
+class ForwardingHolds {
+ public:
+  void holdNode(uint16_t node) { if (nodeId(node)) nodes_[node] = true; }
+  void retryNode(uint16_t node) { if (nodeId(node)) nodes_[node] = false; }
+  void synced() { memset(nodes_, 0, sizeof(nodes_)); }
+  bool nodeHeld(uint16_t node) const { return nodeId(node) && nodes_[node]; }
+  uint32_t until(uint32_t seq) const { return deadlines_[index(seq)]; }
+  void holdRecord(uint32_t seq, uint64_t now, uint32_t delay) {
+    const uint64_t deadline = now + (delay == UINT32_MAX ? 60 : delay);
+    deadlines_[index(seq)] = deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline);
+  }
+  void released(uint32_t seq) { deadlines_[index(seq)] = 0; }
+  bool ready(const StoredRecord &r, uint64_t now) const { return !nodeHeld(r.client) && now >= until(r.sequence); }
+ private:
+  static size_t index(uint32_t seq) { return (seq - 1) % kOutboxSlots; }
+  bool nodes_[kLastNode + 1]{};
+  uint32_t deadlines_[kOutboxSlots]{};
+};
+
+enum class Resolution { Ineligible, Applied, StorageError };
+inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, SlotState state,
+                                     uint32_t generation, uint32_t currentBinding,
+                                     uint32_t target, bool discard) {
+  if (state.retired != Retired::None || !quarantined(record, state.attachment, generation, currentBinding) ||
+      (!discard && (!target || target != currentBinding))) return Resolution::Ineligible;
+  if (discard) state.retired = Retired::Discarded;
+  else state.attachment = target;
+  return box.updateState(record.sequence, state) ? Resolution::Applied : Resolution::StorageError;
 }
 
 inline uint32_t retrySeconds(uint32_t previous) {
@@ -58,6 +128,12 @@ struct Card {
   uint16_t node = 0;       // 0 identifies an unbound candidate.
   uint32_t fingerprint = 0;
 };
+
+enum class BindIntent { AlreadySatisfied, Send, NodeOccupied };
+inline BindIntent bindIntent(bool unbind, bool bound, bool sameCard) {
+  if (unbind ? !sameCard : sameCard) return BindIntent::AlreadySatisfied;
+  return unbind || !bound ? BindIntent::Send : BindIntent::NodeOccupied;
+}
 
 inline bool cardValid(const Card &c) {
   return memchr(c.identity.device, 0, sizeof(c.identity.device)) &&
@@ -99,7 +175,6 @@ inline size_t decodeCard(const uint8_t *in, size_t size, Card &c) {
     if (!end || size_t(end - (in + n)) >= capacity) return 0;
     const size_t length = size_t(end - (in + n)) + 1;
     memcpy(field, in + n, length);
-    // The durable identity pin hashes the zero-padded identity fields.
     memset(field + length, 0, capacity - length);
     n += length;
   }

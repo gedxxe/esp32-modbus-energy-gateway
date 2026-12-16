@@ -7,7 +7,7 @@ const labels = {
     installed: "Installed", missing: "Required", wifi: "Factory Wi-Fi", ssid: "Wi-Fi network (SSID)",
     password: "Wi-Fi password", save: "Save Wi-Fi", disconnect: "Forget factory Wi-Fi",
     sync: "Sync now", lastSync: "Last sync", lastForward: "Last forward", error: "Last error",
-    held: "Records not accepted by the website (last)", saved: "Settings saved", saving: "Saving settings…",
+    held: "Rejected records", saved: "Settings saved", saving: "Saving settings…",
     invalid: "Select a valid gateway_credentials.json file.", card: "Website card", local: "Local label only",
     bind: "Bind website card", location: "Location", device: "Device ID", fingerprint: "Fingerprint",
     forwarding: "Website forwarding", connected: "Connected", disconnected: "Disconnected",
@@ -21,14 +21,18 @@ const labels = {
     record_from_previous_network: "Record belongs to a previous network", record_identity_invalid: "Invalid record identity",
     record_identity_changed: "Binding identity changed", verifying_consume: "Verifying record release",
     parked: "Record parked", retrying: "Retrying", bind_card_unavailable: "Card unavailable for binding",
-    websiteRelease: "Records are released after the website confirms delivery. CSV download is available for retained records.",
+    quarantine: "Quarantined records", lost: "Lost records", quota: "Quota refusals",
+    candidatesUnavailable: "Candidate list unavailable", candidatesTruncated: "Showing the 16 newest candidates",
+    held_by_website: "Held by website", event_too_early: "Waiting for event time",
+    rejected_by_website: "Rejected by website", record_encoding_failed: "Record encoding failed",
+    websiteRelease: "Retained records can be downloaded as CSV. Use USB serial to resolve quarantined records.",
   },
   id: {
     title: "Koneksi situs web", credentials: "Kredensial Gateway (JSON)", upload: "Pasang kredensial",
     installed: "Terpasang", missing: "Belum dipasang", wifi: "Wi-Fi pabrik", ssid: "Jaringan Wi-Fi (SSID)",
     password: "Kata sandi Wi-Fi", save: "Simpan Wi-Fi", disconnect: "Hapus pengaturan Wi-Fi pabrik",
     sync: "Sinkronkan sekarang", lastSync: "Sinkronisasi terakhir", lastForward: "Pengiriman terakhir", error: "Kesalahan terakhir",
-    held: "Record yang tidak diterima website (terakhir)", parked: "Record ditahan", saved: "Pengaturan tersimpan", saving: "Menyimpan pengaturan…",
+    held: "Rekaman ditolak", parked: "Record ditahan", saved: "Pengaturan tersimpan", saving: "Menyimpan pengaturan…",
     invalid: "Pilih file gateway_credentials.json yang valid.", card: "Kartu di situs web", local: "Label lokal saja",
     bind: "Hubungkan kartu situs web", location: "Lokasi", device: "ID perangkat", fingerprint: "Sidik perangkat",
     forwarding: "Pengiriman ke situs web", connected: "Terhubung", disconnected: "Terputus",
@@ -42,7 +46,11 @@ const labels = {
     record_from_previous_network: "Record dari jaringan sebelumnya", record_identity_invalid: "Identitas record tidak valid",
     record_identity_changed: "Identitas kartu berubah", verifying_consume: "Memverifikasi pelepasan record",
     retrying: "Mencoba ulang", bind_card_unavailable: "Kartu tidak tersedia untuk dipasangkan",
-    websiteRelease: "Record dilepas setelah situs web mengonfirmasi pengiriman. Record yang masih tersimpan dapat diunduh sebagai CSV.",
+    quarantine: "Rekaman dikarantina", lost: "Rekaman hilang", quota: "Penolakan karena kuota",
+    candidatesUnavailable: "Daftar calon kartu tidak tersedia", candidatesTruncated: "Menampilkan 16 calon kartu terbaru",
+    held_by_website: "Ditahan situs web", event_too_early: "Menunggu waktu rekaman",
+    rejected_by_website: "Ditolak situs web", record_encoding_failed: "Gagal mengodekan rekaman",
+    websiteRelease: "Rekaman tersimpan dapat diunduh sebagai CSV. Gunakan serial USB untuk menangani rekaman dalam karantina.",
   },
 };
 
@@ -118,7 +126,11 @@ export function WebsitePanel({ website = {}, token, lang, onError }) {
           <dt>{w.lastSync}</dt><dd>{website.lastSync ? utc(website.lastSync) : "—"}</dd>
           <dt>{w.lastForward}</dt><dd>{website.lastForward ? utc(website.lastForward) : "—"}</dd>
           <dt>{w.error}</dt><dd>{website.lastError || "—"}</dd>
-          {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} (#{website.parkedSequence})</dd></>}
+          {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} � {website.lastRejectedEvent} � {website.lastRejectedCode}</dd></>}
+          <dt>{w.quarantine}</dt><dd>{website.quarantinedRecords || 0}</dd>
+          <dt>{w.lost}</dt><dd>{website.lostRecords || 0}</dd>
+          {website.candidatesUnavailable && <><dt>{w.card}</dt><dd>{w.candidatesUnavailable}</dd></>}
+          {!website.candidatesUnavailable && website.candidatesTruncated && <><dt>{w.card}</dt><dd>{w.candidatesTruncated}</dd></>}
         </dl>
         <div className="actions">
           <button disabled={blocked || !website.credentialsConfigured}

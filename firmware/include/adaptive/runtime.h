@@ -89,11 +89,14 @@ struct RecordPage {
   uint32_t lastSequence = 0, consumed = 0, oldest = 0;
   size_t count = 0;
   StoredRecord records[kRecordPage];
+  uint32_t identityTags[kRecordPage]{};
+  bool quarantined[kRecordPage]{};
 };
 
 // Starts the storage owner and the radio worker. Call after Wi-Fi is up so the
 // hardware RNG has RF entropy (esp_fill_random).
 bool start();
+void wakeWebsiteStorage();
 bool status(GatewayStatus &out);
 // Copies one registry position under the snapshot lock.
 bool client(uint16_t position, ClientState &out);
