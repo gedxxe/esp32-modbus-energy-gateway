@@ -416,6 +416,31 @@ bool readSetting(JsonVariant value, char (&out)[N], bool secret = false) {
   return ok;
 }
 
+// Shared by the dashboard and the USB serial console. `kind` is
+// website_credentials, website_wifi or website_sync. Returns nullptr when
+// queued, else a short reason. Secrets are wiped from the document.
+const char *applyWebsiteSettings(const char *kind, JsonDocument &d) {
+  if (!strcmp(kind, "website_credentials")) {
+    adaptive::website::Credentials s;
+    adaptive::SecretGuard guard{&s, sizeof(s)};
+    const bool bearer = readSetting(d["bearer"], s.bearer, true);
+    if (!bearer || d.size() != 5 || !d["schema"].is<unsigned>() || d["schema"].as<unsigned>() != 1 ||
+        !readSetting(d["endpoint"], s.endpoint) || !readSetting(d["gateway_id"], s.gateway) ||
+        !adaptive::website::valid(s)) return "Invalid gateway credentials file";
+    return adaptive::website::save(s) ? nullptr : "Website settings queue busy";
+  }
+  if (!strcmp(kind, "website_wifi")) {
+    adaptive::website::WifiSettings s;
+    adaptive::SecretGuard guard{&s, sizeof(s)};
+    const bool password = readSetting(d["password"], s.password, true);
+    if (!password || !readSetting(d["ssid"], s.ssid) || !adaptive::website::valid(s))
+      return "Invalid station Wi-Fi settings";
+    return adaptive::website::save(s) ? nullptr : "Website settings queue busy";
+  }
+  adaptive::website::refresh();
+  return nullptr;
+}
+
 esp_err_t adaptiveCommand(httpd_req_t *req) {
   if (!authorized(req)) return ESP_OK;
   constexpr size_t limit = adaptive::kMaxProvisioningCsv + 512;
@@ -473,24 +498,8 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
   } else if (!strcmp(kind, "website_credentials") || !strcmp(kind, "website_wifi") ||
              !strcmp(kind, "website_sync")) {
-    bool saved = true;
-    if (!strcmp(kind, "website_credentials")) {
-      adaptive::website::Credentials s;
-      adaptive::SecretGuard guard{&s, sizeof(s)};
-      const bool bearer = readSetting(d["bearer"], s.bearer, true);
-      if (!bearer || d.size() != 5 || !d["schema"].is<unsigned>() || d["schema"].as<unsigned>() != 1 ||
-          !readSetting(d["endpoint"], s.endpoint) || !readSetting(d["gateway_id"], s.gateway) ||
-          !adaptive::website::valid(s)) return text(req, 400, "Invalid gateway credentials file");
-      saved = adaptive::website::save(s);
-    } else if (!strcmp(kind, "website_wifi")) {
-      adaptive::website::WifiSettings s;
-      adaptive::SecretGuard guard{&s, sizeof(s)};
-      const bool password = readSetting(d["password"], s.password, true);
-      if (!password || !readSetting(d["ssid"], s.ssid) || !adaptive::website::valid(s))
-        return text(req, 400, "Invalid station Wi-Fi settings");
-      saved = adaptive::website::save(s);
-    } else adaptive::website::refresh();
-    if (!saved) return text(req, 503, "Website settings queue busy");
+    if (const char *error = applyWebsiteSettings(kind, d))
+      return text(req, strstr(error, "busy") ? 503 : 400, error);
     JsonDocument r;
     r["queued"] = true;
     return json(req, r, 202);
@@ -520,6 +529,55 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   JsonDocument r;
   r["id"] = id;
   return json(req, r, 202);
+}
+
+// USB serial provisioning (physical access): one line per command,
+//   website-credentials {"schema":1,"endpoint":...,"gateway_id":...,"bearer":...}
+//   website-wifi {"ssid":"...","password":"..."}
+//   website-sync
+// The line buffer is wiped by the caller; secrets are never echoed.
+void adaptiveSerialWebsite(char *line) {
+  // website-bind <node 2..128> <device_id>: bind an assigned Client to a
+  // website card, the same request as the dashboard's Bind button.
+  if (!strncmp(line, "website-bind ", 13)) {
+    unsigned node = 0;
+    char device[65]{};
+    if (sscanf(line + 13, "%u %64s", &node, device) != 2 || node < 2 || node > adaptive::website::kLastNode ||
+        !fort::iot::identifier(device) || !adaptive::website::candidateAvailable(device)) {
+      Serial.println("OUTPUT: website-bind <node 2..128> <device_id of an available website card>");
+      return;
+    }
+    std::unique_ptr<adaptive::PairingReply> inventory(
+        adaptive::pairingRequest(adaptive::PairingAction::INVENTORY, 0, nullptr));
+    if (!inventory || inventory->error || !inventory->inventory) {
+      Serial.println("OUTPUT: website-bind failed: pairing inventory unavailable");
+      return;
+    }
+    std::unique_ptr<adaptive::PairingReply> reply(adaptive::pairingRequest(
+        adaptive::PairingAction::BIND, uint16_t(node - adaptive::kWizardGateway - 1), "",
+        inventory->inventory->generationTag(), device));
+    Serial.printf("OUTPUT: website-bind node %u -> %s: %s\n", node, device,
+                  !reply ? "storage busy, retry" : reply->error ? reply->error : "queued; the next sync confirms it");
+    return;
+  }
+  const char *kinds[][2] = {{"website-credentials", "website_credentials"},
+                            {"website-wifi", "website_wifi"}, {"website-sync", "website_sync"}};
+  for (const auto &k : kinds) {
+    const size_t n = strlen(k[0]);
+    if (strncmp(line, k[0], n) || (line[n] && line[n] != ' ')) continue;
+    JsonDocument d;
+    const char *json = line[n] ? line + n + 1 : "{}";
+    if (deserializeJson(d, json, DeserializationOption::NestingLimit(2))) {
+      Serial.printf("OUTPUT: %s rejected: invalid JSON\n", k[0]);
+      return;
+    }
+    if (!strcmp(k[1], "website_credentials")) d["type"] = k[1];  // the file has four fields plus type
+    const char *error = applyWebsiteSettings(k[1], d);
+    Serial.printf("OUTPUT: %s %s\n", k[0], error ? error : "queued; see `status` and the Website tab");
+    return;
+  }
+  Serial.println("OUTPUT: unknown command. Commands: status | help | website-credentials {json} | "
+                 "website-wifi {json} | website-sync | website-bind <node> <device_id>");
 }
 
 void adaptiveSerialStatus() {

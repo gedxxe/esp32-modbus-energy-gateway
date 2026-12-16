@@ -624,15 +624,20 @@ void startWeb() {
   webReady = true;
 }
 void serviceWeb() {
-  static char line[32]{};
+  // Long enough for a website credentials file on one line.
+  static char line[512]{};
   static size_t used = 0;
   while (Serial.available()) {
     char ch = char(Serial.read());
     if (ch == '\r' || ch == '\n') {
       line[used] = 0;
+      if (!used) continue;
       if (!strcmp(line, "help"))
-        Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help. Configure using "
-                       "authorized local dashboard buttons.");
+        Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help"
+#if defined(GATEWAY_STACK_ADAPTIVE)
+                       " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
+#endif
+                       ". Other settings use the authorized local dashboard.");
       else if (!strcmp(line, "status")) {
 #if defined(GATEWAY_STACK_ADAPTIVE)
         adaptiveSerialStatus();
@@ -646,8 +651,13 @@ void serviceWeb() {
                         unsigned(v.archiveCount));
 #endif
       }
+#if defined(GATEWAY_STACK_ADAPTIVE)
+      else if (!strncmp(line, "website-", 8))
+        adaptiveSerialWebsite(line);
+#endif
+      wipe(line, sizeof(line));
       used = 0;
-    } else if (used < 31)
+    } else if (used < sizeof(line) - 1)
       line[used++] = ch;
   }
   if (!webReady)
