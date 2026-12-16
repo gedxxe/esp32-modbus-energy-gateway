@@ -138,7 +138,7 @@ struct MemoryFile final : gwa::OutboxFile {
   std::vector<uint8_t> data;
   bool exists = false;
   uint32_t cursor = 0;
-  FileStatus open(size_t &size) override { size = data.size(); return exists ? FileStatus::Present : FileStatus::Missing; }
+  gwa::FileStatus open(size_t &size) override { size = data.size(); return exists ? gwa::FileStatus::Present : gwa::FileStatus::Missing; }
   bool create(size_t n) override { data.assign(n, 0); exists = true; return true; }
   bool read(size_t o, uint8_t *b, size_t n) override { if (o + n > data.size()) return false; memcpy(b, data.data() + o, n); return true; }
   bool write(size_t o, const uint8_t *b, size_t n) override { if (o + n > data.size()) return false; memcpy(data.data() + o, b, n); return true; }
@@ -158,9 +158,9 @@ struct MemoryFile final : gwa::OutboxFile {
     memcpy(metadata.data() + offset, bytes, size);
     return true;
   }
-  FileStatus readLast(uint32_t &value) override { value = last; return last ? FileStatus::Present : FileStatus::Missing; }
+  gwa::FileStatus readLast(uint32_t &value) override { value = last; return last ? gwa::FileStatus::Present : gwa::FileStatus::Missing; }
   bool writeLast(uint32_t value) override { last = value; return true; }
-  FileStatus readCursor(uint32_t &v) override { v = cursor; return cursor ? FileStatus::Present : FileStatus::Missing; }
+  gwa::FileStatus readCursor(uint32_t &v) override { v = cursor; return cursor ? gwa::FileStatus::Present : gwa::FileStatus::Missing; }
   bool writeCursor(uint32_t v) override { cursor = v; return true; }
 };
 
