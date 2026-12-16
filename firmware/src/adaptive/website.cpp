@@ -115,11 +115,25 @@ Forward forwards[kLastNode + 1]{};
 IntentRef intents[kLastNode + 1]{};
 uint16_t wantBindNode = 0;
 BindingJob bindingReply;
-uint32_t pinSeq = 0, pinnedSeq = 0, acceptSeq = 0, failedConsume = 0;
+uint32_t pinSeq = 0, pinnedSeq = 0;
+uint16_t pinNode = 0;
 Pin wantPin;
 bool pinFailed = false;
-StoredRecord head;
-bool headReady = false;
+// Forwarding window, filled by the storage owner (the only outbox reader).
+StoredRecord window[kWindow];
+uint8_t windowCount = 0;
+bool windowDirty = true, consumeWanted = false;
+// Finished sequences above the outbox cursor (forwarded or skipped). If the
+// set is full the newest entry is dropped; that record is sent again later
+// and the website answers 200 duplicate.
+uint32_t doneSeqs[kDoneCapacity]{};
+uint8_t doneCount = 0;
+// Records held after 403/404, retried after a pause.
+struct Held { uint32_t sequence = 0; uint64_t until = 0; };
+Held held[kWindow]{};
+// Clients whose records cannot be sent until the next sync (no binding,
+// fingerprint mismatch). The window skips them so other Clients continue.
+bool blockedNode[kLastNode + 1]{};
 bool nvsReady = false;
 
 uint32_t credentialScope(const Credentials &c) {
@@ -398,84 +412,128 @@ struct Backoff {
   bool ready() const { return seconds() >= until; }
 };
 
-bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry, uint32_t &permanent) {
-  StoredRecord record;
-  {
-    Lock lock;
-    if (!headReady || acceptSeq) return false;
-    record = head;
-    if (record.sequence != permanent) published.parkedSequence = 0;
+bool doneLocked(uint32_t sequence) {
+  for (uint8_t i = 0; i < doneCount; ++i) if (doneSeqs[i] == sequence) return true;
+  return false;
+}
+bool heldLocked(uint32_t sequence, uint64_t now) {
+  for (const auto &h : held) if (h.sequence == sequence && now < h.until) return true;
+  return false;
+}
+void hold(uint32_t sequence, uint32_t pauseSeconds) {
+  Lock lock;
+  Held *slot = &held[0];
+  for (auto &h : held) {
+    if (h.sequence == sequence || !h.sequence) { slot = &h; break; }
+    if (h.until < slot->until) slot = &h;
   }
-  if (record.sequence == permanent || !retry.ready()) return false;
-  Card card;
-  ClientState c;
-  const char *park = nullptr;
-  if (record.generation != gateway.generationTag) park = "record_from_previous_network";
-  else if (!usableBinding(gateway, record.client, card, c)) park = "waiting_for_binding";
-  else if (!strcmp(fingerprint(card, c), "mismatch")) park = "fingerprint_mismatch";
-  if (park) {
-    forwardState(record.client, park);
-    Lock lock;
-    published.parkedSequence = record.sequence;
-    return false;
-  }
-  fort::lora_app::Record app;
-  fort::iot::Event event;
-  char body[sizeof(event.json) + 64];
-  size_t n = 0;
-  if (fort::lora_app::decode(record.bytes, record.length, app) &&
-      fort::lora_app::toWebsiteEvent(app, card.identity, event))
-    n = ingestRequest(record.client, event, body, sizeof(body));
-  if (!n) {
-    permanent = record.sequence;
-    forwardState(record.client, "record_identity_invalid");
-    Lock lock;
-    published.parkedSequence = record.sequence;
-    strlcpy(published.error, "record_identity_invalid", sizeof(published.error));
-    return false;
-  }
-  // A generation/node retains its first forwarded identity. A website-side
-  // reassignment must never retag older records acknowledged by the radio.
-  Pin pin{};
-  pin.generation = record.generation;
-  if (mbedtls_sha256(reinterpret_cast<const uint8_t *>(&card.identity), sizeof(card.identity), pin.identity, 0))
-    return false;
-  {
-    Lock lock;
-    if (pinnedSeq != record.sequence || memcmp(&wantPin, &pin, sizeof(pin))) {
-      if (!pinSeq) { wantPin = pin; pinSeq = record.sequence; }
-      return false;
-    }
-    if (pinFailed) {
-      permanent = record.sequence;
-      published.parkedSequence = record.sequence;
-      forwards[record.client].state = "record_identity_changed";
-      strlcpy(published.error, "binding_pin_mismatch_or_write_failed", sizeof(published.error));
-      return false;
+  *slot = {sequence, seconds() + pauseSeconds};
+}
+void blockNode(uint16_t node, const char *state) {
+  forwardState(node, state);
+  if (!nodeId(node)) return;
+  Lock lock;
+  if (!blockedNode[node]) { blockedNode[node] = true; windowDirty = true; }
+}
+// A record is finished: forwarded (website stored it or already had it) or
+// skipped (the website can never accept it). Either way it may be released.
+void finish(const StoredRecord &record, bool forwardedOk, const char *state) {
+  if (forwardedOk) forwarded(record.client);
+  else forwardState(record.client, state);
+  Lock lock;
+  if (!doneLocked(record.sequence)) {
+    if (doneCount < kDoneCapacity) doneSeqs[doneCount++] = record.sequence;
+    else {
+      uint8_t newest = 0;
+      for (uint8_t i = 1; i < doneCount; ++i) if (doneSeqs[i] > doneSeqs[newest]) newest = i;
+      if (record.sequence < doneSeqs[newest]) doneSeqs[newest] = record.sequence;
     }
   }
-  const int code = post(config, body, n);
-  const auto decision = delivery(code);
-  if (decision == Delivery::Consume) {
+  if (!forwardedOk) {
+    ++published.skippedRecords;
+    published.parkedSequence = record.sequence;
+  }
+  consumeWanted = true;
+  windowDirty = true;
+}
+
+bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
+  if (!retry.ready()) return false;
+  StoredRecord records[kWindow];
+  uint8_t count;
+  {
+    Lock lock;
+    count = windowCount;
+    for (uint8_t i = 0; i < count; ++i) records[i] = window[i];
+  }
+  const uint64_t now = seconds();
+  for (uint8_t i = 0; i < count; ++i) {
+    const StoredRecord &record = records[i];
     {
       Lock lock;
-      acceptSeq = record.sequence;
-      forwards[record.client].state = "verifying_consume";
+      if (doneLocked(record.sequence) || heldLocked(record.sequence, now)) continue;
     }
-    retry.reset();
-  } else {
-    httpError("ingest", code);
-    if (decision == Delivery::Park) {
-      permanent = record.sequence;
-      forwardState(record.client, "parked");
+    if (record.generation != gateway.generationTag) {
+      // The binding of an older network is unknown: never guess the card.
+      finish(record, false, "record_from_previous_network");
+      continue;
+    }
+    Card card;
+    ClientState c;
+    if (!usableBinding(gateway, record.client, card, c)) { blockNode(record.client, "waiting_for_binding"); continue; }
+    if (!strcmp(fingerprint(card, c), "mismatch")) { blockNode(record.client, "fingerprint_mismatch"); continue; }
+    fort::lora_app::Record app;
+    fort::iot::Event event;
+    char body[sizeof(event.json) + 64];
+    size_t n = 0;
+    if (fort::lora_app::decode(record.bytes, record.length, app) &&
+        fort::lora_app::toWebsiteEvent(app, card.identity, event))
+      n = ingestRequest(record.client, event, body, sizeof(body));
+    if (!n) { finish(record, false, "record_identity_invalid"); continue; }
+    // A generation/node retains its first forwarded identity. A website-side
+    // reassignment must never retag older records acknowledged by the radio.
+    Pin pin{};
+    pin.generation = record.generation;
+    if (mbedtls_sha256(reinterpret_cast<const uint8_t *>(&card.identity), sizeof(card.identity), pin.identity, 0))
+      return false;
+    {
       Lock lock;
-      published.parkedSequence = record.sequence;
-    } else {
-      retry.retry();
-      forwardState(record.client, "retrying");
+      if (pinnedSeq != record.sequence || memcmp(&wantPin, &pin, sizeof(pin))) {
+        if (!pinSeq) { wantPin = pin; pinSeq = record.sequence; pinNode = record.client; }
+        return false;  // the storage owner verifies the pin first
+      }
     }
+    bool pinBad;
+    {
+      Lock lock;
+      pinBad = pinFailed;
+      if (pinBad) strlcpy(published.error, "binding_pin_mismatch_or_write_failed", sizeof(published.error));
+    }
+    if (pinBad) { finish(record, false, "record_identity_changed"); continue; }
+    const int code = post(config, body, n);
+    switch (delivery(code)) {
+      case Delivery::Consume:
+        finish(record, true, "forwarded");
+        retry.reset();
+        break;
+      case Delivery::Skip:
+        httpError("ingest", code);
+        finish(record, false, "rejected_by_website");
+        break;
+      case Delivery::Hold:
+        httpError("ingest", code);
+        hold(record.sequence, 60);
+        forwardState(record.client, "held_by_website");
+        break;
+      case Delivery::Retry:
+        httpError("ingest", code);
+        retry.retry();
+        forwardState(record.client, "retrying");
+        break;
+    }
+    return true;
   }
-  return true;
+  return false;
 }
 
 bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next) {
@@ -551,7 +609,7 @@ bool bind(const Credentials &config, BindingJob &job) {
 void task(void *) {
   Credentials remote;
   WifiSettings sta;
-  uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll, permanent = 0;
+  uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
   uint64_t nextSync = 0, retryWifi = 0, lastHeapNotice = 0, nextBindAt = 0;
@@ -570,7 +628,7 @@ void task(void *) {
       Lock lock;
       if (configSeen != configRevision) {
         configSeen = configRevision; remote = credentials;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); permanent = 0;
+        nextSync = 0; syncRetry.reset(); durableRetry.reset();
       }
       if (wifiSeen != wifiRevision) {
         wifiSeen = wifiRevision; sta = wifi; stationChanged = true;
@@ -582,10 +640,6 @@ void task(void *) {
       pending = cachePending;
       problem = cacheFailed;
       if (bindingReply.node) { job = std::move(bindingReply); bindingReply = {}; }
-      if (failedConsume && !acceptSeq && durableRetry.ready()) {
-        acceptSeq = failedConsume;
-        durableRetry.retry();
-      }
     }
     if (stationChanged) {
       WiFi.setAutoReconnect(false);
@@ -617,7 +671,7 @@ void task(void *) {
     if (!status(gateway) || !gateway.configured) { setState("waiting_network", false); continue; }
     if (gateway.gateway != 1) { setState("waiting_network", false, "website_requires_gateway_id_1"); continue; }
     if (networkSeen != gateway.generationTag) {
-      networkSeen = gateway.generationTag; nextSync = 0; permanent = 0; syncRetry.reset();
+      networkSeen = gateway.generationTag; nextSync = 0; syncRetry.reset();
     }
     if (heap_caps_get_free_size(kHeapCaps) < kTlsFree || heap_caps_get_largest_free_block(kHeapCaps) < kTlsLargest) {
       if (!lastHeapNotice || seconds() >= lastHeapNotice + 30) {
@@ -632,7 +686,7 @@ void task(void *) {
       continue;
     }
     if (refreshSeen != currentRevision) {
-      refreshSeen = currentRevision; nextSync = 0; permanent = 0; syncRetry.reset();
+      refreshSeen = currentRevision; nextSync = 0; syncRetry.reset();
       durableRetry.reset(); nextBindAt = 0;
     }
     if (pending) continue;
@@ -669,7 +723,7 @@ void task(void *) {
       nextBindAt = seconds() + 5;
     }
     if (liveTurn && forwardTelemetry(remote, gateway, nextLive)) { liveTurn = false; continue; }
-    if (forwardDurable(remote, gateway, durableRetry, permanent)) { liveTurn = true; continue; }
+    if (forwardDurable(remote, gateway, durableRetry)) { liveTurn = true; continue; }
     forwardTelemetry(remote, gateway, nextLive);
   }
 }
@@ -870,7 +924,8 @@ bool unassign(uint16_t node, uint32_t generation) {
 void storageTick(Outbox &outbox, MakeFile makeFile) {
   std::unique_ptr<SettingsUpdate> update;
   Buffer persist;
-  uint32_t cacheRevision = 0, bindRevision = 0, accepted = 0, pinning = 0;
+  uint32_t cacheRevision = 0, bindRevision = 0, pinning = 0;
+  bool wantConsume = false;
   uint16_t bindNode = 0;
   {
     Lock lock;
@@ -878,7 +933,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     bindNode = wantBindNode;
     wantBindNode = 0;
     bindRevision = revision;
-    accepted = acceptSeq;
+    wantConsume = consumeWanted;
     pinning = pinSeq;
     if (cachePending) {
       persist = std::move(pendingCache);
@@ -925,6 +980,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     cachePending = false;
     if (cacheRevision == revision && ok) {
       bindings = std::move(persist);
+      for (auto &blocked : blockedNode) blocked = false;
+      windowDirty = true;
       published.lastSync = utc();
       published.online = true;
       completedSyncRevision = cacheRevision;
@@ -980,7 +1037,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     {
       Lock lock;
       requested = wantPin;
-      node = head.client;
+      node = pinNode;
     }
     bool ready = false;
     if (nodeId(node)) {
@@ -1001,34 +1058,58 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     pinnedSeq = pinning;
     pinSeq = 0;
   }
-  if (accepted) {
-    const bool ok = outbox.consume(accepted);
-    uint16_t node;
+  if (wantConsume) {
+    static uint64_t nextConsumeTry = 0;
+    uint32_t target;
     {
       Lock lock;
-      node = head.client;
-      acceptSeq = 0;
-      failedConsume = ok ? 0 : accepted;
-      if (ok) {
-        headReady = false;
-        published.parkedSequence = 0;
-      } else strlcpy(published.error, "consume_write_or_readback_failed", sizeof(published.error));
+      target = releasable(outbox.consumed(), doneSeqs, doneCount);
     }
-    if (ok && nodeId(node)) forwarded(node);
+    if (target <= outbox.consumed()) {
+      Lock lock;
+      consumeWanted = false;
+    } else if (seconds() >= nextConsumeTry) {
+      const bool ok = outbox.consume(target);
+      Lock lock;
+      if (ok) {
+        uint8_t kept = 0;
+        for (uint8_t i = 0; i < doneCount; ++i) if (doneSeqs[i] > target) doneSeqs[kept++] = doneSeqs[i];
+        doneCount = kept;
+        windowDirty = true;
+        nextConsumeTry = 0;
+      } else {
+        strlcpy(published.error, "consume_write_or_readback_failed", sizeof(published.error));
+        nextConsumeTry = seconds() + 5;
+      }
+    }
   }
-  // Cache the oldest unconsumed record so HTTPS never reads flash and the
+  // Cache the next unfinished records so HTTPS never reads flash and the
   // dashboard's independent page requests cannot race the website cursor.
   static uint32_t examinedLast = 0, examinedCursor = 0;
-  if (outbox.online() && (outbox.lastSequence() != examinedLast || outbox.consumed() != examinedCursor)) {
+  bool refill;
+  {
+    Lock lock;
+    refill = windowDirty;
+    windowDirty = false;
+  }
+  if (outbox.online() && (refill || outbox.lastSequence() != examinedLast || outbox.consumed() != examinedCursor)) {
     examinedLast = outbox.lastSequence();
     examinedCursor = outbox.consumed();
-    StoredRecord first{};
-    const uint64_t oldest = std::max(uint64_t(examinedCursor) + 1, uint64_t(outbox.oldestRetained()));
-    bool found = false;
-    for (uint64_t n = oldest; n <= examinedLast && !found; ++n) found = outbox.read(uint32_t(n), first);
+    StoredRecord found[kWindow];
+    uint8_t count = 0;
+    const uint64_t first = std::max(uint64_t(examinedCursor) + 1, uint64_t(outbox.oldestRetained()));
+    const uint64_t last = std::min(uint64_t(examinedLast), first + kScanLimit - 1);
+    for (uint64_t n = first; n <= last && count < kWindow; ++n) {
+      StoredRecord record{};
+      if (!outbox.read(uint32_t(n), record)) continue;
+      Lock lock;
+      if (doneLocked(record.sequence)) continue;
+      if (nodeId(record.client) && blockedNode[record.client]) continue;
+      found[count++] = record;
+    }
     Lock lock;
-    head = first;
-    headReady = found;
+    for (uint8_t i = 0; i < count; ++i) window[i] = found[i];
+    windowCount = count;
   }
 }
 }  // namespace gw::adaptive::website

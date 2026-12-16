@@ -16,7 +16,8 @@ struct WifiSettings {
 struct View {
   bool wifiConfigured = false, credentialsConfigured = false, staConnected = false;
   bool clockReady = false, online = false, settingsPending = false;
-  uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0;
+  // parkedSequence: last record skipped (never accepted by the website).
+  uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, skippedRecords = 0;
   char state[24] = "starting", error[48]{}, settingsResult[48]{};
 };
 struct NodeView {

@@ -158,6 +158,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["lastError"] = site.error;
   web["heapSkips"] = site.heapSkips;
   web["parkedSequence"] = site.parkedSequence;
+  web["skippedRecords"] = site.skippedRecords;
   web["settingsPending"] = site.settingsPending;
   web["settingsResult"] = site.settingsResult;
   JsonObject c = d["config"].to<JsonObject>();

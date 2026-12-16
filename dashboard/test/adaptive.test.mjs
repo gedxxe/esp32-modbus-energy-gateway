@@ -12,7 +12,7 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
   status.accessConfigured = false;
   status.website = {
     online: true, state: "online", staConnected: true, credentialsConfigured: true, wifiConfigured: true,
-    lastSync: 1765166400, lastForward: 1765166401, lastError: "ingest HTTP 409", parkedSequence: 7,
+    lastSync: 1765166400, lastForward: 1765166401, lastError: "ingest HTTP 409", parkedSequence: 7, skippedRecords: 2,
   };
   status.clients[0].website = {
     displayName: "Test feeder", location: "Test bench", deviceId: "dev_source",
@@ -59,7 +59,7 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     assert.match(root.textContent, /Website connection/);
     assert.match(root.textContent, /2025-12-08 04:00:01 UTC/);
     assert.match(root.textContent, /ingest HTTP 409/);
-    assert.match(root.textContent, /Record held in the outbox#7/);
+    assert.match(root.textContent, /Records not accepted by the website \(last\)2 \(#7\)/);
     const bearer = "A".repeat(43); // Public synthetic test value.
     const uploaded = { schema: 1, endpoint: "https://example.test/api/iot-gateway", gateway_id: "gw_test", bearer };
     const file = root.querySelector('input[type="file"]');

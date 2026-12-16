@@ -440,8 +440,21 @@ static void websiteTests() {
   CHECK(ingestRequest(2, event, body, sizeof(body)) == sizeof(expected) - 1 && !strcmp(body, expected));
   CHECK(!ingestRequest(1, event, body, sizeof(body)) && !ingestRequest(2, event, body, 20));
   for (int code : {200, 201}) CHECK(delivery(code) == Delivery::Consume);
-  for (int code : {400, 401, 403, 404, 409, 413}) CHECK(delivery(code) == Delivery::Park);
-  for (int code : {0, 202, 204, 307, 429, 500, 503}) CHECK(delivery(code) == Delivery::Retry);
+  for (int code : {400, 409, 413, 415, 422}) CHECK(delivery(code) == Delivery::Skip);
+  for (int code : {403, 404}) CHECK(delivery(code) == Delivery::Hold);
+  for (int code : {0, 202, 204, 307, 401, 429, 500, 503}) CHECK(delivery(code) == Delivery::Retry);
+  // The cursor only moves over a contiguous run of finished records, so a
+  // record held for one Client never releases the records behind it.
+  {
+    const uint32_t none[] = {0};
+    CHECK(releasable(10, none, 0) == 10);
+    const uint32_t gap[] = {12, 13, 15};
+    CHECK(releasable(10, gap, 3) == 10);       // 11 still pending: nothing released
+    const uint32_t run[] = {13, 11, 12, 15};
+    CHECK(releasable(10, run, 4) == 13);       // order does not matter; 14 stops the run
+    const uint32_t stale[] = {5, 9, 11};
+    CHECK(releasable(10, stale, 3) == 11);     // entries at or below the cursor are ignored
+  }
   uint32_t delay = 0;
   for (uint32_t next : {2, 4, 8, 16, 32, 64, 128, 256, 300, 300}) {
     delay = retrySeconds(delay);

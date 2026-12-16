@@ -13,10 +13,32 @@ inline void fingerprintText(uint32_t value, char (&out)[9]) {
   snprintf(out, sizeof(out), "%08lx", static_cast<unsigned long>(value));
 }
 
-enum class Delivery { Consume, Park, Retry };
+// Consume: stored or duplicate. Skip: the website will never accept these
+// bytes (400, 409, 413, 415, 422): release the record, count it, keep going.
+// Hold: this Client's card or binding is not usable now (403, 404): leave the
+// record, retry it later, and keep forwarding other Clients. Retry: gateway
+// credential, rate limit, server or connection problem, for every record.
+enum class Delivery { Consume, Skip, Hold, Retry };
 inline Delivery delivery(int status) {
   if (status == 201 || status == 200) return Delivery::Consume;
-  return status >= 400 && status < 500 && status != 429 ? Delivery::Park : Delivery::Retry;
+  if (status == 403 || status == 404) return Delivery::Hold;
+  if (status == 401 || status == 429 || status < 400 || status >= 500) return Delivery::Retry;
+  return Delivery::Skip;
+}
+
+// Records are forwarded from a small window of unconsumed records, so one
+// Client waiting for its binding never stops the others. The outbox cursor
+// only moves over a contiguous run of finished records after `consumed`.
+constexpr size_t kWindow = 8, kDoneCapacity = 64;
+constexpr uint32_t kScanLimit = 256;
+inline uint32_t releasable(uint32_t consumed, const uint32_t *done, size_t count) {
+  uint32_t next = consumed;
+  for (bool advanced = true; advanced;) {
+    advanced = false;
+    for (size_t i = 0; i < count; ++i)
+      if (done[i] == next + 1) { ++next; advanced = true; }
+  }
+  return next;
 }
 
 inline uint32_t retrySeconds(uint32_t previous) {

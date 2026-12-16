@@ -7,7 +7,7 @@ const labels = {
     installed: "Installed", missing: "Required", wifi: "Factory Wi-Fi", ssid: "Wi-Fi network (SSID)",
     password: "Wi-Fi password", save: "Save Wi-Fi", disconnect: "Forget factory Wi-Fi",
     sync: "Sync now", lastSync: "Last sync", lastForward: "Last forward", error: "Last error",
-    held: "Record held in the outbox", saved: "Settings saved", saving: "Saving settings…",
+    held: "Records not accepted by the website (last)", saved: "Settings saved", saving: "Saving settings…",
     invalid: "Select a valid gateway_credentials.json file.", card: "Website card", local: "Local label only",
     bind: "Bind website card", location: "Location", device: "Device ID", fingerprint: "Fingerprint",
     forwarding: "Website forwarding", connected: "Connected", disconnected: "Disconnected",
@@ -28,7 +28,7 @@ const labels = {
     installed: "Terpasang", missing: "Belum dipasang", wifi: "Wi-Fi pabrik", ssid: "Jaringan Wi-Fi (SSID)",
     password: "Kata sandi Wi-Fi", save: "Simpan Wi-Fi", disconnect: "Hapus pengaturan Wi-Fi pabrik",
     sync: "Sinkronkan sekarang", lastSync: "Sinkronisasi terakhir", lastForward: "Pengiriman terakhir", error: "Kesalahan terakhir",
-    held: "Record tertahan di antrean", parked: "Record ditahan", saved: "Pengaturan tersimpan", saving: "Menyimpan pengaturan…",
+    held: "Record yang tidak diterima website (terakhir)", parked: "Record ditahan", saved: "Pengaturan tersimpan", saving: "Menyimpan pengaturan…",
     invalid: "Pilih file gateway_credentials.json yang valid.", card: "Kartu di situs web", local: "Label lokal saja",
     bind: "Hubungkan kartu situs web", location: "Lokasi", device: "ID perangkat", fingerprint: "Sidik perangkat",
     forwarding: "Pengiriman ke situs web", connected: "Terhubung", disconnected: "Terputus",
@@ -118,7 +118,7 @@ export function WebsitePanel({ website = {}, token, lang, onError }) {
           <dt>{w.lastSync}</dt><dd>{website.lastSync ? utc(website.lastSync) : "—"}</dd>
           <dt>{w.lastForward}</dt><dd>{website.lastForward ? utc(website.lastForward) : "—"}</dd>
           <dt>{w.error}</dt><dd>{website.lastError || "—"}</dd>
-          {Boolean(website.parkedSequence) && <><dt>{w.held}</dt><dd>#{website.parkedSequence}</dd></>}
+          {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} (#{website.parkedSequence})</dd></>}
         </dl>
         <div className="actions">
           <button disabled={blocked || !website.credentialsConfigured}
