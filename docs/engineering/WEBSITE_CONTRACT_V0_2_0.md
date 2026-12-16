@@ -139,3 +139,13 @@ The `sync` request adds one optional object, `diagnostics`, and two optional fie
 - Each `nodes` entry: `quota_not_admitted` (u32) and `quarantined_records` (u32).
 
 The website stores the latest `diagnostics` object and the per-node counters (migration 019, additive) and shows them on the admin Gateway card. No fallback for a website without these fields is needed, because website v0.13 and Gateway v0.2.1 are released together. The per-node quota of 10.4 is implemented as a refused admission (the radio ACK bit stays clear and the Client keeps the record), not as a Client-visible code.
+
+### 10.7 Re-audit decisions (2026-12-16, evening)
+
+- **Offline backoff (Client).** When a Wi-Fi turn and the following LoRa turn both end without success, the next turn's failure window doubles: 10, 20, 40, then at most 60 min. Any success resets it to 10 min. The backoff step is kept with the retained mode in RTC memory and has the same single owner. A retained Wi-Fi turn is written only when a station network is configured.
+- **Wi-Fi turn and durable records (Client).** The Wi-Fi switch decision uses the current age of the oldest unaccepted durable record directly; a heartbeat accepted earlier does not extend it.
+- **Undeliverable durable record (Gateway).** A record whose stored bytes cannot be converted into a website event for the bound card (for example a meter profile that differs from the card's) is quarantined like an identity mismatch (10.3), with reason `record_profile_mismatch`, and later records continue. Its original bytes are kept.
+- **Outbox file safety (Gateway).** An existing outbox ring is never recreated or truncated after an open or read error. It is created only when the file is confirmed absent and no persisted cursor or last sequence exists.
+- **Per-node diagnostics (website).** `sync` may carry counters for only some nodes. The website merges them per node (a node absent from a request keeps its last stored counters). A counter value of 0 clears that node's counter.
+- **Gateway feature readiness (website).** The Gateway feature reports ready only when the schema of every Gateway migration (018 and 019) is present.
+- **Stack budgets.** Each firmware build in CI checks the worst-case stack of every FreeRTOS task against its configured size with a reserve of at least 1 KiB (`tools/check_stack.py`).
