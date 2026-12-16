@@ -14,7 +14,6 @@ import subprocess
 import sys
 import unittest
 
-PROJECT = Path(__file__).resolve().parents[1] / "firmware"
 TARGETS = ("heltec_v3_adaptive", "heltec_v3_adaptive_rotation", "heltec_v3_adaptive_stress")
 TLS = {
     "CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN": "y",
@@ -178,7 +177,7 @@ def audit(prebuilt, effective):
     return failures, removed, added
 
 
-def linked_sdk(link_map):
+def linked_sdk(project, link_map):
     # pioarduino copies the rebuilt archives, sdkconfig and sdkconfig.orig into
     # the shared Arduino-libs package. Rotation reuses them on a warm build.
     # The linker map finds the actual package, including an overridden packages_dir.
@@ -186,22 +185,23 @@ def linked_sdk(link_map):
         for line in entries:
             entry = line.rstrip().replace("\\", "/")
             if entry.startswith("LOAD ") and entry.endswith("/lib/libmbedtls.a"):
-                archive = PROJECT / entry[5:]
+                archive = project / entry[5:]
                 return archive.resolve(strict=True).parents[1]
     raise ValueError(f"no linked mbedTLS archive in {link_map}")
 
 
 def check(env):
-    build_dir = Path(os.environ.get("PLATFORMIO_BUILD_DIR", PROJECT / ".pio/build"))
+    project = Path(__file__).resolve().parents[1] / "firmware"
+    build_dir = Path(os.environ.get("PLATFORMIO_BUILD_DIR", project / ".pio/build"))
     link_map = build_dir / env / "firmware.map"
     elf = link_map.with_suffix(".elf")
     if not elf.is_file():
         raise ValueError(f"missing {elf}; build {env} first")
-    sdk = linked_sdk(link_map)
+    sdk = linked_sdk(project, link_map)
     prebuilt = parse_config((sdk / "sdkconfig.orig").read_text(encoding="utf-8"))
     effective = parse_config((sdk / "sdkconfig").read_text(encoding="utf-8"))
     failures, removed, added = audit(prebuilt, effective)
-    generated = PROJECT / f"sdkconfig.{env}"
+    generated = project / f"sdkconfig.{env}"
     if generated.is_file() and parse_config(generated.read_text(encoding="utf-8"))[0] != effective[0]:
         failures.append(f"{generated.name} disagrees with the linked SDK's sdkconfig")
 
