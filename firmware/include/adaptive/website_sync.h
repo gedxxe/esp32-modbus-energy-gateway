@@ -15,7 +15,8 @@ constexpr size_t kBindingCacheMax = kCacheHeader + (kLastNode - 1) * kPackedCard
 // candidates cannot exhaust the memory needed to validate the bindings.
 // Reader supplies read() and returns -1 at end. Consumers validate each row.
 template <typename Reader, typename CardConsumer, typename FieldConsumer>
-bool readSync(Reader &reader, CardConsumer card, FieldConsumer field, bool &candidatesUnavailable,
+bool readSync(Reader &reader, char (&row)[kSyncRowMax], CardConsumer card, FieldConsumer field,
+              bool &candidatesUnavailable,
               bool &discardedCandidateTail) {
   struct Parser {
     Reader &in;
@@ -60,7 +61,6 @@ bool readSync(Reader &reader, CardConsumer card, FieldConsumer field, bool &cand
       return true;
     }
   } p{reader};
-  char row[kSyncRowMax];
   bool bindings = false, candidates = false;
   auto candidateTail = [&] {
     discardedCandidateTail = candidatesUnavailable = true;

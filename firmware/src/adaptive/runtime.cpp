@@ -19,7 +19,11 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <atomic>
+#include <cerrno>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <new>
 #include <optional>
 #include "adaptive/pairing_assignments.h"
@@ -76,8 +80,9 @@ using namespace adaptive_lora;
 constexpr uint32_t VIEW_PERIOD_MS = 500, RADIO_RETRY_MS = 30000;
 constexpr UBaseType_t RADIO_PRIORITY = 5, STORAGE_PRIORITY = 2;
 constexpr uint32_t RADIO_STACK = 12288, STORAGE_STACK = 8192;
+constexpr char kLittleFsMount[] = "/littlefs";
 constexpr char kOutboxPath[] = "/alora/outbox.bin", kCursorPath[] = "/alora/consumed",
-               kCursorTemp[] = "/alora/consumed.tmp";
+               kCursorTemp[] = "/alora/consumed.tmp", kStatePath[] = "/alora/outbox.state";
 
 uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
 
@@ -237,25 +242,29 @@ bool storeAirtimeRecord(const airtime_ledger::Record &record) {
 // --------------------------------------------------------- LittleFS adapter
 class FsOutboxFile final : public OutboxFile {
  public:
-  size_t open() override {
+  FileStatus open(size_t &size) override {
     file_.close();
-    if (!LittleFS.exists(kOutboxPath)) return 0;
+    const FileStatus status = probe(kOutboxPath, size);
+    if (status != FileStatus::Present) return status;
     file_ = LittleFS.open(kOutboxPath, "r+");
-    return file_ ? file_.size() : 0;
+    return file_ ? FileStatus::Present : FileStatus::Error;
   }
   bool create(size_t bytes) override {
+    size_t ignored = 0;
+    if (probe(kCursorTemp, ignored) != FileStatus::Missing ||
+        probe("/alora/last.tmp", ignored) != FileStatus::Missing ||
+        probe(kStatePath, ignored) != FileStatus::Missing) return false;
     LittleFS.mkdir("/alora");
-    File f = LittleFS.open(kOutboxPath, "w");
-    if (!f) return false;
-    uint8_t zero[256] = {};
+    const int fd = exclusiveCreate(kOutboxPath);
+    if (fd < 0) return false;
+    uint8_t zero[256]{};
     size_t written = 0;
     while (written < bytes) {
       const size_t n = std::min(sizeof(zero), bytes - written);
-      if (f.write(zero, n) != n) { f.close(); return false; }
+      if (::write(fd, zero, n) != ssize_t(n)) break;
       written += n;
     }
-    f.close();
-    return true;
+    return ::close(fd) == 0 && written == bytes;
   }
   bool read(size_t offset, uint8_t *bytes, size_t length) override {
     return file_ && file_.seek(offset) && file_.read(bytes, length) == length;
@@ -265,13 +274,13 @@ class FsOutboxFile final : public OutboxFile {
     file_.flush();
     return true;
   }
-  bool readCursor(uint32_t &value) override {
+  FileStatus readCursor(uint32_t &value) override {
     return readSequence(kCursorPath, value);
   }
   bool writeCursor(uint32_t value) override {
     return writeSequence(kCursorPath, kCursorTemp, value);
   }
-  bool readLast(uint32_t &value) override {
+  FileStatus readLast(uint32_t &value) override {
     return readSequence("/alora/last", value);
   }
   bool writeLast(uint32_t value) override {
@@ -279,15 +288,27 @@ class FsOutboxFile final : public OutboxFile {
   }
   bool readState(size_t index, uint8_t *bytes, size_t length) override {
     const size_t offset = index * length;
-    if (!state_ && LittleFS.exists("/alora/outbox.state")) state_ = LittleFS.open("/alora/outbox.state", "r+");
-    if (!state_ && LittleFS.exists("/alora/outbox.state")) return false;
-    if (!state_ || offset >= state_.size()) { memset(bytes, 0, length); return true; }
+    if (!state_) {
+      size_t size = 0;
+      const FileStatus status = probe(kStatePath, size);
+      if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
+      if (status == FileStatus::Error) return false;
+      state_ = LittleFS.open(kStatePath, "r+");
+      if (!state_) return false;
+    }
+    if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
     return state_.seek(offset) && state_.read(bytes, length) == length;
   }
   bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
     if (!state_) {
-      const char *mode = LittleFS.exists("/alora/outbox.state") ? "r+" : "w+";
-      state_ = LittleFS.open("/alora/outbox.state", mode);
+      size_t size = 0;
+      const FileStatus status = probe(kStatePath, size);
+      if (status == FileStatus::Error) return false;
+      if (status == FileStatus::Missing) {
+        const int fd = exclusiveCreate(kStatePath);
+        if (fd < 0 || ::close(fd) != 0) return false;
+      }
+      state_ = LittleFS.open(kStatePath, "r+");
     }
     if (!state_ || !state_.seek(index * length) || state_.write(bytes, length) != length) return false;
     state_.flush();
@@ -295,15 +316,38 @@ class FsOutboxFile final : public OutboxFile {
   }
 
  private:
-  static bool readSequence(const char *path, uint32_t &value) {
+  static bool absolutePath(const char *path, char (&absolute)[64]) {
+    strlcpy(absolute, kLittleFsMount, sizeof(absolute));
+    return strlcat(absolute, path, sizeof(absolute)) < sizeof(absolute);
+  }
+
+  static int exclusiveCreate(const char *path) {
+    char absolute[64];
+    return absolutePath(path, absolute) ? ::open(absolute, O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
+  }
+
+  static FileStatus probe(const char *path, size_t &size) {
+    char absolute[64];
+    if (!absolutePath(path, absolute)) return FileStatus::Error;
+    struct stat info{};
+    if (::stat(absolute, &info) != 0) return errno == ENOENT ? FileStatus::Missing : FileStatus::Error;
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) return FileStatus::Error;
+    size = size_t(info.st_size);
+    return FileStatus::Present;
+  }
+
+  static FileStatus readSequence(const char *path, uint32_t &value) {
     value = 0;
-    if (!LittleFS.exists(path)) return true;
+    size_t size = 0;
+    const FileStatus status = probe(path, size);
+    if (status != FileStatus::Present) return status;
+    if (size != 8) return FileStatus::Error;
     File f = LittleFS.open(path, "r");
     uint8_t b[8];
     const bool ok = f && f.read(b, sizeof(b)) == sizeof(b) && get32(b + 4) == crc32(b, 4);
     f.close();
     if (ok) value = get32(b);
-    return ok;
+    return ok ? FileStatus::Present : FileStatus::Error;
   }
   static bool writeSequence(const char *path, const char *temp, uint32_t value) {
     uint8_t b[8];
@@ -680,11 +724,11 @@ const char *websiteFile(uint16_t node, uint32_t generation, PairingReply &reply)
 void storageTask(void *) {
   StorageStatus s;
   static FsOutboxFile file;
-  s.mounted = LittleFS.begin(false, "/littlefs", 6, "archives");
+  s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   if (!s.mounted) {
     // Only an entirely erased partition is formatted: it holds no data.
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "archives");
-    if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, "/littlefs", 6, "archives");
+    if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   }
   if (!s.mounted) snprintf(s.error, sizeof(s.error), "littlefs_mount_failed");
   else {
@@ -784,7 +828,7 @@ void storageTask(void *) {
                page.ok && seq && seq <= page.lastSequence && page.count < kRecordPage; ++seq) {
             const size_t pos = page.count;
             if (!outbox.read(seq, page.records[pos])) continue;
-            page.quarantined[pos] = website::archiveQuarantined(outbox, page.records[pos], generation,
+            page.quarantineReasons[pos] = website::archiveQuarantineReason(outbox, page.records[pos], generation,
                                                                page.identityTags[pos]);
             ++page.count;
           }

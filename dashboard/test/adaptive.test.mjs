@@ -15,6 +15,7 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     lastSync: 1765166400, lastForward: 1765166401, lastError: "ingest HTTP 409", skippedRecords: 2,
     lastRejectedEvent: "test_durable_event", lastRejectedCode: "EVENT_CONFLICT",
     quarantinedRecords: 3, lostRecords: 1, candidatesTruncated: true,
+    pinnedSequence: 21, pinnedNode: 2, pinnedReason: "record_profile_mismatch",
   };
   status.clients[0].website = {
     displayName: "Test feeder", location: "Test bench", deviceId: "dev_source",
@@ -63,6 +64,7 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     assert.match(root.textContent, /ingest HTTP 409/);
     assert.match(root.textContent, /Rejected records2 · test_durable_event · EVENT_CONFLICT/);
     assert.match(root.textContent, /Quarantined records3Lost records1/);
+    assert.match(root.textContent, /Record blocking outbox release#21 \/ node 2\s*\/ record_profile_mismatch/);
     assert.match(root.textContent, /Showing the 16 newest candidates/);
     const bearer = "A".repeat(43); // Public synthetic test value.
     const uploaded = { schema: 1, endpoint: "https://example.test/api/iot-gateway", gateway_id: "gw_test", bearer };

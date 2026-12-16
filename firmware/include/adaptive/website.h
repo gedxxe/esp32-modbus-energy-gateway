@@ -19,6 +19,9 @@ struct View {
   // parkedSequence: last record skipped (never accepted by the website).
   uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, skippedRecords = 0;
   uint32_t lostRecords = 0, quarantinedRecords = 0;
+  uint32_t pinnedSequence = 0;
+  uint16_t pinnedNode = 0;
+  const char *pinnedReason = nullptr;
   bool candidatesUnavailable = false, candidatesTruncated = false;
   char lastRejectedEvent[64]{}, lastRejectedCode[24]{};
   char state[24] = "starting", error[48]{}, settingsResult[48]{};
@@ -54,7 +57,7 @@ void storageInit();
 void storageTick(Outbox &outbox, MakeFile makeFile);
 bool tagAdmission(StoredRecord &record, bool reportsIdentity);
 void noteQuota(uint16_t node);
-bool archiveQuarantined(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag);
+const char *archiveQuarantineReason(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag);
 bool saveIntent(uint16_t node, uint32_t generation, const char *device);
 bool unassign(uint16_t node, uint32_t generation);
 }  // namespace website

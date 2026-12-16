@@ -147,6 +147,7 @@ struct Completion {
   uint32_t sequence = 0;
   uint16_t node = 0;
   Retired kind = Retired::None;
+  bool profileMismatch = false;
   char event[64]{}, code[24]{};
 };
 Completion completion;
@@ -205,12 +206,24 @@ bool bindingLocked(uint32_t generation, uint16_t node, Card &card) {
 // Compare the streamed snapshot against the active file. Open the staging
 // file only at the first difference, so an unchanged poll does not erase
 // flash. The storage owner validates the complete result before activation.
+// Only the website task uses these buffers. Sync and forwarding run serially:
+// transfer holds one sync row or one ingest request, and card is reused per row.
+struct WebsiteScratch {
+  char transfer[kSyncRowMax];
+  Card card;
+  fort::iot::Event event;
+  uint8_t packed[kPackedCardMax];
+  uint8_t io[1024];
+};
+WebsiteScratch scratch{};
+static_assert(sizeof(scratch.transfer) >= sizeof(scratch.event.json) + 64);
+
 class BindingStage {
  public:
   bool append(const uint8_t *bytes, size_t size) {
     if (size > kPackedCardMax) return false;
     if (!staged_) {
-      uint8_t previous[kPackedCardMax];
+      auto &previous = scratch.io;
       if (prior_ && prior_.read(previous, size) == size && !memcmp(previous, bytes, size)) {
         offset_ += size;
         return true;
@@ -239,7 +252,7 @@ class BindingStage {
     staged_ = LittleFS.open(kBindingTemp, "w");
     if (!staged_) return false;
     if (offset_ && (!prior_ || !prior_.seek(0))) return false;
-    uint8_t chunk[256];
+    auto &chunk = scratch.io;
     for (size_t copied = 0; copied < offset_;) {
       const size_t n = std::min(sizeof(chunk), offset_ - copied);
       if (prior_.read(chunk, n) != n || staged_.write(chunk, n) != n) return false;
@@ -381,6 +394,22 @@ struct Http {
   ~Http() { if (handle) esp_http_client_cleanup(handle); }
 };
 
+bool hasTlsHeap() {
+  return heap_caps_get_free_size(kHeapCaps) >= kTlsFree &&
+      heap_caps_get_largest_free_block(kHeapCaps) >= kTlsLargest;
+}
+
+void dropCandidateCache() {
+  Lock lock;
+  candidates = {};
+  published.candidatesUnavailable = true;
+  published.candidatesTruncated = false;
+}
+
+bool ensureTlsHeap() {
+  return tlsHeadroom(hasTlsHeap, dropCandidateCache);
+}
+
 struct ResponseHeaders {
   uint32_t retryAfter = UINT32_MAX;
   static esp_err_t event(esp_http_client_event_t *event) {
@@ -396,7 +425,7 @@ struct ResponseHeaders {
 
 int openPost(Http &http, const Credentials &config, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
-  if (!length || length > kRequestMax) return 0;
+  if (!length || length > kSyncRequestMax || !ensureTlsHeap()) return 0;
   esp_http_client_config_t options{};
   options.url = config.endpoint;
   options.method = HTTP_METHOD_POST;
@@ -415,7 +444,8 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
       esp_http_client_set_header(http.handle, "X-Gateway-Id", config.gateway) == ESP_OK &&
       esp_http_client_set_header(http.handle, "Content-Type", "application/json") == ESP_OK;
   gw::wipe(authorization, sizeof(authorization));
-  if (!headers || esp_http_client_open(http.handle, int(length)) != ESP_OK) return 0;
+  if (!headers) return 0;
+  if (!ensureTlsHeap() || esp_http_client_open(http.handle, int(length)) != ESP_OK) return 0;
   for (size_t pos = 0; pos < length;) {
     if (esp_timer_get_time() >= deadline) return 0;
     const int n = esp_http_client_write(http.handle, body + pos, int(length - pos));
@@ -446,7 +476,7 @@ int post(const Credentials &config, const char *body, size_t length, Buffer *res
   // Status-only node holds remain node holds even if their error body is large.
   if (code == 403 || code == 404) return code;
   if (declared > int64_t(limit)) return -1;
-  uint8_t chunk[1024];
+  auto &chunk = scratch.io;
   while (response->size < limit) {
     const int n = readHttp(http, deadline, reinterpret_cast<char *>(chunk),
                            std::min(sizeof(chunk), limit - response->size));
@@ -508,7 +538,7 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
   doc["network_id"] = gateway.network;
   doc["region"] = static_cast<const char *>(gateway.region);
   doc["frequency_khz"] = gateway.frequencyKhz;
-  View diagnostics;
+  static View diagnostics;  // Website task only.
   view(diagnostics);
   auto info = doc["diagnostics"].to<JsonObject>();
   info["rejected_records"] = diagnostics.skippedRecords;
@@ -520,15 +550,26 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
   info["lost_records"] = diagnostics.lostRecords;
   info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
   const size_t headerSize = measureJson(doc);
-  if (doc.overflowed() || !body.reserve(std::min(kRequestMax, gateway.population * 180u + size_t(400))) ||
+  // Leave room for HTTP client setup before the last pre-handshake heap check.
+  constexpr size_t httpSetupReserve = 4096;
+  auto bodyBudget = [] {
+    const size_t free = heap_caps_get_free_size(kHeapCaps);
+    return free > kTlsFree + httpSetupReserve ? std::min(kSyncRequestMax, free - kTlsFree - httpSetupReserve) : 0;
+  };
+  size_t limit = bodyBudget();
+  if (limit < std::min(kSyncRequestMax, gateway.population * 208u + size_t(400))) {
+    dropCandidateCache();
+    limit = bodyBudget();
+  }
+  if (doc.overflowed() || limit < headerSize + 16 ||
+      !body.reserve(std::min(limit, gateway.population * 208u + size_t(400))) ||
       serializeJson(doc, body) != headerSize) return false;
   body.remove(body.length() - 1);
   if (!body.concat(",\"nodes\":[")) return false;
 
   const uint64_t now = uint64_t(esp_timer_get_time());
   bool comma = false;
-  // Large optional counters can push 127 diagnostic rows over the 16 KiB
-  // server request limit. Continue at the first unsent row on the next poll.
+  // Restart at the first unsent node only when this poll has a limited heap budget.
   static uint16_t start = 0;
   for (uint16_t i = 0; i < gateway.population; ++i) {
     const uint16_t pos = (start + i) % gateway.population;
@@ -546,17 +587,16 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
       held = quarantine[c.id].count;
     }
     char counts[80]{};
-    if (quota || held) snprintf(counts, sizeof(counts),
-        ",\"quota_not_admitted\":%lu,\"quarantined_records\":%lu", (unsigned long)quota, (unsigned long)held);
+    if (!syncCounters(counts, quota, held)) return false;
     const uint64_t age = now > c.contactUs ? (now - c.contactUs) / 1000000 : 0;
-    char row[236];
+    char row[kSyncRequestRowMax];
     const int n = snprintf(row, sizeof(row),
         "%s{\"lora_node_id\":%u,\"seen_age_s\":%lu,\"rssi\":%g,\"snr\":%g,"
         "\"status_flags\":%u,\"device_fingerprint\":%s%s}",
         comma ? "," : "", unsigned(c.id), (unsigned long)std::min<uint64_t>(age, UINT32_MAX),
         std::round(c.rssi * 4) / 4, std::round(c.snr * 4) / 4, unsigned(c.statusFlags), fingerprint, counts);
     if (n <= 0 || size_t(n) >= sizeof(row)) return false;
-    if (body.length() + size_t(n) + 2 > kRequestMax) { start = pos; break; }
+    if (body.length() + size_t(n) + 2 > limit) { start = pos; break; }
     if (!body.concat(row, size_t(n))) return false;
     comma = true;
   }
@@ -594,7 +634,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   Buffer available;
   bool unavailable = false, discardedTail = false, truncated = false, sawPoll = false;
   SyncInput input{http, deadline, {}, 0, 0, false};
-  const bool parsed = readSync(input, [&](bool bound, const char *row, size_t length) {
+  const bool parsed = readSync(input, scratch.transfer, [&](bool bound, const char *row, size_t length) {
     JsonDocument doc(&allocator);
     const auto nesting = DeserializationOption::NestingLimit(2);
     if (unavailable && bound) available = {};
@@ -604,12 +644,19 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       unavailable = true;
       if (deserializeJson(doc, row, length, nesting)) return false;
     } else if (error) return false;
-    Card card;
+    auto &card = scratch.card;
+    card = {};
     if (!readCard(doc.as<JsonObjectConst>(), bound, card)) return false;
-    uint8_t packed[kPackedCardMax];
+    auto &packed = scratch.packed;
     const size_t size = encodeCard(card, packed, sizeof(packed));
     if (!size) return false;
-    if (!bound) return available.add(packed, size, kMaxCandidates * kPackedCardMax);
+    if (!bound) {
+      const size_t budget = std::min(kMaxCandidates * kPackedCardMax,
+          std::max(available.size + size, available.capacity * 2));
+      if (budget > available.capacity &&
+          heap_caps_get_free_size(kHeapCaps) < kTlsFree + budget) return false;
+      return available.add(packed, size, kMaxCandidates * kPackedCardMax);
+    }
     if (!stage.append(packed, size)) return false;
     checksum = crc32(packed, size, checksum);
     return true;
@@ -717,7 +764,7 @@ IngestReply ingest(const Credentials &config, const char *body, size_t size, con
 
 bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
   if (!retry.ready()) return false;
-  StoredRecord records[kWindow];
+  static StoredRecord records[kWindow];  // Website task only.
   uint8_t count;
   {
     Lock lock;
@@ -727,7 +774,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
   }
   for (uint8_t i = 0; i < count; ++i) {
     const StoredRecord &record = records[i];
-    Card card;
+    auto &card = scratch.card;
     {
       Lock lock;
       if (quarantineBusy || !holds.ready(record, seconds()) ||
@@ -737,14 +784,21 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
         continue;
       inFlight = record.sequence;
     }
-    fort::lora_app::Record app;
-    fort::iot::Event event;
-    char body[sizeof(event.json) + 64];
-    size_t n = 0;
-    if (fort::lora_app::decode(record.bytes, record.length, app) &&
-        fort::lora_app::toWebsiteEvent(app, card.identity, event))
-      n = ingestRequest(record.client, event, body, sizeof(body));
-    const IngestReply reply = n ? ingest(config, body, n, event) : IngestReply{};
+    auto &event = scratch.event;
+    auto &body = scratch.transfer;
+    const size_t n = buildDurableEvent(record, card.identity, event) ?
+        ingestRequest(record.client, event, body, sizeof(body)) : 0;
+    if (!n) {
+      Lock lock;
+      inFlight = 0;
+      completion.sequence = record.sequence;
+      completion.node = record.client;
+      completion.profileMismatch = true;
+      windowDirty = true;
+      wakeWebsiteStorage();
+      return true;
+    }
+    const IngestReply reply = ingest(config, body, n, event);
     if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
     {
       Lock lock;
@@ -772,7 +826,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
           break;
         case Delivery::Retry:
           retry.retry(reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
-          node.state = n ? "retrying" : "record_encoding_failed";
+          node.state = "retrying";
           break;
       }
     }
@@ -788,7 +842,7 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     ClientState c;
     if (!client(pos, c) || !c.hasTelemetry || !nodeId(c.id)) continue;
     const auto &live = c.live;
-    Card card;
+    auto &card = scratch.card;
     {
       Lock lock;
       if (holds.nodeHeld(c.id) || pendingLocked(c.id, gateway.generationTag) || forwards[c.id].telemetryUs == live.receivedUs ||
@@ -801,8 +855,8 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     app.profile = live.profile; app.key = live.key; app.sequence = live.sequence;
     app.captured = live.captured; app.energy = live.energy;
     app.currentPresent = live.currentPresent; app.currentA = live.current;
-    fort::iot::Event event;
-    char body[sizeof(event.json) + 64];
+    auto &event = scratch.event;
+    auto &body = scratch.transfer;
     const size_t n = fort::lora_app::toWebsiteEvent(app, card.identity, event) ?
         ingestRequest(c.id, event, body, sizeof(body)) : 0;
     {
@@ -860,8 +914,9 @@ bool bind(const Credentials &config, BindingJob &job) {
 }
 
 void task(void *) {
-  Credentials remote;
-  WifiSettings sta;
+  // Long-lived settings are private to the website task.
+  static Credentials remote;
+  static WifiSettings sta;
   uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
@@ -926,7 +981,7 @@ void task(void *) {
     if (networkSeen != gateway.generationTag) {
       networkSeen = gateway.generationTag; nextSync = 0; syncRetry.reset();
     }
-    if (heap_caps_get_free_size(kHeapCaps) < kTlsFree || heap_caps_get_largest_free_block(kHeapCaps) < kTlsLargest) {
+    if (!ensureTlsHeap()) {
       if (!lastHeapNotice || seconds() >= lastHeapNotice + 30) {
         lastHeapNotice = seconds();
         Serial.printf("[Website] cycle skipped: internal free=%u largest=%u\n",
@@ -934,8 +989,7 @@ void task(void *) {
         Lock lock;
         ++published.heapSkips;
       }
-      setState("heap_wait", false, "website_low_heap");
-      nextSync = 0;
+      setState("heap_wait", running, "website_low_heap");
       continue;
     }
     if (refreshSeen != currentRevision) {
@@ -1293,14 +1347,14 @@ void noteQuota(uint16_t node) {
   Lock lock;
   ++quotaRefusals[node];
 }
-bool archiveQuarantined(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag) {
+const char *archiveQuarantineReason(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag) {
   tag = record.identityTag;
   SlotState state;
   if (!nodeId(record.client) || !outbox.readState(record.sequence, state) || state.retired != Retired::None)
-    return false;
+    return nullptr;
   if (state.attachment) tag = state.attachment;
   Lock lock;
-  return quarantined(record, state.attachment, generation,
+  return quarantineReason(record, state, generation,
                      bindings.generation == generation ? bindings.tags[record.client] : 0);
 }
 
@@ -1318,13 +1372,16 @@ bool requestQuarantine(QuarantineAction action, uint16_t node, const char *devic
 }
 
 void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob &job) {
+  // Storage task only. Attach validates the archived bytes against this card
+  // without keeping a card and event on the storage task's stack.
+  static Card target;
+  static fort::iot::Event event;
   uint32_t tags[kLastNode + 1]{};
   uint32_t attachment = 0;
   {
     Lock lock;
     if (bindings.generation == generation) memcpy(tags, bindings.tags, sizeof(tags));
     if (job.action == QuarantineAction::Attach) {
-      Card target;
       if (bindingLocked(generation, job.node, target) && !strcmp(target.identity.device, job.device))
         attachment = target.fingerprint;
     }
@@ -1334,21 +1391,27 @@ void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob 
     Serial.println("OUTPUT: website-attach refused: the named card is not the node's verified binding");
     return;
   }
-  uint32_t count = 0, errors = 0;
-  for (uint64_t seq = uint64_t(outbox.consumed()) + 1; seq <= outbox.lastSequence(); ++seq) {
+  uint32_t count = 0, errors = 0, incompatible = 0;
+  const uint32_t first = outbox.consumed();
+  for (uint64_t seq = uint64_t(first) + 1; seq <= outbox.lastSequence(); ++seq) {
+    if ((seq - first) % 64 == 0) vTaskDelay(1);
     SlotState state;
     if (!outbox.readState(uint32_t(seq), state)) { ++errors; continue; }
     if (state.retired != Retired::None) continue;
     StoredRecord record;
     if (!outbox.read(uint32_t(seq), record)) { ++errors; continue; }
-    if (!nodeId(record.client) || (job.node && record.client != job.node) ||
-        !quarantined(record, state.attachment, generation, tags[record.client])) continue;
+    if (!nodeId(record.client) || (job.node && record.client != job.node)) continue;
+    const char *reason = quarantineReason(record, state, generation, tags[record.client]);
+    if (!reason) continue;
     if (job.action == QuarantineAction::List) {
-      Serial.printf("OUTPUT: sequence=%lu node=%u tag=%08lx\n", (unsigned long)seq,
-                    unsigned(record.client), (unsigned long)(state.attachment ? state.attachment : record.identityTag));
+      Serial.printf("OUTPUT: sequence=%lu node=%u tag=%08lx reason=%s\n", (unsigned long)seq,
+                    unsigned(record.client), (unsigned long)(state.attachment ? state.attachment : record.identityTag),
+                    reason);
     } else {
+      const bool compatible = job.action != QuarantineAction::Attach || buildDurableEvent(record, target.identity, event);
+      if (!compatible) ++incompatible;
       const Resolution result = resolveQuarantined(outbox, record, state, generation, tags[record.client],
-                                                   attachment, job.action == QuarantineAction::Discard);
+          attachment, job.action == QuarantineAction::Discard, compatible);
       if (result == Resolution::StorageError) ++errors;
       if (result != Resolution::Applied) continue;
     }
@@ -1358,6 +1421,8 @@ void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob 
       job.action == QuarantineAction::Discard ? "website-discard" : "website-quarantine";
   Serial.printf("OUTPUT: %s node=%u records=%lu storage_errors=%lu\n", action, unsigned(job.node),
                 (unsigned long)count, (unsigned long)errors);
+  if (incompatible)
+    Serial.printf("OUTPUT: %lu record(s) still quarantined: record_profile_mismatch\n", (unsigned long)incompatible);
   if (job.action != QuarantineAction::List) {
     char message[112];
     if (job.action == QuarantineAction::Attach)
@@ -1542,12 +1607,15 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     bool ok = outbox.readState(finished.sequence, recordState) &&
               (finished.kind != Retired::Rejected || persistRejection(finished));
     if (ok) {
-      recordState.retired = finished.kind;
+      if (finished.profileMismatch) recordState.profileMismatch = true;
+      else recordState.retired = finished.kind;
       ok = outbox.updateState(finished.sequence, recordState);
     }
     Lock lock;
     if (ok) {
-      if (finished.kind == Retired::Accepted) {
+      if (finished.profileMismatch) {
+        forwards[finished.node].state = "record_profile_mismatch";
+      } else if (finished.kind == Retired::Accepted) {
         published.lastForward = utc();
         forwards[finished.node].at = published.lastForward;
         forwards[finished.node].state = "forwarded";
@@ -1586,14 +1654,23 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   const uint32_t cursor = outbox.consumed();
   uint32_t release = cursor;
   uint32_t lost = 0, contiguousLost = 0;
-  StoredRecord found[kWindow];
+  // Only the storage task scans the outbox and publishes these working copies.
+  static StoredRecord found[kWindow];
+  static QuarantineCount counts[kLastNode + 1];
+  static uint32_t tags[kLastNode + 1];
+  static bool eligible[kLastNode + 1];
+  for (auto &entry : counts) entry = {};
+  memset(tags, 0, sizeof(tags));
+  memset(eligible, 0, sizeof(eligible));
   uint8_t count = 0;
-  QuarantineCount counts[kLastNode + 1]{};
-  uint32_t tags[kLastNode + 1]{}, awaitingMarker = 0;
-  bool eligible[kLastNode + 1]{};
+  uint32_t awaitingMarker = 0, pinnedSequence = 0;
+  uint16_t pinnedNode = 0, awaitingNode = 0;
+  const char *pinnedReason = nullptr;
+  const bool crowded = outbox.unconsumed() >= outbox.capacity() / 2;
   {
     Lock lock;
     awaitingMarker = completion.sequence;
+    awaitingNode = completion.node;
     for (uint16_t id = 2; id <= kLastNode; ++id) {
       if (!bindings.tags[id] || bindings.generation != generation) continue;
       tags[id] = bindings.tags[id];
@@ -1602,12 +1679,32 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   }
   for (uint64_t seq = uint64_t(cursor) + 1; seq <= examinedLast; ++seq) {
     if ((seq - cursor) % 64 == 0) vTaskDelay(1);
-    if (seq == awaitingMarker) continue;
+    const bool head = seq == uint64_t(release) + 1;
+    if (seq == awaitingMarker) {
+      if (head && crowded) {
+        pinnedSequence = uint32_t(seq);
+        pinnedNode = awaitingNode;
+        pinnedReason = "completion_pending";
+      }
+      continue;
+    }
     SlotState recordState;
-    if (!outbox.readState(uint32_t(seq), recordState)) continue;
+    if (!outbox.readState(uint32_t(seq), recordState)) {
+      if (head) {
+        pinnedSequence = uint32_t(seq);
+        pinnedReason = "disposition_unreadable";
+        StoredRecord record;
+        if (outbox.inspect(uint32_t(seq), record) == SlotRead::Valid) pinnedNode = record.client;
+      }
+      continue;
+    }
     if (recordState.retired == Retired::None) {
       StoredRecord record;
       const SlotRead result = outbox.inspect(uint32_t(seq), record);
+      if (head && result != SlotRead::Valid) {
+        pinnedSequence = uint32_t(seq);
+        pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
+      }
       if (result == SlotRead::Damaged) {
         if (recordState.failedReads < 3 || !recordState.failedOnTwoBoots)
           outbox.noteDamaged(uint32_t(seq), recordState);
@@ -1618,7 +1715,14 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
           if (!outbox.updateState(uint32_t(seq), recordState)) continue;
         }
         const auto node = record.client;
-        if (quarantined(record, recordState.attachment, generation, tags[node])) {
+        const char *reason = quarantineReason(record, recordState, generation, tags[node]);
+        if (head && (reason || crowded)) {
+          pinnedSequence = uint32_t(seq);
+          pinnedNode = node;
+          pinnedReason = reason ? reason : !tags[node] ? "binding_unavailable" :
+              !eligible[node] ? "node_held" : "awaiting_delivery";
+        }
+        if (reason) {
           ++counts[node].count;
           counts[node].tag = recordState.attachment ? recordState.attachment : record.identityTag;
         } else if (count < kWindow && eligible[node]) {
@@ -1640,6 +1744,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       if (seq == uint64_t(release) + 1) ++contiguousLost;
     }
     release = Outbox::contiguousRelease(release, uint32_t(seq), recordState.retired);
+    if (pinnedSequence && pinnedSequence <= release) {
+      pinnedSequence = 0;
+      pinnedNode = 0;
+      pinnedReason = nullptr;
+    }
   }
   bool counted = true;
   uint32_t lostTotal = savedDiagnostics.retiredLost + lost;
@@ -1653,6 +1762,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   const bool released = release > cursor && counted && outbox.consume(release);
   Lock lock;
   published.lostRecords = lostTotal;
+  published.pinnedSequence = pinnedSequence;
+  published.pinnedNode = pinnedNode;
+  published.pinnedReason = pinnedReason;
   if (released) {
     for (uint64_t seq = uint64_t(cursor) + 1; seq <= release; ++seq) holds.released(uint32_t(seq));
   } else if (release > cursor) {

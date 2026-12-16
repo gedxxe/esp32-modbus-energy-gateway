@@ -100,23 +100,23 @@ inline bool decodeSlot(const uint8_t (&s)[kSlotBytes], StoredRecord &out) {
 
 // Storage backend. Implementations must make write() durable before it
 // returns (flush) and keep the cursor update atomic (write temp + rename).
+enum class FileStatus : uint8_t { Missing, Present, Error };
+
 class OutboxFile {
  public:
   virtual ~OutboxFile() = default;
-  // Opens an existing file and returns its size, or 0 when absent.
-  virtual size_t open() = 0;
+  virtual FileStatus open(size_t &size) = 0;
   // Creates a zero-filled file of exactly `bytes`.
   virtual bool create(size_t bytes) = 0;
   virtual bool read(size_t offset, uint8_t *bytes, size_t length) = 0;
   virtual bool write(size_t offset, const uint8_t *bytes, size_t length) = 0;
-  // false only for an unreadable cursor; an absent cursor is value 0.
-  virtual bool readCursor(uint32_t &value) = 0;
+  virtual FileStatus readCursor(uint32_t &value) = 0;
   virtual bool writeCursor(uint32_t value) = 0;
   // Independent metadata keeps retirement and explicit retagging from
   // rewriting the radio-acknowledged payload.
   virtual bool readState(size_t index, uint8_t *bytes, size_t length) = 0;
   virtual bool writeState(size_t index, const uint8_t *bytes, size_t length) = 0;
-  virtual bool readLast(uint32_t &value) = 0;
+  virtual FileStatus readLast(uint32_t &value) = 0;
   virtual bool writeLast(uint32_t value) = 0;
 };
 
@@ -128,6 +128,7 @@ struct SlotState {
   Retired retired = Retired::None;
   uint8_t failedReads = 0;
   bool failedOnTwoBoots = false;
+  bool profileMismatch = false;
 };
 
 enum class Lookup : uint8_t { NONE, SAME, CONFLICT, OFFLINE };
@@ -159,16 +160,26 @@ class Outbox {
     memset(verified_, 0, sizeof(verified_));
     memset(failedThisBoot_, 0, sizeof(failedThisBoot_));
     const size_t bytes = slots_ * kSlotBytes;
-    size_t size = file.open();
-    if (!size) {
-      if (!file.create(bytes)) return "outbox_create_failed";
-      size = file.open();
+    size_t size = 0;
+    const FileStatus opened = file.open(size);
+    if (opened == FileStatus::Error) return "outbox_open_failed";
+    const FileStatus cursor = file.readCursor(consumed_);
+    const FileStatus last = file.readLast(last_);
+    if (cursor == FileStatus::Error || last == FileStatus::Error) return "outbox_cursor_unreadable";
+    if (opened == FileStatus::Missing) {
+      if (cursor != FileStatus::Missing || last != FileStatus::Missing) return "outbox_missing_with_sequence";
+      if (!file.create(bytes) || file.open(size) != FileStatus::Present) return "outbox_create_failed";
     }
     if (size != bytes) return "outbox_size_mismatch";
-    if (!file.readCursor(consumed_) || !file.readLast(last_)) return "outbox_cursor_unreadable";
     uint8_t slot[kSlotBytes];
     for (size_t i = 0; i < slots_; ++i) {
-      if (!file.read(i * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; continue; }
+      if (!file.read(i * kSlotBytes, slot, sizeof(slot))) {
+        ++ioErrors_;
+        // A legacy ring has no high-water file. An unread slot may be newer
+        // than every readable slot, so refuse appends until a full scan succeeds.
+        if (last == FileStatus::Missing) return "outbox_read_failed";
+        continue;
+      }
       if (empty(slot)) continue;
       StoredRecord r;
       fort::lora_app::Record app;
@@ -233,7 +244,7 @@ class Outbox {
       return Admit::IO_ERROR;
     }
     uint32_t last = 0;
-    if (!file_->writeLast(r.sequence) || !file_->readLast(last) || last != r.sequence) {
+    if (!file_->writeLast(r.sequence) || file_->readLast(last) != FileStatus::Present || last != r.sequence) {
       ++ioErrors_;
       return Admit::IO_ERROR;
     }
@@ -292,8 +303,8 @@ class Outbox {
     if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) return false;
     if (empty(row)) return true;
     if (get32(row + 12) != crc32(row, 12) || row[8] > uint8_t(Retired::Lost) ||
-        row[9] > 3 || row[10] > 1 || row[11]) return false;
-    if (get32(row) == sequence) out = {get32(row + 4), Retired(row[8]), row[9], bool(row[10])};
+        row[9] > 3 || row[10] > 1 || row[11] > 1) return false;
+    if (get32(row) == sequence) out = {get32(row + 4), Retired(row[8]), row[9], bool(row[10]), bool(row[11])};
     return true;
   }
 
@@ -306,6 +317,7 @@ class Outbox {
     row[8] = uint8_t(state.retired);
     row[9] = state.failedReads;
     row[10] = state.failedOnTwoBoots;
+    row[11] = state.profileMismatch;
     put32(row + 12, crc32(row, 12));
     const bool ok = file_->writeState(index, row, sizeof(row)) &&
         file_->readState(index, back, sizeof(back)) && !memcmp(row, back, sizeof(row));
@@ -335,7 +347,7 @@ class Outbox {
     if (sequence <= consumed_) return true;
     if (!file_->writeCursor(sequence)) { ++ioErrors_; return false; }
     uint32_t check = 0;
-    if (!file_->readCursor(check) || check != sequence) { ++ioErrors_; return false; }
+    if (file_->readCursor(check) != FileStatus::Present || check != sequence) { ++ioErrors_; return false; }
     consumed_ = sequence;
     return true;
   }

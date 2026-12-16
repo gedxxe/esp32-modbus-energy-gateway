@@ -100,14 +100,49 @@ class ForwardingHolds {
   uint32_t deadlines_[kOutboxSlots]{};
 };
 
+inline const char *quarantineReason(const StoredRecord &record, const SlotState &state,
+                                    uint32_t generation, uint32_t binding) {
+  if (state.retired != Retired::None) return nullptr;
+  if (state.profileMismatch) return "record_profile_mismatch";
+  return quarantined(record, state.attachment, generation, binding) ? "record_identity_mismatch" : nullptr;
+}
+
+inline bool buildDurableEvent(const StoredRecord &record, const fort::iot::Binding &binding,
+                              fort::iot::Event &event) {
+  fort::lora_app::Record app;
+  return fort::lora_app::decode(record.bytes, record.length, app) &&
+      fort::lora_app::toWebsiteEvent(app, binding, event);
+}
+
+template<class HasHeap, class DropCandidates>
+bool tlsHeadroom(HasHeap hasHeap, DropCandidates dropCandidates) {
+  if (hasHeap()) return true;
+  dropCandidates();
+  return hasHeap();
+}
+
+constexpr size_t kSyncRequestMax = 32 * 1024;
+constexpr size_t kSyncRequestRowMax = 236;
+
+inline bool syncCounters(char (&out)[80], uint32_t quota, uint32_t quarantinedRecords) {
+  const int length = snprintf(out, sizeof(out), ",\"quota_not_admitted\":%lu,\"quarantined_records\":%lu",
+      static_cast<unsigned long>(quota), static_cast<unsigned long>(quarantinedRecords));
+  return length > 0 && size_t(length) < sizeof(out);
+}
+// Maximum roster with the bounded per-row formatter and diagnostics header.
+static_assert((kLastNode - 1) * kSyncRequestRowMax + 512 < kSyncRequestMax);
+
 enum class Resolution { Ineligible, Applied, StorageError };
 inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, SlotState state,
                                      uint32_t generation, uint32_t currentBinding,
-                                     uint32_t target, bool discard) {
-  if (state.retired != Retired::None || !quarantined(record, state.attachment, generation, currentBinding) ||
-      (!discard && (!target || target != currentBinding))) return Resolution::Ineligible;
+                                     uint32_t target, bool discard, bool targetCompatible = true) {
+  if (!quarantineReason(record, state, generation, currentBinding) ||
+      (!discard && (!target || target != currentBinding || !targetCompatible))) return Resolution::Ineligible;
   if (discard) state.retired = Retired::Discarded;
-  else state.attachment = target;
+  else {
+    state.attachment = target;
+    state.profileMismatch = false;
+  }
   return box.updateState(record.sequence, state) ? Resolution::Applied : Resolution::StorageError;
 }
 

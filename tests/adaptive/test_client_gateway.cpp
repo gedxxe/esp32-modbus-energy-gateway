@@ -54,7 +54,7 @@ struct MemoryFile final : gwa::OutboxFile {
   std::vector<uint8_t> data;
   bool exists = false;
   uint32_t cursor = 0;
-  size_t open() override { return exists ? data.size() : 0; }
+  FileStatus open(size_t &size) override { size = data.size(); return exists ? FileStatus::Present : FileStatus::Missing; }
   bool create(size_t bytes) override { data.assign(bytes, 0); exists = true; return true; }
   bool read(size_t off, uint8_t *b, size_t n) override {
     if (off + n > data.size()) return false;
@@ -80,9 +80,9 @@ struct MemoryFile final : gwa::OutboxFile {
     memcpy(metadata.data() + offset, bytes, size);
     return true;
   }
-  bool readLast(uint32_t &value) override { value = last; return true; }
+  FileStatus readLast(uint32_t &value) override { value = last; return last ? FileStatus::Present : FileStatus::Missing; }
   bool writeLast(uint32_t value) override { last = value; return true; }
-  bool readCursor(uint32_t &v) override { v = cursor; return true; }
+  FileStatus readCursor(uint32_t &v) override { v = cursor; return cursor ? FileStatus::Present : FileStatus::Missing; }
   bool writeCursor(uint32_t v) override { cursor = v; return true; }
 };
 

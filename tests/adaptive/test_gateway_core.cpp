@@ -30,11 +30,16 @@ struct MemoryFile final : OutboxFile {
   std::vector<uint8_t> data;
   bool exists = false, failWrite = false, corruptWrite = false, failCursor = false;
   uint32_t cursor = 0;
-  bool cursorExists = false;
-  size_t open() override { return exists ? data.size() : 0; }
-  bool create(size_t bytes) override { data.assign(bytes, 0); exists = true; return true; }
+  bool cursorExists = false, failOpen = false, failRead = false;
+  unsigned creations = 0;
+  FileStatus open(size_t &size) override {
+    size = data.size();
+    if (failOpen) return FileStatus::Error;
+    return exists ? FileStatus::Present : FileStatus::Missing;
+  }
+  bool create(size_t bytes) override { ++creations; data.assign(bytes, 0); exists = true; return true; }
   bool read(size_t off, uint8_t *b, size_t n) override {
-    if (off + n > data.size()) return false;
+    if (failRead || off + n > data.size()) return false;
     memcpy(b, data.data() + off, n); return true;
   }
   bool write(size_t off, const uint8_t *b, size_t n) override {
@@ -59,9 +64,9 @@ struct MemoryFile final : OutboxFile {
     memcpy(metadata.data() + offset, bytes, size);
     return true;
   }
-  bool readLast(uint32_t &value) override { value = last; return true; }
+  FileStatus readLast(uint32_t &value) override { value = last; return last ? FileStatus::Present : FileStatus::Missing; }
   bool writeLast(uint32_t value) override { last = value; return true; }
-  bool readCursor(uint32_t &v) override { v = cursorExists ? cursor : 0; return true; }
+  FileStatus readCursor(uint32_t &v) override { v = cursor; return cursorExists ? FileStatus::Present : FileStatus::Missing; }
   bool writeCursor(uint32_t v) override { if (failCursor) return false; cursor = v; cursorExists = true; return true; }
 };
 
@@ -180,6 +185,26 @@ static void outboxTests() {
   CHECK(offline.begin(wrong, 4) && !offline.online() && wrong.data.size() == 100);
   CHECK(offline.admit(stored(2, a)) == Admit::OFFLINE);
   f.failCursor = true; CHECK(!third.consume(third.lastSequence())); f.failCursor = false;
+
+  const auto before = f.data;
+  f.failOpen = true;
+  CHECK(!strcmp(offline.begin(f, 4), "outbox_open_failed") && !offline.online());
+  CHECK(f.creations == 1 && f.data == before);
+  f.failOpen = false;
+  f.last = 0;
+  f.failRead = true;
+  CHECK(!strcmp(offline.begin(f, 4), "outbox_read_failed") && f.creations == 1 && f.data == before);
+  f.failRead = false;
+  CHECK(!offline.begin(f, 4));
+  MemoryFile orphan;
+  orphan.cursorExists = true;
+  CHECK(!strcmp(offline.begin(orphan, 4), "outbox_missing_with_sequence") && !orphan.creations);
+  orphan.cursorExists = false;
+  orphan.last = 9;
+  CHECK(!strcmp(offline.begin(orphan, 4), "outbox_missing_with_sequence") && !orphan.creations);
+  orphan.last = 0;
+  orphan.exists = true;
+  CHECK(!strcmp(offline.begin(orphan, 4), "outbox_size_mismatch") && !orphan.creations);
 }
 
 // ---------------------------------------------------------- sink policy
@@ -538,6 +563,32 @@ static void websiteDurableTests() {
   }
   CHECK(reposts == 0 && restarted.lastSequence() == 82);
 
+  // A same-tag, wrong-profile record stays intact and can be resolved even after reboot.
+  CHECK(restarted.read(1, record));
+  const fort::iot::Binding wrongProfile{"dev", "meter", "not_the_archived_profile"};
+  fort::iot::Binding rightProfile{"dev", "meter", {}};
+  strcpy(rightProfile.profile, fort::profiles::get(0).key);
+  fort::iot::Event event;
+  CHECK(!buildDurableEvent(record, wrongProfile, event));
+  CHECK(buildDurableEvent(record, rightProfile, event));
+  SlotState profileHold;
+  profileHold.profileMismatch = true;
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(restarted.begin(f, 256) == nullptr && restarted.readState(1, profileHold));
+  CHECK(!strcmp(quarantineReason(record, profileHold, generation, record.identityTag), "record_profile_mismatch"));
+  CHECK(resolveQuarantined(restarted, record, profileHold, generation, record.identityTag, record.identityTag,
+                            false, false) == Resolution::Ineligible);
+  CHECK(resolveQuarantined(restarted, record, profileHold, generation, record.identityTag, 0, true) ==
+        Resolution::Applied);
+  CHECK(restarted.readState(1, profileHold) && profileHold.retired == Retired::Discarded);
+  CHECK(restarted.read(1, record) && !memcmp(record.bytes, first.data(), first.size()));
+  profileHold.retired = Retired::None;
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(resolveQuarantined(restarted, record, profileHold, generation, record.identityTag, record.identityTag,
+                            false, true) == Resolution::Applied);
+  CHECK(restarted.readState(1, profileHold) && !profileHold.profileMismatch);
+  CHECK(restarted.updateState(1, {}));
+
   SlotState head;
   CHECK(restarted.readState(1, head) && head.retired == Retired::None);
   CHECK(restarted.read(1, record) && record.identityTag == 0x12345678);
@@ -606,6 +657,20 @@ static void websiteDurableTests() {
 
 static void websiteSyncTests() {
   using namespace gw::adaptive::website;
+  char counters[80];
+  CHECK(syncCounters(counters, 0, 0));
+  CHECK(!strcmp(counters, ",\"quota_not_admitted\":0,\"quarantined_records\":0"));
+  CHECK(syncCounters(counters, UINT32_MAX, UINT32_MAX));
+  CHECK(!strcmp(counters, ",\"quota_not_admitted\":4294967295,\"quarantined_records\":4294967295"));
+  CHECK((kLastNode - 1) * kSyncRequestRowMax + 512 < kSyncRequestMax);
+  unsigned drops = 0;
+  bool hasHeap = true;
+  const auto enough = [&] { return hasHeap; };
+  CHECK(tlsHeadroom(enough, [&] { ++drops; }) && drops == 0);
+  hasHeap = false;
+  CHECK(tlsHeadroom(enough, [&] { ++drops; hasHeap = true; }) && drops == 1);
+  hasHeap = false;
+  CHECK(!tlsHeadroom(enough, [&] { ++drops; }) && drops == 2);
   std::string text, escaped;
   for (unsigned i = 0; i < 80; ++i) { text += "\xF0\x9F\x94\x8B"; escaped += "\\uD83D\\uDD0B"; }
   const std::string id(64, 'A'), meter(64, 'B'), profile(64, 'C'), plant(64, 'D');
@@ -639,7 +704,8 @@ static void websiteSyncTests() {
     Reader reader{wire};
     size_t bound = 0, candidate = 0, cacheBytes = kCacheHeader + kCacheFooter;
     bool unavailable = false, tail = false, poll = false, truncated = false;
-    CHECK(readSync(reader, [&](bool binding, const char *row, size_t size) {
+    char rowBuffer[kSyncRowMax];
+    CHECK(readSync(reader, rowBuffer, [&](bool binding, const char *row, size_t size) {
       const std::string json(row, size);
       if (binding) ++bound; else ++candidate;
       CHECK(json.find(id) != std::string::npos && json.find(meter) != std::string::npos &&

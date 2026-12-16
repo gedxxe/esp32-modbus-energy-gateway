@@ -170,6 +170,11 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["lastRejectedCode"] = site.lastRejectedCode;
   web["quarantinedRecords"] = site.quarantinedRecords;
   web["lostRecords"] = site.lostRecords;
+  if (site.pinnedSequence) {
+    web["pinnedSequence"] = site.pinnedSequence;
+    web["pinnedNode"] = site.pinnedNode;
+    web["pinnedReason"] = site.pinnedReason;
+  }
   web["candidatesUnavailable"] = site.candidatesUnavailable;
   web["candidatesTruncated"] = site.candidatesTruncated;
   web["settingsPending"] = site.settingsPending;
@@ -284,7 +289,8 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
     char identity[9];
     adaptive::website::fingerprintText(page.identityTags[i], identity);
     o["identityTag"] = identity;
-    o["quarantined"] = page.quarantined[i];
+    o["quarantined"] = page.quarantineReasons[i] != nullptr;
+    if (page.quarantineReasons[i]) o["quarantineReason"] = page.quarantineReasons[i];
     char hex[2 * adaptive::kRecordBytes + 1];
     for (size_t b = 0; b < r.length; ++b) snprintf(hex + 2 * b, 3, "%02x", r.bytes[b]);
     hex[2 * r.length] = 0;

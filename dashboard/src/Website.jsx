@@ -22,6 +22,7 @@ const labels = {
     record_identity_changed: "Binding identity changed", verifying_consume: "Verifying record release",
     parked: "Record parked", retrying: "Retrying", bind_card_unavailable: "Card unavailable for binding",
     quarantine: "Quarantined records", lost: "Lost records", quota: "Quota refusals",
+    pinnedRecord: "Record blocking outbox release", pinnedNode: "node",
     candidatesUnavailable: "Candidate list unavailable", candidatesTruncated: "Showing the 16 newest candidates",
     held_by_website: "Held by website", event_too_early: "Waiting for event time",
     rejected_by_website: "Rejected by website", record_encoding_failed: "Record encoding failed",
@@ -47,6 +48,7 @@ const labels = {
     record_identity_changed: "Identitas kartu berubah", verifying_consume: "Memverifikasi pelepasan record",
     retrying: "Mencoba ulang", bind_card_unavailable: "Kartu tidak tersedia untuk dipasangkan",
     quarantine: "Rekaman dikarantina", lost: "Rekaman hilang", quota: "Penolakan karena kuota",
+    pinnedRecord: "Rekaman yang menahan pelepasan antrean", pinnedNode: "node",
     candidatesUnavailable: "Daftar calon kartu tidak tersedia", candidatesTruncated: "Menampilkan 16 calon kartu terbaru",
     held_by_website: "Ditahan situs web", event_too_early: "Menunggu waktu rekaman",
     rejected_by_website: "Ditolak situs web", record_encoding_failed: "Gagal mengodekan rekaman",
@@ -129,6 +131,11 @@ export function WebsitePanel({ website = {}, token, lang, onError }) {
           {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} · {website.lastRejectedEvent} · {website.lastRejectedCode}</dd></>}
           <dt>{w.quarantine}</dt><dd>{website.quarantinedRecords || 0}</dd>
           <dt>{w.lost}</dt><dd>{website.lostRecords || 0}</dd>
+          {Boolean(website.pinnedSequence) && <>
+            <dt>{w.pinnedRecord}</dt>
+            <dd>#{website.pinnedSequence}{website.pinnedNode ? " / " + w.pinnedNode + " " + website.pinnedNode : ""}
+              {website.pinnedReason ? " / " + website.pinnedReason : ""}</dd>
+          </>}
           {website.candidatesUnavailable && <><dt>{w.card}</dt><dd>{w.candidatesUnavailable}</dd></>}
           {!website.candidatesUnavailable && website.candidatesTruncated && <><dt>{w.card}</dt><dd>{w.candidatesTruncated}</dd></>}
         </dl>

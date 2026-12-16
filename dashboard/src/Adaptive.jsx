@@ -656,7 +656,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                           <tr key={r.sequence}>
                             <td className="mono">{r.sequence}</td>
                             <td>#{r.client}
-                              {r.quarantined && <div className="mono small">{siteWords.quarantine} · {r.identityTag}</div>}
+                              {r.quarantined && <div className="mono small">{siteWords.quarantine} · {r.identityTag}{r.quarantineReason ? " / " + r.quarantineReason : ""}</div>}
                             </td>
                             <td>{r.kind === "gas_hourly" ? `${w.gas} ${String(r.index).padStart(2, "0")}:00` : r.kind === "power_checkpoint" ? `${w.checkpoint} #${r.index}` : r.kind}</td>
                             <td className="mono">{wib(r.captured)}</td>

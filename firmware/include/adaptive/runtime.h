@@ -90,7 +90,7 @@ struct RecordPage {
   size_t count = 0;
   StoredRecord records[kRecordPage];
   uint32_t identityTags[kRecordPage]{};
-  bool quarantined[kRecordPage]{};
+  const char *quarantineReasons[kRecordPage]{};
 };
 
 // Starts the storage owner and the radio worker. Call after Wi-Fi is up so the
