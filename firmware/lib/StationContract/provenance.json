@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/gedxxe/esp32-modbus-energy.git",
   "branch": "codex/client-v0.2.0",
-  "commit": "eb7fb163c33e94c65f9193229d2eda5f9a6d8d02",
+  "commit": "8da957ce3559611b13aa9241a086476d99b5a55a",
   "source_root": "firmware",
   "files": {
     "include/checkpoint_log.h": "8ca7c58c74bf782e887dad863478bbd6decfde7c508ac2f4b0ce6647d14fc836",
