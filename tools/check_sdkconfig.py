@@ -3,9 +3,14 @@
 """Compare the Adaptive image's linked SDK configuration with its prebuilt baseline."""
 
 import argparse
+import configparser
+import hashlib
+from io import StringIO
 from pathlib import Path
 import os
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 
@@ -59,6 +64,67 @@ PROTECTED = re.compile(
     r"FLASH(?:MODE|FREQ|SIZE)_|BOOTLOADER_)"
 )
 SETTING = re.compile(r"(CONFIG_\w+)=(.*)|# (CONFIG_\w+) is not set")
+
+
+def bootstrap_ini(options, partition_name):
+    # Reproduce the board options that pioarduino incorporates into sdkconfig
+    # and its fingerprint, without pulling application source into the IDF pass.
+    config = configparser.ConfigParser(interpolation=None)
+    selected = ("platform", "platform_packages", "board", "framework", "custom_sdkconfig", "build_unflags")
+    values = {}
+    for key, value in options.items():
+        if key in selected or key.startswith("board_"):
+            values[key] = "\n".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)
+    values["board_build.partitions"] = partition_name
+    config["env:sdk"] = values
+    output = StringIO()
+    config.write(output)
+    return output.getvalue()
+
+
+def prepare_hybrid_for_spaced_path(env):
+    project = Path(env.subst("$PROJECT_DIR")).resolve()
+    if not any(char.isspace() for char in str(project)) or env.IsIntegrationDump() or env.IsCleanTarget():
+        return
+
+    # pioarduino 55.03.311 rejects spaces in IDF build paths and resolves
+    # Windows aliases before adding CMake component paths. Prime its library
+    # cache in a small physical project beside the packages. The original
+    # PlatformIO invocation then builds the real Arduino app in this worktree.
+    platform = env.PioPlatform()
+    package = Path(platform.get_package_dir("framework-arduinoespressif32-libs")).resolve()
+    options = env.GetProjectConfig().items(env=env["PIOENV"], as_dict=True)
+    partition = project / options["board_build.partitions"]
+    ini = bootstrap_ini(options, partition.name)
+    fingerprint = hashlib.sha256(ini.encode("utf-8") + partition.read_bytes()).hexdigest()[:16]
+    staging = package.parent.parent / "midea-hybrid" / fingerprint
+    if any(char.isspace() for char in str(staging)):
+        raise ValueError("ESP-IDF needs a PlatformIO packages directory whose physical path has no spaces")
+
+    defaults = staging / "sdkconfig.defaults"
+    sdk = package / env.BoardConfig().get("build.mcu") / "sdkconfig"
+    generated = staging / "sdkconfig.sdk"
+    if not (defaults.is_file() and generated.is_file() and (package / "sdkconfig").is_file()
+            and sdk.read_bytes() == generated.read_bytes()):
+        print("Preparing Adaptive Arduino IDF libraries in a space-free build directory", flush=True)
+        (staging / "src").mkdir(parents=True, exist_ok=True)
+        (staging / "platformio.ini").write_text(ini, encoding="utf-8")
+        (staging / "src/main.cpp").write_text("void setup() {}\nvoid loop() {}\n", encoding="utf-8")
+        shutil.copyfile(partition, staging / partition.name)
+        child_env = os.environ.copy()
+        child_env["PLATFORMIO_PACKAGES_DIR"] = str(package.parent)
+        for key in ("PLATFORMIO_WORKSPACE_DIR", "PLATFORMIO_BUILD_DIR", "PLATFORMIO_SRC_DIR", "PLATFORMIO_INCLUDE_DIR",
+                    "PLATFORMIO_LIB_DIR", "PLATFORMIO_LIBDEPS_DIR", "PLATFORMIO_EXTRA_SCRIPTS",
+                    "PLATFORMIO_BUILD_FLAGS", "PLATFORMIO_BUILD_SRC_FLAGS"):
+            child_env.pop(key, None)
+        subprocess.run([env.subst("$PYTHONEXE"), "-m", "platformio", "run", "-e", "sdk"],
+                       cwd=staging, env=child_env, check=True)
+        if not defaults.is_file() or not generated.is_file() or sdk.read_bytes() != generated.read_bytes():
+            raise ValueError("Hybrid SDK bootstrap did not install the generated libraries")
+    for source, name in ((defaults, "sdkconfig.defaults"), (generated, f"sdkconfig.{env['PIOENV']}")):
+        target = project / name
+        if not target.is_file() or target.read_bytes() != source.read_bytes():
+            shutil.copyfile(source, target)
 
 
 def parse_config(text):
@@ -185,6 +251,27 @@ CONFIG_CAMERA_TASK_STACK_SIZE=4096
     def test_expected_diff(self):
         self.assertEqual(self.inspect(), ([], 1, 1))
 
+    def test_bootstrap_forwards_sdk_options(self):
+        options = {
+            "platform": "https://example.test/platform.zip",
+            "framework": ["arduino"],
+            "board": "heltec_wifi_lora_32_V3",
+            "board_build.arduino.memory_type": "qio_qspi",
+            "custom_sdkconfig": "\n" + "\n".join(f"{key}={value}" for key, value in TLS.items()),
+            "extra_scripts": ["pre:../tools/check_sdkconfig.py"],
+            "build_src_flags": ["-Iinclude/core"],
+        }
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(bootstrap_ini(options, "partitions.csv"))
+        sdk = config["env:sdk"]
+        self.assertEqual(sdk["platform"], options["platform"])
+        self.assertEqual(sdk["framework"], "arduino")
+        self.assertEqual(sdk["board_build.arduino.memory_type"], "qio_qspi")
+        self.assertEqual(sdk["board_build.partitions"], "partitions.csv")
+        self.assertEqual(sdk["custom_sdkconfig"], options["custom_sdkconfig"])
+        self.assertNotIn("extra_scripts", sdk)
+        self.assertNotIn("build_src_flags", sdk)
+
     def test_missing_or_wrong_tls(self):
         self.after.pop("CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN")
         self.after["CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN"] = "16384"
@@ -217,5 +304,8 @@ def main():
         parser.exit(1, f"FAIL: {exc}\n")
 
 
-if __name__ == "__main__":
+if "Import" in globals():
+    Import("env")  # SCons build hook
+    prepare_hybrid_for_spaced_path(env)
+elif __name__ == "__main__":
     main()
