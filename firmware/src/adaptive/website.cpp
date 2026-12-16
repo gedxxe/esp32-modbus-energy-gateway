@@ -1071,7 +1071,7 @@ bool bind(const Credentials &config, BindingJob &job) {
   String body;
   bool built;
   {
-    GuardedJson allocator(scratch.transfer, sizeof(scratch.transfer));
+    GuardedJson allocator;
     JsonDocument doc(&allocator);
     doc["action"] = "bind";
     doc["lora_node_id"] = job.node;
@@ -1095,9 +1095,9 @@ bool bind(const Credentials &config, BindingJob &job) {
 }
 
 void task(void *) {
-  // Long-lived settings are private to the website task.
-  static Credentials remote;
-  static WifiSettings sta;
+  // Use the existing task stack for its settings snapshot.
+  Credentials remote;
+  WifiSettings sta;
   uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
