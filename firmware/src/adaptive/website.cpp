@@ -34,7 +34,10 @@ constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr size_t kRequestMax = 16 * 1024;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-constexpr uint32_t kTlsFree = 56000, kTlsLargest = 24000, kHeapReserve = 20000;
+// kHeapReserve is the floor that sync/ingest buffers leave for other tasks.
+// It applies while the TLS session is open, when the v0.2.1 Gateway has
+// about 13 KB free (bench, Heltec V3.4), so 20 KB blocked every sync parse.
+constexpr uint32_t kTlsFree = 56000, kTlsLargest = 24000, kHeapReserve = 8000;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 
 uint64_t seconds() { return uint64_t(esp_timer_get_time()) / 1000000; }
@@ -656,6 +659,10 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   bool unavailable = false, discardedTail = false, truncated = false, sawPoll = false;
   SyncInput input{http, deadline, {}, 0, 0, false};
   const bool parsed = readSync(input, scratch.transfer, [&](bool bound, const char *row, size_t length) {
+    // Contract 10.2: a candidate problem never fails the sync. Drop the
+    // list, report candidates_unavailable and keep parsing the bindings.
+    const auto dropCandidates = [&] { available = {}; unavailable = true; return true; };
+    if (!bound && unavailable) return true;
     JsonDocument doc(&allocator);
     const auto nesting = DeserializationOption::NestingLimit(2);
     if (unavailable && bound) available = {};
@@ -664,19 +671,21 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       available = {};
       unavailable = true;
       if (deserializeJson(doc, row, length, nesting)) return false;
-    } else if (error) return false;
+    } else if (error) {
+      return bound ? false : dropCandidates();
+    }
     auto &card = scratch.card;
     card = {};
-    if (!readCard(doc.as<JsonObjectConst>(), bound, card)) return false;
+    if (!readCard(doc.as<JsonObjectConst>(), bound, card)) return bound ? false : dropCandidates();
     auto &packed = scratch.packed;
     const size_t size = encodeCard(card, packed, sizeof(packed));
-    if (!size) return false;
+    if (!size) return bound ? false : dropCandidates();
     if (!bound) {
       const size_t budget = std::min(kMaxCandidates * kPackedCardMax,
           std::max(available.size + size, available.capacity * 2));
-      if (budget > available.capacity &&
-          heap_caps_get_free_size(kHeapCaps) < kTlsFree + budget) return false;
-      return available.add(packed, size, kMaxCandidates * kPackedCardMax);
+      if ((budget > available.capacity && heap_caps_get_free_size(kHeapCaps) < kTlsFree + budget) ||
+          !available.add(packed, size, kMaxCandidates * kPackedCardMax)) return dropCandidates();
+      return true;
     }
     if (!stage.append(packed, size)) return false;
     checksum = crc32(packed, size, checksum);
@@ -707,9 +716,14 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   }
   uint8_t footer[kCacheFooter];
   put32(footer, checksum);
-  if (!parsed || (!input.complete && !discardedTail) || !sawPoll ||
-      !stage.append(footer, sizeof(footer)) || !stage.finish()) {
-    setState("sync_error", false, "sync_bindings_invalid_or_incomplete");
+  const char *failure = !parsed ? "sync_response_invalid"
+      : (!input.complete && !discardedTail) ? "sync_response_incomplete"
+      : !sawPoll ? "sync_poll_interval_missing"
+      : !stage.append(footer, sizeof(footer)) || !stage.finish() ? "binding_cache_write_failed" : nullptr;
+  if (failure) {
+    Serial.printf("[Website] sync rejected: %s complete=%d discarded=%d poll=%d free=%u\n", failure,
+                  int(input.complete), int(discardedTail), int(sawPoll), unsigned(heap_caps_get_free_size(kHeapCaps)));
+    setState("sync_error", false, failure);
     return false;
   }
   Lock lock;

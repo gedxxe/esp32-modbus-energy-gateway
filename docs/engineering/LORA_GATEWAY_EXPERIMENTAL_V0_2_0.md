@@ -68,3 +68,16 @@ When heap falls below the TLS preflight threshold the firmware releases optional
 ## Bench record
 
 An earlier build synchronized and bound a test Client with the development website. A silent Gateway triggered the Client Wi-Fi fallback, three HTTPS heartbeats reached the website, and the Client later rejoined LoRa. These observations predate v0.2.1. Physical tests of the new outbox, TLS memory margin, brownout recovery and deduplication with a real meter remain open.
+
+### v0.2.1 memory budget (bench, 2026-12-16)
+
+On a Heltec V3.4 with the station on a phone hotspot, the first v0.2.1 build never reached the website. Its per-slot and per-node tables cost about 45 KB of DRAM against v0.2.0 and left 46.8 KB of internal heap with Wi-Fi up. mbedTLS (symmetric 16 KB records in the prebuilt core) needs two separate blocks of about 16.7 KB plus handshake memory, about 66 KB in total. The current build has 70 KB free with Wi-Fi up:
+
+- Record holds keep 32 entries instead of one deadline per outbox slot.
+- The website scratch lives in RTC fast memory and five per-node website tables in RTC slow memory (no ULP program uses either).
+- The gw-website and httpd stacks are 9 KiB. `tools/check_stack.py` still leaves at least 2.6 KiB above the deepest audited chain.
+- The sync and ingest buffers keep an 8 KB floor (`kHeapReserve`) while the TLS session is open, when about 13 KB is free.
+
+With these changes the Gateway synchronized with the development website and reported node 2 with a matching fingerprint and forwarding ready. The heap low point during a sync is about 5 KB (v0.2.0: about 25 KB). The prebuilt core offers no smaller TLS record buffers. A larger margin needs asymmetric or dynamic mbedTLS buffers (`custom_sdkconfig`, a rebuilt core) or smaller outbox and website indexes. Connection failures log the esp_http_client error, mbedTLS code, errno and heap. Sync failures name their cause: `sync_response_invalid`, `sync_response_incomplete`, `sync_poll_interval_missing` or `binding_cache_write_failed`.
+
+Forwarding of power readings over LoRa needs a meter and was not repeated on this bench.
