@@ -615,7 +615,7 @@ void startWeb() {
                   "and set a Wi-Fi password and access code under Access\n", ssid);
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-  c.stack_size = 12288;
+  c.stack_size = 9216;
   c.task_priority = 1;
 #if defined(GATEWAY_STACK_ADAPTIVE)
   // Keep dashboard serialization off the Adaptive radio core.

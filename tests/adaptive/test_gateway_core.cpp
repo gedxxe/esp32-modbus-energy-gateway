@@ -524,6 +524,22 @@ static void websiteTests() {
   holds.holdNode(2);
   holds.retryNode(2);
   CHECK(holds.ready(first, 200));
+  // Bounded record holds: a full table drops the hold that expires first,
+  // and a cursor advance clears every hold at or below it.
+  ForwardingHolds bounded;
+  const uint32_t cap = uint32_t(ForwardingHolds::kRecordHolds);
+  for (uint32_t seq = 1; seq <= cap; ++seq) bounded.holdRecord(seq, 1000, 100 + seq);
+  CHECK(bounded.until(1) == 1101 && bounded.until(cap) == 1100 + cap);
+  bounded.holdRecord(cap + 1, 1000, 500);
+  CHECK(bounded.until(1) == 0 && bounded.until(2) == 1102 && bounded.until(cap + 1) == 1500);
+  bounded.holdRecord(2, 1000, 50);
+  CHECK(bounded.until(2) == 1050);
+  bounded.releasedThrough(1, 10);
+  CHECK(bounded.until(2) == 0 && bounded.until(10) == 0 && bounded.until(11) == 1111);
+  bounded.released(11);
+  CHECK(bounded.until(11) == 0 && bounded.until(cap + 1) == 1500);
+  bounded.holdRecord(0, 1000, 10);
+  CHECK(bounded.until(0) == 0);
   uint32_t delay = 0;
   for (uint32_t next : {2, 4, 8, 16, 32, 64, 128, 256, 300, 300}) {
     delay = retrySeconds(delay);

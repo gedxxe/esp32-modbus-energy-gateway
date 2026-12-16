@@ -9,6 +9,7 @@
 #include <LittleFS.h>
 #include <atomic>
 #include <WiFi.h>
+#include <esp_attr.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
@@ -125,7 +126,10 @@ struct BindingIndex {
   BindingRow rows[kLastNode + 1]{};
   uint32_t tags[kLastNode + 1]{};
 };
-BindingIndex bindings;
+// RTC slow memory (8 KB, otherwise unused: no ULP program) holds these
+// per-node tables so main DRAM keeps room for the two mbedTLS record buffers.
+// RTC_DATA_ATTR is reloaded from the image on every boot except deep-sleep wake.
+RTC_DATA_ATTR BindingIndex bindings;
 struct PendingCache {
   uint32_t scope = 0;
   bool changed = false, candidatesUnavailable = false, candidatesTruncated = false;
@@ -155,7 +159,7 @@ uint32_t inFlight = 0;
 ForwardingHolds holds;
 uint32_t quotaRefusals[kLastNode + 1]{};
 struct QuarantineCount { uint32_t count = 0, tag = 0; };
-QuarantineCount quarantine[kLastNode + 1]{};
+RTC_DATA_ATTR QuarantineCount quarantine[kLastNode + 1]{};  // RTC slow, see bindings.
 struct QuarantineJob {
   QuarantineAction action = QuarantineAction::List;
   uint16_t node = 0;
@@ -168,8 +172,10 @@ struct ReportedIdentity {
   std::atomic<uint32_t> generation{0}, fingerprint{0};
   std::atomic<bool> seen{false};
 };
-ReportedIdentity reports[kLastNode + 1]{}, verifiedIdentity[kLastNode + 1]{};
-IdentityState identities[kLastNode + 1]{};  // Storage owner only.
+// RTC slow, see bindings.
+RTC_DATA_ATTR ReportedIdentity reports[kLastNode + 1]{};
+RTC_DATA_ATTR ReportedIdentity verifiedIdentity[kLastNode + 1]{};
+RTC_DATA_ATTR IdentityState identities[kLastNode + 1]{};  // Storage owner only.
 uint16_t identityNext = 2;
 struct DeliveryDiagnostics {
   uint32_t rejected = 0, lastRejectedSequence = 0, retiredLost = 0, lostThrough = 0;
@@ -215,7 +221,10 @@ struct WebsiteScratch {
   uint8_t packed[kPackedCardMax];
   uint8_t io[1024];
 };
-WebsiteScratch scratch{};
+// RTC fast memory (8 KB, reachable from both cores, otherwise idle heap here)
+// keeps this website-task scratch out of main DRAM. mbedTLS needs two
+// separate ~16.7 KB record buffers, and main DRAM must still hold one of them.
+RTC_FAST_ATTR WebsiteScratch scratch;
 static_assert(sizeof(scratch.transfer) >= sizeof(scratch.event.json) + 64);
 
 class BindingStage {
@@ -445,7 +454,19 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
       esp_http_client_set_header(http.handle, "Content-Type", "application/json") == ESP_OK;
   gw::wipe(authorization, sizeof(authorization));
   if (!headers) return 0;
-  if (!ensureTlsHeap() || esp_http_client_open(http.handle, int(length)) != ESP_OK) return 0;
+  if (!ensureTlsHeap()) {
+    Serial.printf("[Website] open skipped: internal free=%u largest=%u\n",
+                  unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_largest_free_block(kHeapCaps)));
+    return 0;
+  }
+  if (const esp_err_t err = esp_http_client_open(http.handle, int(length)); err != ESP_OK) {
+    int tlsCode = 0, tlsFlags = 0;
+    esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
+    Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
+                  esp_err_to_name(err), esp_http_client_get_errno(http.handle), unsigned(-tlsCode), unsigned(tlsFlags),
+                  unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
+    return 0;
+  }
   for (size_t pos = 0; pos < length;) {
     if (esp_timer_get_time() >= deadline) return 0;
     const int n = esp_http_client_write(http.handle, body + pos, int(length - pos));
@@ -554,7 +575,7 @@ bool makeSync(const GatewayStatus &gateway, String &body) {
   constexpr size_t httpSetupReserve = 4096;
   auto bodyBudget = [] {
     const size_t free = heap_caps_get_free_size(kHeapCaps);
-    return free > kTlsFree + httpSetupReserve ? std::min(kSyncRequestMax, free - kTlsFree - httpSetupReserve) : 0;
+    return free > kTlsFree + httpSetupReserve ? std::min<size_t>(kSyncRequestMax, free - kTlsFree - httpSetupReserve) : size_t(0);
   };
   size_t limit = bodyBudget();
   if (limit < std::min(kSyncRequestMax, gateway.population * 208u + size_t(400))) {
@@ -970,6 +991,7 @@ void task(void *) {
     const bool timeSet = utc() != 0;
     {
       Lock lock;
+      published.stackMin = uxTaskGetStackHighWaterMark(nullptr);
       published.staConnected = staUp;
       published.clockReady = timeSet;
     }
@@ -1072,7 +1094,7 @@ bool init() {
   return mutex && cardQueryMutex && cardDone;
 }
 bool start() {
-  return mutex && xTaskCreatePinnedToCore(task, "gw-website", 12288, nullptr, 1, nullptr, 0) == pdPASS;
+  return mutex && xTaskCreatePinnedToCore(task, "gw-website", 9216, nullptr, 1, nullptr, 0) == pdPASS;
 }
 bool save(const Credentials &s) {
   if (!valid(s)) return false;
@@ -1167,9 +1189,13 @@ void storageInit() {
       prefs.getBytes(kCredentials, &remote, sizeof(remote)) != sizeof(remote) || !valid(remote)) remote = {};
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
-  // Runs once on the storage owner task; static keeps 1.5 KB off its stack.
-  static BindingIndex cached;
-  cached = {};
+  // Runs once at boot on the storage owner task. A temporary heap block keeps
+  // these 3 KB off both its 8 KB stack and the DRAM that website TLS needs.
+  struct InitScratch { BindingIndex cached; IntentRef storedIntents[kLastNode + 1]; };
+  std::unique_ptr<InitScratch> scratchInit(new (std::nothrow) InitScratch());
+  if (!scratchInit) { setState("storage_error", false, "website_init_no_memory"); return; }
+  BindingIndex &cached = scratchInit->cached;
+  auto &storedIntents = scratchInit->storedIntents;
   const uint32_t scope = credentialScope(remote);
   if (valid(remote) && !loadBindingIndex(kBindingFile, scope, cached)) {
     const size_t n = prefs.getBytesLength(kCache);
@@ -1184,8 +1210,6 @@ void storageInit() {
       }
     }
   }
-  static IntentRef storedIntents[kLastNode + 1];
-  for (auto &ref : storedIntents) ref = {};
   for (uint16_t id = 2; id <= kLastNode; ++id) {
     char key[10]; keyFor(key, 'i', id);
     Intent entry{};
@@ -1766,7 +1790,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   published.pinnedNode = pinnedNode;
   published.pinnedReason = pinnedReason;
   if (released) {
-    for (uint64_t seq = uint64_t(cursor) + 1; seq <= release; ++seq) holds.released(uint32_t(seq));
+    holds.releasedThrough(cursor, release);
   } else if (release > cursor) {
     strlcpy(published.error, "consume_write_or_readback_failed", sizeof(published.error));
   }

@@ -164,6 +164,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["state"] = site.state;
   web["lastError"] = site.error;
   web["heapSkips"] = site.heapSkips;
+  web["stackMin"] = site.stackMin;
   web["parkedSequence"] = site.parkedSequence;
   web["skippedRecords"] = site.skippedRecords;
   web["lastRejectedEvent"] = site.lastRejectedEvent;

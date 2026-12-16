@@ -18,6 +18,7 @@ struct View {
   bool clockReady = false, online = false, settingsPending = false;
   // parkedSequence: last record skipped (never accepted by the website).
   uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, skippedRecords = 0;
+  uint32_t stackMin = 0;  // gw-website task high-water mark, bytes
   uint32_t lostRecords = 0, quarantinedRecords = 0;
   uint32_t pinnedSequence = 0;
   uint16_t pinnedNode = 0;

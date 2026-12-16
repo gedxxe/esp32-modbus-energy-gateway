@@ -81,23 +81,45 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
   return true;
 }
 
+// Record holds (425 IOT_EVENT_TOO_EARLY) only arise inside the forwarding
+// window, so a small table replaces one deadline per outbox slot (8 KiB of
+// DRAM that TLS needs). When full, the hold expiring first is dropped; that
+// record is only retried early and is held again by the next 425.
 class ForwardingHolds {
  public:
+  static constexpr size_t kRecordHolds = 4 * kWindow;
   void holdNode(uint16_t node) { if (nodeId(node)) nodes_[node] = true; }
   void retryNode(uint16_t node) { if (nodeId(node)) nodes_[node] = false; }
   void synced() { memset(nodes_, 0, sizeof(nodes_)); }
   bool nodeHeld(uint16_t node) const { return nodeId(node) && nodes_[node]; }
-  uint32_t until(uint32_t seq) const { return deadlines_[index(seq)]; }
-  void holdRecord(uint32_t seq, uint64_t now, uint32_t delay) {
-    const uint64_t deadline = now + (delay == UINT32_MAX ? 60 : delay);
-    deadlines_[index(seq)] = deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline);
+  uint32_t until(uint32_t seq) const {
+    for (const auto &h : records_) if (seq && h.sequence == seq) return h.deadline;
+    return 0;
   }
-  void released(uint32_t seq) { deadlines_[index(seq)] = 0; }
+  void holdRecord(uint32_t seq, uint64_t now, uint32_t delay) {
+    if (!seq) return;
+    const uint64_t deadline = now + (delay == UINT32_MAX ? 60 : delay);
+    Hold *slot = nullptr;
+    for (auto &h : records_) if (h.sequence == seq) slot = &h;
+    if (!slot) for (auto &h : records_) if (!h.sequence) { slot = &h; break; }
+    if (!slot) {
+      slot = &records_[0];
+      for (auto &h : records_) if (h.deadline < slot->deadline) slot = &h;
+    }
+    *slot = {seq, deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline)};
+  }
+  void released(uint32_t seq) {
+    for (auto &h : records_) if (seq && h.sequence == seq) h = {};
+  }
+  // The cursor moved from `from` to `through`: forget holds in that range.
+  void releasedThrough(uint32_t from, uint32_t through) {
+    for (auto &h : records_) if (h.sequence > from && h.sequence <= through) h = {};
+  }
   bool ready(const StoredRecord &r, uint64_t now) const { return !nodeHeld(r.client) && now >= until(r.sequence); }
  private:
-  static size_t index(uint32_t seq) { return (seq - 1) % kOutboxSlots; }
+  struct Hold { uint32_t sequence = 0, deadline = 0; };
   bool nodes_[kLastNode + 1]{};
-  uint32_t deadlines_[kOutboxSlots]{};
+  Hold records_[kRecordHolds]{};
 };
 
 inline const char *quarantineReason(const StoredRecord &record, const SlotState &state,
