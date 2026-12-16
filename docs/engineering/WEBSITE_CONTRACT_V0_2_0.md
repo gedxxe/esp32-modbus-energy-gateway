@@ -71,7 +71,12 @@ STATION_STATUS grows from 13 to 17 bytes: offset 13 is `u32 device_fingerprint` 
 ## 8. Client firmware (v0.2.0)
 
 - Keeps the compile-time `iot_credentials.local.h` (Wi-Fi/HTTPS identity) and the uploaded LoRa file (same card, from its website card).
-- Delivery: HTTPS when Wi-Fi and the website are reachable; Adaptive-LoRa when they are not; both directions automatic, without a reboot. Durable records may be sent on both paths (website deduplicates). Telemetry keeps disjoint boot-ID spaces per path (existing top-bit rule).
+- Delivery alternates per boot (decided 2026-12-16 after bench heap measurements). Without PSRAM the Heltec V3 cannot hold the Adaptive-LoRa runtime and a TLS session at the same time (LoRa boot: 30 KB free, 18 KB largest block; Wi-Fi boot: 77 KB free, 34.8 KB largest block). Each boot runs one path only:
+  - LoRa boot (default after power-on): Adaptive-LoRa active, HTTPS paused (`lora_transport_active`).
+  - Wi-Fi boot: Adaptive-LoRa runtime not allocated, HTTPS active.
+  - The Client moves to the other path with a controlled restart when the active path has had no success for 10 min, never earlier than 10 min after boot (LoRa: no Gateway Beacon; Wi-Fi: no website success). The chosen mode survives a software restart in RTC memory; a power cycle starts again with LoRa.
+  - A switch is a restart, so the website can see a gap of up to about 20 min plus boot time.
+- Durable records may be sent on both paths (website deduplicates). Telemetry keeps disjoint boot-ID spaces per path (existing top-bit rule).
 - STATION_STATUS carries the device fingerprint (section 6).
 - The dashboard shows the active transport and the last success on each path.
 
