@@ -109,10 +109,20 @@ jobs:
       - name: Install pinned PlatformIO Core
         run: python -m pip install platformio==6.1.19
       - name: Build Heltec V3.4 wire-v1 and Adaptive FRESHNESS/ROTATION firmware
+        env:
+          MIDEA_STACK_AUDIT: '1'
         run: |
           python -m platformio run --project-dir firmware -e heltec_v3
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
+      - name: Check FreeRTOS task stack budgets
+        run: |
+          python tools/test_check_stack.py
+          status=0
+          for target in heltec_v3 heltec_v3_adaptive heltec_v3_adaptive_rotation; do
+            python tools/check_stack.py "$target" || status=1
+          done
+          exit "$status"
       - name: Generate first-provisioning filesystem image without uploading
         run: python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
       - name: Verify flash layout, reserved sequence ledger and archive offsets
