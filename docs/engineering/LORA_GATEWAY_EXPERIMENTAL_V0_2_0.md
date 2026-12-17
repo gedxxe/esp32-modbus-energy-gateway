@@ -92,10 +92,21 @@ Forwarding of power readings over LoRa needs a meter and was not repeated on thi
 
 ### v0.2.2 website heap and retry behavior
 
-- The website task checks internal 8-bit heap before building a sync request and again just before opening HTTPS. Admission requires 70,400 free bytes (16,768 IN + 4,480 OUT + 32,768 for handshake and session allocations + 16,384 for other tasks). The largest block must fit IN. OUT must fit either the next-largest block or the remainder of the largest block. The bench inputs of 70 KiB free and 31.7 KiB and 24.5 KiB blocks pass the admission calculation. HTTP setup and the certificate chain still affect the heap at the second check.
-- Sync response buffers and JSON heap fallback leave at least 16 KiB free at each guarded allocation. Candidate list growth leaves additional room for binding parsing and file I/O. If candidate parsing or storage fails, the Gateway clears the list, reports `candidates_unavailable`, and continues validating bindings under contract 10.2.
+- The website task checks internal 8-bit heap before building a sync request and again just before opening HTTPS. Admission requires 66,304 free bytes (16,768 IN + 4,480 OUT + 32,768 for handshake and session allocations + 12,288 for other tasks). The largest block must fit IN. OUT must fit either the next-largest block or the remainder of the largest block. HTTP setup and the certificate chain still affect the heap at the second check.
+- Sync response buffers and JSON heap fallback leave at least 12 KiB free at each guarded allocation. Candidate list growth leaves additional room for binding parsing and file I/O. If candidate parsing or storage fails, the Gateway clears the list, reports `candidates_unavailable`, and continues validating bindings under contract 10.2.
 - Routine sync requests and ingest replies reuse existing website-task scratch storage. Large rosters use a temporary request buffer only when the TLS budget permits it. JSON parsing reuses available scratch before allocating from the heap.
 - The local `/api/status` website object and serial `status` show internal free bytes and the largest free block before the last TLS open, the internal heap low-water mark over the last completed exchange, boot-to-date open failure counts, and the mbedTLS code for the most recent open failure when supplied. Unclassified open errors count toward connection failures. The exchange interval includes concurrent Gateway work. A heap measurement can be unavailable while network pairing owns the SDK heap monitor. These diagnostics stay on the Gateway.
 - TLS opens share an exponential retry delay across sync, binding and forwarding, starting at 2 seconds and capping at 300 seconds. An open that succeeds resets this delay. Sync and forwarding retain their operation-specific retry and server `Retry-After` handling.
 
-The 16 KiB floor is an admission and allocation budget. Verify the exchange low-water mark and retry behavior on Heltec V3.4 with AP+STA, the production certificate chain and the expected local dashboard load.
+The 12 KiB floor is an admission and allocation budget. A first v0.2.2 bench build used a 16 KiB floor (70,400 bytes). With AP+STA up the Gateway had 67.6 to 69.2 KB free and skipped every TLS open.
+
+### v0.2.2 bench (2026-12-17)
+
+Heltec V3.4, FRESHNESS, AP+STA on a phone hotspot, development website, one Client (node 2):
+
+- 67.9 KB internal free and a 28.7 KB largest block before the TLS open.
+- The internal heap low-water mark over a completed exchange was 17.9 KB (v0.2.1: about 5 KB).
+- No open failures: allocation, connection, certificate and timeout counters stayed at zero.
+- The website recorded firmware `LoraExperimental v0.2.2` and node 2 still bound to its device.
+
+The production certificate chain, expected local dashboard load and LoRa power-reading forwarding with a real meter were not part of this bench.

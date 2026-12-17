@@ -688,7 +688,7 @@ static void websiteDurableTests() {
 
 static void websiteSyncTests() {
   using namespace gw::adaptive::website;
-  constexpr TlsHeapBudget tls{16 * 1024 + 384, 4 * 1024 + 384, 32 * 1024, 16 * 1024};
+  constexpr TlsHeapBudget tls{16 * 1024 + 384, 4 * 1024 + 384, 32 * 1024, 12 * 1024};
   constexpr size_t benchFree = 70 * 1024, benchLargest = 32461, benchSecond = 25088;
   CHECK(tls.admits({benchFree, benchLargest, benchSecond}));
   CHECK(tls.admits({benchFree, benchSecond, 0}));   // Both buffers fit after fragmentation.
@@ -697,7 +697,9 @@ static void websiteSyncTests() {
   CHECK(!tls.admits({benchFree, tls.in - 1, tls.in - 1}));
   CHECK(!tls.admits({benchFree, tls.in + tls.out - 1, tls.out - 1}));
   CHECK(!tls.admits({tls.minimumFree() - 1, benchLargest, benchSecond}));
-  CHECK(!tls.admits({70000, benchLargest, benchSecond}));
+  CHECK(tls.minimumFree() == 66304);
+  CHECK(tls.admits({67648, 34804, 0}));  // v0.2.2 bench, AP+STA, before TLS.
+  CHECK(!tls.admits({66303, 34804, 0}));
   CHECK(tls.admits({tls.minimumFree(), benchLargest, benchSecond}));
   HeapBlocks blocks;
   for (size_t bytes : {benchSecond, benchLargest, size_t(1024), benchLargest}) blocks.add(bytes);

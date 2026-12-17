@@ -43,8 +43,10 @@ constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr size_t kRequestMax = 16 * 1024;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+// 12 KiB is left for the other tasks. Bench (v0.2.2, Heltec V3.4, AP+STA):
+// 67.6-69.2 KB free before TLS, so a 16 KiB reserve (70,400 B) never admitted.
 constexpr TlsHeapBudget kTlsBudget{
-    tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 16 * 1024};
+    tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 12 * 1024};
 constexpr size_t kHeapReserve = kTlsBudget.reserve;
 constexpr size_t kHttpSetupReserve = 4096;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
