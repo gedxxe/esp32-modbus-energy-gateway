@@ -127,6 +127,14 @@ jobs:
             ~/.platformio/packages/framework-espidf
             firmware/sdkconfig.defaults
           key: adaptive-hybrid-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/platformio.ini', 'firmware/sdkconfig.adaptive.ini') }}
+      - name: Pin the pioarduino core used by the hybrid SDK child build
+        # pioarduino 55.03.311 installs pioarduino>=6.1.19 into ~/.platformio/penv
+        # and runs the hybrid child build from it. A fresh penv resolves 6.2.1,
+        # whose SCons 4.11.1 fails with "No module named SCons.Tool.FortranCommon".
+        # Seed the penv with the 6.1.19 core used by the bench builds.
+        run: |
+          python -m venv "$HOME/.platformio/penv"
+          "$HOME/.platformio/penv/bin/python" -m pip install --quiet pioarduino==6.1.19
       - name: Build Heltec V3.4 Adaptive FRESHNESS and ROTATION firmware
         env:
           MIDEA_STACK_AUDIT: '1'
