@@ -36,3 +36,12 @@ test-results/
 .peer/
 .peer-ptmp/
 serial-logs/
+
+# pioarduino hybrid SDK rebuild outputs (custom_sdkconfig); regenerated each build
+firmware/.dummy/
+firmware/CMakeLists.txt
+firmware/dependencies.lock
+firmware/managed_components/
+firmware/sdkconfig.defaults
+firmware/sdkconfig.heltec_v3*
+firmware/compile_commands.json
