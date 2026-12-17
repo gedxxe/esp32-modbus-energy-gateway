@@ -44,7 +44,8 @@ void profileFields(JsonObject o, uint8_t profile) {
   }
 }
 
-void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c, uint64_t nowUs) {
+void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c, uint64_t nowUs,
+                uint32_t generation) {
   o["position"] = position;
   o["id"] = c.id;
   o["contact"] = c.contact;
@@ -56,6 +57,29 @@ void clientJson(JsonObject o, uint16_t position, const adaptive::ClientState &c,
   if (c.offers) o["dataAgeMs"] = ageMs(nowUs, c.dataUs);
   o["lastKind"] = kindName(c.lastKind);
   o["lastReason"] = adaptive::sinkReasonName(c.lastReason);
+  adaptive::website::NodeView website;
+  adaptive::website::nodeView(generation, c, website);
+  JsonObject web = o["website"].to<JsonObject>();
+  if (website.card.node) {
+    web["displayName"] = website.card.name;
+    web["location"] = website.card.location;
+    web["deviceId"] = website.card.identity.device;
+  }
+  web["fingerprint"] = website.fingerprint;
+  web["forwarding"] = website.forwarding;
+  web["quotaNotAdmitted"] = website.quotaNotAdmitted;
+  if (website.quarantinedRecords) {
+    char hex[9];
+    adaptive::website::fingerprintText(website.quarantineTag, hex);
+    web["quarantinedRecords"] = website.quarantinedRecords;
+    web["quarantineTag"] = hex;
+  }
+  if (website.lastForward) web["lastForward"] = website.lastForward;
+  if (c.reportsFingerprint) {
+    char hex[9];
+    adaptive::website::fingerprintText(c.deviceFingerprint, hex);
+    web["reportedFingerprint"] = hex;
+  }
   JsonObject n = o["counts"].to<JsonObject>();
   n["offers"] = c.offers; n["acknowledged"] = c.acknowledged; n["refused"] = c.refused;
   n["durableStored"] = c.durableStored; n["duplicates"] = c.duplicates; n["conflicts"] = c.conflicts;
@@ -111,7 +135,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   JsonDocument d;
   d["stack"] = "adaptive";
   d["board"] = board::name;
-  d["firmware"] = "0.4.0-adaptive.1";
+  d["firmware"] = adaptive::website::kVersion;
   d["adaptiveLoRa"] = adaptive_lora::kFirmwareVersion;
   d["upstreamCommit"] = adaptive::upstreamCommit();
   d["clientCommit"] = adaptive::clientCommit();
@@ -127,6 +151,46 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   d["accessConfigured"] = accessStored;  // false: open AP, first setup
   d["uptimeMs"] = now / 1000;
   d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
+  adaptive::website::View site;
+  adaptive::website::view(site);
+  JsonObject web = d["website"].to<JsonObject>();
+  web["credentialsConfigured"] = site.credentialsConfigured;
+  web["wifiConfigured"] = site.wifiConfigured;
+  web["staConnected"] = site.staConnected;
+  web["clockReady"] = site.clockReady;
+  web["online"] = site.online;
+  web["lastSync"] = site.lastSync;
+  web["lastForward"] = site.lastForward;
+  web["state"] = site.state;
+  web["lastError"] = site.error;
+  web["heapSkips"] = site.heapSkips;
+  web["stackMin"] = site.stackMin;
+  JsonObject tls = web["tls"].to<JsonObject>();
+  if (site.tls.freeBefore != adaptive::website::kHeapUnmeasured) {
+    tls["freeBeforeBytes"] = site.tls.freeBefore;
+    tls["largestBeforeBytes"] = site.tls.largestBefore;
+  }
+  if (site.tls.exchangeMin != adaptive::website::kHeapUnmeasured) tls["exchangeMinBytes"] = site.tls.exchangeMin;
+  tls["openAllocFailures"] = site.tls.openAlloc;
+  tls["openConnectFailures"] = site.tls.openConnect;
+  tls["openCertificateFailures"] = site.tls.openCertificate;
+  tls["openTimeoutFailures"] = site.tls.openTimeout;
+  tls["lastMbedTlsCode"] = site.tls.lastMbedTlsCode;
+  web["parkedSequence"] = site.parkedSequence;
+  web["skippedRecords"] = site.skippedRecords;
+  web["lastRejectedEvent"] = site.lastRejectedEvent;
+  web["lastRejectedCode"] = site.lastRejectedCode;
+  web["quarantinedRecords"] = site.quarantinedRecords;
+  web["lostRecords"] = site.lostRecords;
+  if (site.pinnedSequence) {
+    web["pinnedSequence"] = site.pinnedSequence;
+    web["pinnedNode"] = site.pinnedNode;
+    web["pinnedReason"] = site.pinnedReason;
+  }
+  web["candidatesUnavailable"] = site.candidatesUnavailable;
+  web["candidatesTruncated"] = site.candidatesTruncated;
+  web["settingsPending"] = site.settingsPending;
+  web["settingsResult"] = site.settingsResult;
   JsonObject c = d["config"].to<JsonObject>();
   c["configured"] = s.configured; c["profileBound"] = s.profileBound; c["network"] = s.network;
   c["gateway"] = s.gateway; c["population"] = s.population;
@@ -207,7 +271,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   for (uint16_t i = 0; i < s.population && i < adaptive::kRegistryLimit; ++i) {
     if (!adaptive::client(i, client)) break;
     JsonDocument one;
-    clientJson(one.to<JsonObject>(), i, client, now);
+    clientJson(one.to<JsonObject>(), i, client, now, s.generationTag);
     if (sendDoc(req, one, i != 0) != ESP_OK) return ESP_FAIL;
   }
   if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
@@ -234,6 +298,11 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
     JsonDocument one;
     JsonObject o = one.to<JsonObject>();
     o["sequence"] = r.sequence; o["client"] = r.client; o["session"] = r.session; o["uptimeS"] = r.uptimeS;
+    char identity[9];
+    adaptive::website::fingerprintText(page.identityTags[i], identity);
+    o["identityTag"] = identity;
+    o["quarantined"] = page.quarantineReasons[i] != nullptr;
+    if (page.quarantineReasons[i]) o["quarantineReason"] = page.quarantineReasons[i];
     char hex[2 * adaptive::kRecordBytes + 1];
     for (size_t b = 0; b < r.length; ++b) snprintf(hex + 2 * b, 3, "%02x", r.bytes[b]);
     hex[2 * r.length] = 0;
@@ -260,6 +329,23 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
 }
 
 void restartLater(void *) { esp_restart(); }
+
+esp_err_t websiteCandidates(httpd_req_t *req) {
+  if (!authorized(req)) return ESP_OK;
+  streamHeaders(req);
+  if (sendRaw(req, "{\"candidates\":[") != ESP_OK) return ESP_FAIL;
+  for (unsigned i = 0;; ++i) {
+    adaptive::website::Card c;
+    if (!adaptive::website::candidate(i, c)) break;
+    JsonDocument d;
+    d["device_id"] = c.identity.device; d["plant"] = c.plant;
+    d["meter_id"] = c.identity.meter; d["meter_profile"] = c.identity.profile;
+    d["display_name"] = c.name; d["location"] = c.location;
+    if (sendDoc(req, d, i != 0) != ESP_OK) return ESP_FAIL;
+  }
+  if (sendRaw(req, "]}") != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
 
 esp_err_t adaptivePairing(httpd_req_t *req) {
   using namespace adaptive_lora;
@@ -331,8 +417,13 @@ esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonD
     return text(req, 400, "Client label must fit in 24 bytes on one line");
   if (!d["generation"].is<uint32_t>() || !d["position"].is<uint16_t>())
     return text(req, 400, "Client position required");
+  const char *device = d["device_id"] | "";
+  if ((device[0] || action == adaptive::PairingAction::BIND) &&
+      (!fort::iot::identifier(device) ||
+       d["position"].as<uint16_t>() > adaptive::website::kLastNode - 2))
+    return text(req, 400, "Select an available website card and a node ID from 2 to 128");
   std::unique_ptr<adaptive::PairingReply> reply(
-      adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>()));
+      adaptive::pairingRequest(action, d["position"].as<uint16_t>(), label, d["generation"].as<uint32_t>(), device));
   if (!reply) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   if (reply->error) return text(req, 400, reply->error);
   if (action == adaptive::PairingAction::DOWNLOAD) {
@@ -348,6 +439,40 @@ esp_err_t pairingCommand(httpd_req_t *req, adaptive::PairingAction action, JsonD
   JsonDocument result;
   result["position"] = reply->position;
   return json(req, result);
+}
+
+template <size_t N>
+bool readSetting(JsonVariant value, char (&out)[N]) {
+  const auto s = value.as<JsonString>();
+  if (s.isNull()) return false;
+  const bool ok = s.size() < N && strlen(s.c_str()) == s.size();
+  if (ok) memcpy(out, s.c_str(), s.size() + 1);
+  return ok;
+}
+
+// Shared by the dashboard and the USB serial console. `kind` is
+// website_credentials, website_wifi or website_sync. Returns nullptr when
+// queued, else a short reason. Secrets are wiped from the document.
+const char *applyWebsiteSettings(const char *kind, JsonDocument &d) {
+  if (!strcmp(kind, "website_credentials")) {
+    adaptive::website::Credentials s;
+    adaptive::SecretGuard guard{&s, sizeof(s)};
+    const bool bearer = readSetting(d["bearer"], s.bearer);
+    if (!bearer || d.size() != 5 || !d["schema"].is<unsigned>() || d["schema"].as<unsigned>() != 1 ||
+        !readSetting(d["endpoint"], s.endpoint) || !readSetting(d["gateway_id"], s.gateway) ||
+        !adaptive::website::valid(s)) return "Invalid gateway credentials file";
+    return adaptive::website::save(s) ? nullptr : "Website settings queue busy";
+  }
+  if (!strcmp(kind, "website_wifi")) {
+    adaptive::website::WifiSettings s;
+    adaptive::SecretGuard guard{&s, sizeof(s)};
+    const bool password = readSetting(d["password"], s.password);
+    if (!password || !readSetting(d["ssid"], s.ssid) || !adaptive::website::valid(s))
+      return "Invalid station Wi-Fi settings";
+    return adaptive::website::save(s) ? nullptr : "Website settings queue busy";
+  }
+  adaptive::website::refresh();
+  return nullptr;
 }
 
 esp_err_t adaptiveCommand(httpd_req_t *req) {
@@ -367,7 +492,8 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     if (n <= 0 || mono() - started > 4000) { wipe(body, req->content_len); free(body); return text(req, 400, "Incomplete command"); }
     pos += size_t(n);
   }
-  JsonDocument d;
+  ProvisionAllocator allocator;
+  JsonDocument d(&allocator);
   const DeserializationError e = deserializeJson(d, body, pos, DeserializationOption::NestingLimit(2));
   // The body may hold a private Gateway key: wipe it on every exit path.
   struct Wipe {
@@ -381,8 +507,6 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   if (!strcmp(kind, "provision")) {
     const char *csv = d["csv"] | "";
     id = adaptive::provision(csv, strlen(csv), error);
-    // The private Gateway key passed through this document; clear it.
-    if (d["csv"].is<const char *>()) wipe(const_cast<char *>(csv), strlen(csv));
   } else if (!strcmp(kind, "create_network")) {
     if (!d["profile"].is<uint8_t>() || !d["frequency"].is<uint32_t>() || !d["power"].is<int8_t>() ||
         !d["antenna"].is<int16_t>() || !d["feeder"].is<uint16_t>() || !d["filter"].is<bool>() ||
@@ -401,14 +525,24 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     return pairingCommand(req, adaptive::PairingAction::ADD, d);
   } else if (!strcmp(kind, "unassign_client")) {
     return pairingCommand(req, adaptive::PairingAction::UNASSIGN, d);
+  } else if (!strcmp(kind, "bind_client")) {
+    return pairingCommand(req, adaptive::PairingAction::BIND, d);
   } else if (!strcmp(kind, "download_client")) {
     return pairingCommand(req, adaptive::PairingAction::DOWNLOAD, d);
+  } else if (!strcmp(kind, "website_credentials") || !strcmp(kind, "website_wifi") ||
+             !strcmp(kind, "website_sync")) {
+    if (const char *error = applyWebsiteSettings(kind, d))
+      return text(req, strstr(error, "busy") ? 503 : 400, error);
+    JsonDocument r;
+    r["queued"] = true;
+    return json(req, r, 202);
   } else if (!strcmp(kind, "access")) {
     id = adaptive::saveAccess(d["password"] | "", d["code"] | "", error);
   } else if (!strcmp(kind, "waive_airtime")) {
     if (strcmp(d["attestation"] | "", "SILENT_ONE_WINDOW")) return text(req, 400, "Attestation required");
     id = adaptive::waiveAirtime(error);
   } else if (!strcmp(kind, "consume")) {
+    if (adaptive::website::ownsOutbox()) return text(req, 400, "The website manages durable record release");
     id = adaptive::consume(d["upTo"] | 0u, error);
   } else if (!strcmp(kind, "reboot")) {
     logEvent("Operator reboot requested from the dashboard");
@@ -430,6 +564,80 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   return json(req, r, 202);
 }
 
+// USB serial provisioning (physical access): one line per command,
+//   website-credentials {"schema":1,"endpoint":...,"gateway_id":...,"bearer":...}
+//   website-wifi {"ssid":"...","password":"..."}
+//   website-sync
+// The line buffer is wiped by the caller; secrets are never echoed.
+void adaptiveSerialWebsite(char *line) {
+  // website-bind <node 2..128> <device_id>: bind an assigned Client to a
+  // website card, the same request as the dashboard's Bind button.
+  if (!strncmp(line, "website-bind ", 13)) {
+    unsigned node = 0;
+    char device[65]{};
+    char trailing;
+    if (sscanf(line + 13, "%u %64s %c", &node, device, &trailing) != 2 || !adaptive::website::nodeId(node) ||
+        !fort::iot::identifier(device)) {
+      Serial.println("OUTPUT: website-bind <node 2..128> <device_id>");
+      return;
+    }
+    std::unique_ptr<adaptive::PairingReply> inventory(
+        adaptive::pairingRequest(adaptive::PairingAction::INVENTORY, 0, nullptr));
+    if (!inventory || inventory->error || !inventory->inventory) {
+      Serial.println("OUTPUT: website-bind failed: pairing inventory unavailable");
+      return;
+    }
+    std::unique_ptr<adaptive::PairingReply> reply(adaptive::pairingRequest(
+        adaptive::PairingAction::BIND, uint16_t(node - adaptive::kWizardGateway - 1), "",
+        inventory->inventory->generationTag(), device));
+    Serial.printf("OUTPUT: website-bind node %u -> %s: %s\n", node, device,
+                  !reply ? "storage busy, retry" : reply->error ? reply->error : "queued; the next sync confirms it");
+    return;
+  }
+  using adaptive::website::QuarantineAction;
+  if (!strcmp(line, "website-quarantine")) {
+    Serial.println(adaptive::website::requestQuarantine(QuarantineAction::List) ?
+        "OUTPUT: website-quarantine queued" : "OUTPUT: website-quarantine busy, retry");
+    return;
+  }
+  const bool attach = !strncmp(line, "website-attach ", 15);
+  if (attach || !strncmp(line, "website-discard ", 16)) {
+    unsigned node = 0;
+    char device[65]{}, trailing;
+    const int count = attach ? sscanf(line + 15, "%u %64s %c", &node, device, &trailing) :
+                              sscanf(line + 16, "%u %c", &node, &trailing);
+    if (count != (attach ? 2 : 1) || !adaptive::website::nodeId(node) ||
+        (attach && !fort::iot::identifier(device))) {
+      Serial.println("OUTPUT: website-attach <node> <device_id> | website-discard <node>");
+      return;
+    }
+    const bool queued = adaptive::website::requestQuarantine(
+        attach ? QuarantineAction::Attach : QuarantineAction::Discard, node, attach ? device : nullptr);
+    Serial.println(queued ? "OUTPUT: quarantine action queued" : "OUTPUT: quarantine action busy, retry");
+    return;
+  }
+  const char *kinds[][2] = {{"website-credentials", "website_credentials"},
+                            {"website-wifi", "website_wifi"}, {"website-sync", "website_sync"}};
+  for (const auto &k : kinds) {
+    const size_t n = strlen(k[0]);
+    if (strncmp(line, k[0], n) || (line[n] && line[n] != ' ')) continue;
+    ProvisionAllocator allocator;
+    JsonDocument d(&allocator);
+    const char *json = line[n] ? line + n + 1 : "{}";
+    if (deserializeJson(d, json, DeserializationOption::NestingLimit(2))) {
+      Serial.printf("OUTPUT: %s rejected: invalid JSON\n", k[0]);
+      return;
+    }
+    if (!strcmp(k[1], "website_credentials")) d["type"] = k[1];  // the file has four fields plus type
+    const char *error = applyWebsiteSettings(k[1], d);
+    Serial.printf("OUTPUT: %s %s\n", k[0], error ? error : "queued; see `status` and the Website tab");
+    return;
+  }
+  Serial.println("OUTPUT: unknown command. Commands: status | help | website-credentials {json} | "
+                 "website-wifi {json} | website-sync | website-bind <node> <device_id> | website-quarantine | "
+                 "website-attach <node> <device_id> | website-discard <node>");
+}
+
 void adaptiveSerialStatus() {
   static adaptive::GatewayStatus s;
   if (!adaptive::status(s)) { Serial.println("OUTPUT: runtime starting"); return; }
@@ -448,4 +656,15 @@ void adaptiveSerialStatus() {
                 int(s.sessionFloorMissing), (unsigned long)s.link.worstLoopGapUs, (unsigned long)s.link.worstIrqPollUs,
                 (unsigned long)s.link.worstLedgerWriteUs, (unsigned long)s.storage.worstWriteUs,
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
+  adaptive::website::View site;
+  adaptive::website::view(site);
+  const auto measured = [](uint32_t bytes) {
+    return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
+  };
+  Serial.printf("OUTPUT: firmware=\"%s\" website_tls_free_before_bytes=%ld website_tls_largest_before_bytes=%ld "
+                "website_tls_exchange_min_bytes=%ld website_tls_open_alloc=%lu website_tls_open_connect_dns=%lu "
+                "website_tls_open_certificate=%lu website_tls_open_timeout=%lu website_tls_last_mbedtls=%ld\n",
+                adaptive::website::kVersion, measured(site.tls.freeBefore), measured(site.tls.largestBefore),
+                measured(site.tls.exchangeMin), (unsigned long)site.tls.openAlloc, (unsigned long)site.tls.openConnect,
+                (unsigned long)site.tls.openCertificate, (unsigned long)site.tls.openTimeout, long(site.tls.lastMbedTlsCode));
 }

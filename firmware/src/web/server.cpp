@@ -8,11 +8,15 @@
 #include <Preferences.h>
 #include "core/access_settings.h"
 #include "app/oled_status.h"
+#include "serial_line.h"
+#include <cstddef>
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
+#include <lwip/sockets.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
+#include "adaptive/website.h"
 #include "board/reference.h"
 #endif
 namespace gw {
@@ -25,12 +29,68 @@ uint32_t commandId = 0;
 View view;
 #endif
 bool webReady = false;
+
+// ArduinoJson owns decoded strings even on parse failure. Track allocation
+// lengths so both discarded reallocations and document destruction wipe them.
+class ProvisionAllocator final : public ArduinoJson::Allocator {
+  struct alignas(std::max_align_t) Header { size_t size; };
+ public:
+  void *allocate(size_t size) override {
+    if (size > SIZE_MAX - sizeof(Header)) return nullptr;
+    auto *p = static_cast<Header *>(malloc(sizeof(Header) + size));
+    if (!p) return nullptr;
+    p->size = size;
+    return p + 1;
+  }
+  void deallocate(void *ptr) override {
+    if (!ptr) return;
+    auto *p = static_cast<Header *>(ptr) - 1;
+    wipe(ptr, p->size);
+    free(p);
+  }
+  void *reallocate(void *ptr, size_t size) override {
+    if (!size) { deallocate(ptr); return nullptr; }
+    if (!ptr) return allocate(size);
+    void *next = allocate(size);
+    if (!next) return nullptr;
+    const size_t old = (static_cast<Header *>(ptr) - 1)->size;
+    memcpy(next, ptr, old < size ? old : size);
+    deallocate(ptr);
+    return next;
+  }
+};
+
+#if defined(GATEWAY_STACK_ADAPTIVE)
+bool localDashboard(httpd_req_t *req) {
+  sockaddr_storage local{};
+  socklen_t size = sizeof(local);
+  if (getsockname(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr *>(&local), &size) != 0) return false;
+  uint32_t address;
+  if (local.ss_family == AF_INET) address = reinterpret_cast<const sockaddr_in &>(local).sin_addr.s_addr;
+#if CONFIG_LWIP_IPV6
+  else if (local.ss_family == AF_INET6) {
+    // ESP-IDF's dual-stack listener represents an IPv4 peer as ::ffff:a.b.c.d.
+    const auto &ipv6 = reinterpret_cast<const sockaddr_in6 &>(local).sin6_addr;
+    if (!IN6_IS_ADDR_V4MAPPED(&ipv6)) return false;
+    memcpy(&address, ipv6.s6_addr + 12, sizeof(address));
+  }
+#endif
+  else return false;
+  if (address == uint32_t(WiFi.softAPIP())) return true;
+#if defined(GATEWAY_STRESS)
+  return address == htonl(INADDR_LOOPBACK);
+#else
+  return false;
+#endif
+}
+#endif
 esp_err_t text(httpd_req_t *req, int status, const char *body) {
   httpd_resp_set_status(req, status == 401   ? "401 Unauthorized"
                              : status == 503 ? "503 Service Unavailable"
                              : status == 202 ? "202 Accepted"
                              : status == 413 ? "413 Payload Too Large"
                              : status == 400 ? "400 Bad Request"
+                             : status == 403 ? "403 Forbidden"
                                              : "200 OK");
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -38,6 +98,9 @@ esp_err_t text(httpd_req_t *req, int status, const char *body) {
   return httpd_resp_sendstr(req, body);
 }
 bool authorized(httpd_req_t *req) {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  if (!localDashboard(req)) { text(req, 403, "Connect to the Gateway access point"); return false; }
+#endif
   char token[access::kMaxLength + 2]{};
   // First-setup mode (nothing saved yet): no access code, like the open AP.
   if (!accessStored)
@@ -66,6 +129,9 @@ void hex64(uint64_t n, char *out) {
   snprintf(out, 17, "%016llx", (unsigned long long)n);
 }
 esp_err_t index(httpd_req_t *req) {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  if (!localDashboard(req)) return text(req, 403, "Connect to the Gateway access point");
+#endif
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -311,7 +377,8 @@ esp_err_t command(httpd_req_t *req) {
     }
     pos += size_t(n);
   }
-  JsonDocument d;
+  ProvisionAllocator allocator;
+  JsonDocument d(&allocator);
   DeserializationError e = deserializeJson(d, body, pos, DeserializationOption::NestingLimit(4));
   wipe(body, sizeof(body));
   if (e)
@@ -472,7 +539,12 @@ esp_err_t archiveRecord(httpd_req_t *req) {
 #endif
 } // namespace
 void startWeb() {
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  WiFi.persistent(false);  // Verified station settings are owned by the storage task.
+  WiFi.mode(WIFI_AP_STA);
+#else
   WiFi.mode(WIFI_AP);
+#endif
   WiFi.setSleep(false);
   uint8_t entropy[4];
   esp_fill_random(entropy, sizeof(entropy));
@@ -543,7 +615,7 @@ void startWeb() {
                   "and set a Wi-Fi password and access code under Access\n", ssid);
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-  c.stack_size = 12288;
+  c.stack_size = 9216;
   c.task_priority = 1;
 #if defined(GATEWAY_STACK_ADAPTIVE)
   // Keep dashboard serialization off the Adaptive radio core.
@@ -570,6 +642,7 @@ void startWeb() {
                           {"/api/status", HTTP_GET, adaptiveStatus, nullptr},
                           {"/api/command", HTTP_POST, adaptiveCommand, nullptr},
                           {"/api/pairing", HTTP_GET, adaptivePairing, nullptr},
+                          {"/api/website/candidates", HTTP_GET, websiteCandidates, nullptr},
                           {"/api/logs", HTTP_GET, logs, nullptr},
                           {"/api/records", HTTP_GET, adaptiveRecords, nullptr}};
 #else
@@ -585,15 +658,23 @@ void startWeb() {
   webReady = true;
 }
 void serviceWeb() {
-  static char line[32]{};
-  static size_t used = 0;
+  // Long enough for a website credentials file on one line.
+  static SerialLine<512> input;
   while (Serial.available()) {
-    char ch = char(Serial.read());
-    if (ch == '\r' || ch == '\n') {
-      line[used] = 0;
+    const auto result = input.push(char(Serial.read()));
+    if (result == SerialLineResult::Rejected) {
+      Serial.println("OUTPUT: command rejected: line too long or contains a NUL byte");
+      continue;
+    }
+    if (result == SerialLineResult::Ready) {
+      char *line = input.data();
       if (!strcmp(line, "help"))
-        Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help. Configure using "
-                       "authorized local dashboard buttons.");
+        Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help"
+#if defined(GATEWAY_STACK_ADAPTIVE)
+                       " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
+                       " | website-quarantine | website-attach <node> <device_id> | website-discard <node>"
+#endif
+                       ". Other settings use the authorized local dashboard.");
       else if (!strcmp(line, "status")) {
 #if defined(GATEWAY_STACK_ADAPTIVE)
         adaptiveSerialStatus();
@@ -607,9 +688,12 @@ void serviceWeb() {
                         unsigned(v.archiveCount));
 #endif
       }
-      used = 0;
-    } else if (used < 31)
-      line[used++] = ch;
+#if defined(GATEWAY_STACK_ADAPTIVE)
+      else if (!strncmp(line, "website-", 8))
+        adaptiveSerialWebsite(line);
+#endif
+      input.clear();
+    }
   }
   if (!webReady)
     delay(10);

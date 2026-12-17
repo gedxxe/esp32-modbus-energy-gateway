@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Portable SHA-256 (FIPS 180-4) and fixed-32-byte-key HMAC (RFC 2104).
 // Same implementation is compiled into firmware and native regression runner.
-#include "crypto.h"
+#include "core/crypto.h"
 namespace gw {
 namespace {
 constexpr uint32_t k[64] = {

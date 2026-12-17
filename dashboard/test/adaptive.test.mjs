@@ -3,10 +3,122 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { JSDOM, VirtualConsole } from "jsdom";
 
-// Exercises the generated production bundle (dist/index.html) against a
-// synthetic Adaptive Gateway /api/status. Simulated data, not RF evidence.
+// Exercises the generated production bundle against synthetic Gateway responses.
 const html = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const wait = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+
+test("Website tab installs credentials, saves station Wi-Fi and shows binding state without echoing secrets", async () => {
+  const status = adaptiveStatus();
+  status.accessConfigured = false;
+  status.website = {
+    online: true, state: "online", staConnected: true, credentialsConfigured: true, wifiConfigured: true,
+    lastSync: 1765166400, lastForward: 1765166401, lastError: "ingest HTTP 409", skippedRecords: 2,
+    lastRejectedEvent: "test_durable_event", lastRejectedCode: "EVENT_CONFLICT",
+    quarantinedRecords: 3, lostRecords: 1, candidatesTruncated: true,
+    pinnedSequence: 21, pinnedNode: 2, pinnedReason: "record_profile_mismatch",
+    tls: {
+      freeBeforeBytes: 71424, largestBeforeBytes: 25088, exchangeMinBytes: 17024,
+      openAllocFailures: 1, openConnectFailures: 2, openCertificateFailures: 0,
+      openTimeoutFailures: 3, lastMbedTlsCode: -0x6800,
+    },
+  };
+  status.clients[0].website = {
+    displayName: "Test feeder", location: "Test bench", deviceId: "dev_source",
+    fingerprint: "mismatch", reportedFingerprint: "12345678", forwarding: "fingerprint_mismatch",
+  };
+  const posted = [];
+  const inventory = {
+    generation: 0xa1b2c3d4, profiles: [],
+    positions: [{ position: 0, id: 2, assigned: true, label: "Test feeder" }, { position: 1, id: 3, assigned: false }],
+  };
+  const card = { device_id: "dev_candidate", display_name: "Available card", location: "Test floor" };
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.TextEncoder = TextEncoder;
+      w.fetch = async (path, options) => {
+        let response = { queued: true };
+        if (path === "/api/status") response = status;
+        if (path === "/api/pairing") response = inventory;
+        if (path === "/api/website/candidates") response = { candidates: [card] };
+        if (path === "/api/command") {
+          const command = JSON.parse(options.body);
+          posted.push(command);
+          if (command.type === "add_client") {
+            inventory.positions[1].assigned = true;
+            response.position = command.position;
+          }
+        }
+        return { ok: true, json: async () => response };
+      };
+    },
+  });
+  const w = dom.window;
+  const doc = w.document;
+  const root = doc.getElementById("root");
+  const press = (label) => [...root.querySelectorAll("button")].find((b) => b.textContent.trim() === label).click();
+  const submit = (form) => form.dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+  try {
+    await wait(150);
+    press("Website");
+    await wait();
+    assert.match(root.textContent, /Website connection/);
+    assert.match(root.textContent, /2025-12-08 04:00:01 UTC/);
+    assert.match(root.textContent, /ingest HTTP 409/);
+    assert.match(root.textContent, /Rejected records2 · test_durable_event · EVENT_CONFLICT/);
+    assert.match(root.textContent, /Quarantined records3Lost records1/);
+    assert.match(root.textContent, /Record blocking outbox release#21 \/ node 2\s*\/ record_profile_mismatch/);
+    assert.match(root.textContent, /Showing the first 16 candidates/);
+    const tlsDetails = [...root.querySelectorAll("details")]
+      .find((details) => details.querySelector("summary")?.textContent === "Local TLS diagnostics");
+    assert.deepEqual([...tlsDetails.querySelectorAll("dd")].map((value) => value.textContent),
+      ["71424 bytes", "25088 bytes", "17024 bytes", "1", "2", "0", "3", "-0x6800"]);
+    const bearer = "A".repeat(43); // Public synthetic test value.
+    const uploaded = { schema: 1, endpoint: "https://example.test/api/iot-gateway", gateway_id: "gw_test", bearer };
+    const file = root.querySelector('input[type="file"]');
+    Object.defineProperty(file, "files", { value: [new w.File([JSON.stringify(uploaded)], "gateway_credentials.json")] });
+    submit(file.form);
+    await wait();
+    assert.deepEqual(posted[0], { ...uploaded, type: "website_credentials" });
+
+    const ssid = root.querySelector('input[name="ssid"]');
+    ssid.value = "Synthetic network";
+    const password = root.querySelector('input[name="password"]');
+    password.value = "public-test-value";
+    submit(ssid.form);
+    await wait();
+    assert.deepEqual(posted[1], { type: "website_wifi", ssid: "Synthetic network", password: "public-test-value" });
+    assert.equal(password.value, "");
+    press("Sync now");
+    await wait();
+    assert.deepEqual(posted[2], { type: "website_sync" });
+    assert.ok(!root.textContent.includes(bearer));
+    assert.ok(!JSON.stringify(w.localStorage).includes(bearer));
+
+    press("Connected clients");
+    await wait();
+    assert.match(root.textContent, /Test feederTest benchdev_source/);
+    assert.match(root.textContent, /Mismatch12345678Fingerprint mismatch/);
+
+    press("Provisioning");
+    await wait();
+    const cardPicker = [...root.querySelectorAll("select")].find((select) =>
+      [...select.options].some((option) => option.value === card.device_id));
+    assert.match(cardPicker.textContent, /Local label onlyAvailable card Â· Test floor/);
+    cardPicker.value = card.device_id;
+    cardPicker.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await wait();
+    submit(cardPicker.form);
+    await wait();
+    assert.deepEqual(posted[3], {
+      type: "add_client", position: 1, label: "", device_id: card.device_id, generation: inventory.generation,
+    });
+  } finally {
+    w.close();
+  }
+});
 
 function adaptiveStatus() {
   const client = (position, id, extra) => ({

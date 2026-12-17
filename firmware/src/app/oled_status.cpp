@@ -9,6 +9,7 @@
 #include "board/reference.h"
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/runtime.h"
+#include "adaptive/website.h"
 #endif
 
 namespace gw {
@@ -32,11 +33,14 @@ void drawAdaptive() {
     line(2, "Starting...");
     return;
   }
+  adaptive::website::View website;
+  adaptive::website::view(website);
+  snprintf(t, sizeof(t), "Web: %.16s", website.state);
+  line(5, t);
   line(1, adaptive::stateName(s.state));
   if (!s.configured) {
     line(3, "No network yet:");
     line(4, "open the dashboard,");
-    line(5, "Provisioning tab");
     return;
   }
   snprintf(t, sizeof(t), "%lu.%03lu MHz %.8s", (unsigned long)(s.frequencyKhz / 1000),
@@ -44,25 +48,42 @@ void drawAdaptive() {
   line(2, t);
   const uint64_t now = uint64_t(esp_timer_get_time());
   uint16_t online = 0;
-  uint64_t lastData = 0;
+  uint16_t named = 0;
+  const uint16_t start = s.population ? (millis() / 10000) % s.population : 0;
   adaptive::ClientState c;
-  for (uint16_t i = 0; i < s.population; ++i) {
-    if (!adaptive::client(i, c)) break;
+  for (uint16_t offset = 0; offset < s.population; ++offset) {
+    const uint16_t i = (start + offset) % s.population;
+    if (!adaptive::client(i, c)) continue;
     if (c.contact && now >= c.contactUs && now - c.contactUs <= kOnlineUs) ++online;
-    if (c.offers && c.dataUs > lastData) lastData = c.dataUs;
+    if (!named) {
+      adaptive::website::NodeView node;
+      adaptive::website::nodeView(s.generationTag, c, node);
+      if (node.card.node) {
+        named = c.id;
+        const char *name = node.card.name[0] ? node.card.name : node.card.identity.device;
+        switch ((millis() / 2000) % 5) {
+          case 1: if (node.card.location[0]) name = node.card.location; break;
+          case 2: name = node.card.identity.device; break;
+          case 3: name = node.forwarding; break;
+          case 4:
+            if (c.contact && now >= c.contactUs)
+              snprintf(t, sizeof(t), "#%u LoRa %lus", c.id, (unsigned long)((now - c.contactUs) / 1000000));
+            else snprintf(t, sizeof(t), "#%u No LoRa contact", c.id);
+            name = nullptr;
+            break;
+        }
+        if (name)
+          snprintf(t, sizeof(t), "#%u %.14s%s", c.id, name, !strcmp(node.fingerprint, "mismatch") ? " !" : "");
+        line(4, t);
+      }
+    }
   }
   snprintf(t, sizeof(t), "Net %u  Online %u/%u", s.network, online, s.population);
   line(3, t);
-  snprintf(t, sizeof(t), "Frame %lu  RX %lu", (unsigned long)s.link.frame, (unsigned long)s.link.data);
-  line(4, t);
-  if (lastData && now >= lastData) {
-    const uint32_t age = uint32_t((now - lastData) / 1000000ULL);
-    if (age < 120) snprintf(t, sizeof(t), "Last data %lus ago", (unsigned long)age);
-    else snprintf(t, sizeof(t), "Last data %lum ago", (unsigned long)(age / 60));
-  } else {
-    snprintf(t, sizeof(t), "No data yet");
+  if (!named) {
+    snprintf(t, sizeof(t), "Frame %lu  RX %lu", (unsigned long)s.link.frame, (unsigned long)s.link.data);
+    line(4, t);
   }
-  line(5, t);
 }
 #endif
 

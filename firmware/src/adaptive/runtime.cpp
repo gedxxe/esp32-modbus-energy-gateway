@@ -19,10 +19,15 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <atomic>
+#include <cerrno>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <new>
 #include <optional>
 #include "adaptive/pairing_assignments.h"
+#include "adaptive/website.h"
 #include "core/access_settings.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
@@ -75,8 +80,9 @@ using namespace adaptive_lora;
 constexpr uint32_t VIEW_PERIOD_MS = 500, RADIO_RETRY_MS = 30000;
 constexpr UBaseType_t RADIO_PRIORITY = 5, STORAGE_PRIORITY = 2;
 constexpr uint32_t RADIO_STACK = 12288, STORAGE_STACK = 8192;
+constexpr char kLittleFsMount[] = "/littlefs";
 constexpr char kOutboxPath[] = "/alora/outbox.bin", kCursorPath[] = "/alora/consumed",
-               kCursorTemp[] = "/alora/consumed.tmp";
+               kCursorTemp[] = "/alora/consumed.tmp", kStatePath[] = "/alora/outbox.state";
 
 uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
 
@@ -236,25 +242,29 @@ bool storeAirtimeRecord(const airtime_ledger::Record &record) {
 // --------------------------------------------------------- LittleFS adapter
 class FsOutboxFile final : public OutboxFile {
  public:
-  size_t open() override {
+  FileStatus open(size_t &size) override {
     file_.close();
-    if (!LittleFS.exists(kOutboxPath)) return 0;
+    const FileStatus status = probe(kOutboxPath, size);
+    if (status != FileStatus::Present) return status;
     file_ = LittleFS.open(kOutboxPath, "r+");
-    return file_ ? file_.size() : 0;
+    return file_ ? FileStatus::Present : FileStatus::Error;
   }
   bool create(size_t bytes) override {
+    size_t ignored = 0;
+    if (probe(kCursorTemp, ignored) != FileStatus::Missing ||
+        probe("/alora/last.tmp", ignored) != FileStatus::Missing ||
+        probe(kStatePath, ignored) != FileStatus::Missing) return false;
     LittleFS.mkdir("/alora");
-    File f = LittleFS.open(kOutboxPath, "w");
-    if (!f) return false;
-    uint8_t zero[256] = {};
+    const int fd = exclusiveCreate(kOutboxPath);
+    if (fd < 0) return false;
+    uint8_t zero[256]{};
     size_t written = 0;
     while (written < bytes) {
       const size_t n = std::min(sizeof(zero), bytes - written);
-      if (f.write(zero, n) != n) { f.close(); return false; }
+      if (::write(fd, zero, n) != ssize_t(n)) break;
       written += n;
     }
-    f.close();
-    return true;
+    return ::close(fd) == 0 && written == bytes;
   }
   bool read(size_t offset, uint8_t *bytes, size_t length) override {
     return file_ && file_.seek(offset) && file_.read(bytes, length) == length;
@@ -264,33 +274,97 @@ class FsOutboxFile final : public OutboxFile {
     file_.flush();
     return true;
   }
-  bool readCursor(uint32_t &value) override {
+  FileStatus readCursor(uint32_t &value) override {
+    return readSequence(kCursorPath, value);
+  }
+  bool writeCursor(uint32_t value) override {
+    return writeSequence(kCursorPath, kCursorTemp, value);
+  }
+  FileStatus readLast(uint32_t &value) override {
+    return readSequence("/alora/last", value);
+  }
+  bool writeLast(uint32_t value) override {
+    return writeSequence("/alora/last", "/alora/last.tmp", value);
+  }
+  bool readState(size_t index, uint8_t *bytes, size_t length) override {
+    const size_t offset = index * length;
+    if (!state_) {
+      size_t size = 0;
+      const FileStatus status = probe(kStatePath, size);
+      if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
+      if (status == FileStatus::Error) return false;
+      state_ = LittleFS.open(kStatePath, "r+");
+      if (!state_) return false;
+    }
+    if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
+    return state_.seek(offset) && state_.read(bytes, length) == length;
+  }
+  bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
+    if (!state_) {
+      size_t size = 0;
+      const FileStatus status = probe(kStatePath, size);
+      if (status == FileStatus::Error) return false;
+      if (status == FileStatus::Missing) {
+        const int fd = exclusiveCreate(kStatePath);
+        if (fd < 0 || ::close(fd) != 0) return false;
+      }
+      state_ = LittleFS.open(kStatePath, "r+");
+    }
+    if (!state_ || !state_.seek(index * length) || state_.write(bytes, length) != length) return false;
+    state_.flush();
+    return true;
+  }
+
+ private:
+  static bool absolutePath(const char *path, char (&absolute)[64]) {
+    strlcpy(absolute, kLittleFsMount, sizeof(absolute));
+    return strlcat(absolute, path, sizeof(absolute)) < sizeof(absolute);
+  }
+
+  static int exclusiveCreate(const char *path) {
+    char absolute[64];
+    return absolutePath(path, absolute) ? ::open(absolute, O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
+  }
+
+  static FileStatus probe(const char *path, size_t &size) {
+    char absolute[64];
+    if (!absolutePath(path, absolute)) return FileStatus::Error;
+    struct stat info{};
+    if (::stat(absolute, &info) != 0) return errno == ENOENT ? FileStatus::Missing : FileStatus::Error;
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) return FileStatus::Error;
+    size = size_t(info.st_size);
+    return FileStatus::Present;
+  }
+
+  static FileStatus readSequence(const char *path, uint32_t &value) {
     value = 0;
-    if (!LittleFS.exists(kCursorPath)) return true;
-    File f = LittleFS.open(kCursorPath, "r");
+    size_t size = 0;
+    const FileStatus status = probe(path, size);
+    if (status != FileStatus::Present) return status;
+    if (size != 8) return FileStatus::Error;
+    File f = LittleFS.open(path, "r");
     uint8_t b[8];
     const bool ok = f && f.read(b, sizeof(b)) == sizeof(b) && get32(b + 4) == crc32(b, 4);
     f.close();
     if (ok) value = get32(b);
-    return ok;
+    return ok ? FileStatus::Present : FileStatus::Error;
   }
-  bool writeCursor(uint32_t value) override {
+  static bool writeSequence(const char *path, const char *temp, uint32_t value) {
     uint8_t b[8];
     put32(b, value);
     put32(b + 4, crc32(b, 4));
-    File f = LittleFS.open(kCursorTemp, "w");
+    File f = LittleFS.open(temp, "w");
     if (!f) return false;
     const bool ok = f.write(b, sizeof(b)) == sizeof(b);
     f.close();
-    return ok && LittleFS.rename(kCursorTemp, kCursorPath);
+    return ok && LittleFS.rename(temp, path);
   }
 
- private:
-  File file_;
+  File file_, state_;
 };
 
 // ----------------------------------------------------------------- shared
-enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ, CREATE, PAIRING, ACCESS };
+enum class JobType : uint8_t { WRITE, PROVISION, CONSUME, READ, CREATE, PAIRING, ACCESS, WEBSITE_WAKE };
 struct PairingJob {
   PairingSettings settings;
   bool confirmed = false;
@@ -299,6 +373,7 @@ struct PairingJob {
   uint32_t generation = 0;
   uint64_t deadline = 0;
   char label[PairingAssignments::kLabel]{};
+  char websiteDevice[65]{};
 };
 struct StorageJob {
   JobType type = JobType::WRITE;
@@ -337,13 +412,15 @@ bool provisionBusy = false;    // Under provisionMutex.
 void lockIndex(void *) { xSemaphoreTake(indexMutex, portMAX_DELAY); }
 void unlockIndex(void *) { xSemaphoreGive(indexMutex); }
 
-bool lookupHook(void *, uint64_t key, uint32_t crc, Lookup &out) {
+bool lookupHook(uint64_t key, uint32_t crc, uint32_t generation, uint32_t tag, bool reported, Lookup &out) {
   if (!outboxReady.load()) {
     out = Lookup::OFFLINE;
     return true;
   }
   if (xSemaphoreTake(indexMutex, 0) != pdTRUE) return false;
-  out = outbox.lookup(key, crc);
+  const uint16_t node = uint16_t(key >> 48);
+  out = reported || !website::nodeId(node) || website::knownFingerprint(node, generation, tag) ?
+      outbox.lookup(key, crc, tag) : Lookup::NONE;
   xSemaphoreGive(indexMutex);
   return true;
 }
@@ -554,20 +631,22 @@ const char *createNetworkJob(const PairingJob &job, StorageStatus &s) {
     PairingRandom random;
     const uint64_t start = nowUs();
     s.pairingHeapBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const bool measuring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+    website::HeapLowWater heap;
+    heap.start();
     const char *error = random.seed() ?
         generateGateway(job.settings, mbedtls_ctr_drbg_random, &random.ctx, *bundle) : "pairing_entropy_failed";
     if (!error) error = validateGatewayBundle(*bundle);
     if (!error) error = checkBundle(*bundle);
     s.pairingStackMin = uxTaskGetStackHighWaterMark(nullptr);
-    s.pairingHeapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (measuring) heap_caps_monitor_local_minimum_free_size_stop();
+    const uint32_t minimum = heap.finish();
+    s.pairingHeapMin = minimum == website::kHeapUnmeasured ? 0 : minimum;
     s.pairingKeygenMs = uint32_t((nowUs() - start + 999) / 1000);
     if (error) return error;
   }
   if (const char *error = stageEnrollment(*bundle)) return error;
   if (const char *error = saveBundle(*bundle)) return error;
   markRebootRequired();
+  website::refresh();
   return nullptr;
 }
 
@@ -593,59 +672,85 @@ const char *pairingJob(const PairingJob &job, PairingReply &reply) {
   }
   if (job.generation != table->generationTag()) return "pairing_network_changed";
   uint16_t pos = job.position;
+  const uint16_t node = uint16_t(kWizardGateway + 1 + pos);
+  reply.position = pos;
   if (job.action == PairingAction::ADD) {
     // A retry after a lost HTTP reply must not consume another position.
     // A second operator with stale inventory has to refresh before adding.
     if (pos >= table->capacity()) return "pairing_capacity_full";
     if (table->assigned(pos)) {
-      reply.position = pos;
-      return strcmp(table->label(pos), job.label) ? "pairing_position_changed" : nullptr;
+      if (strcmp(table->label(pos), job.label)) return "pairing_position_changed";
+    } else {
+      if (pos != table->nextFree()) return "pairing_position_changed";
+      table->add(job.label);
+      if (const char *error = saveAssignments(*table)) return error;
+      website::refresh();
     }
-    if (pos != table->nextFree()) return "pairing_position_changed";
-    table->add(job.label);
-  } else if (pos >= table->capacity() || !table->assigned(pos)) {
+  } else if (pos >= table->capacity() || (!table->assigned(pos) && job.action != PairingAction::UNASSIGN)) {
     return "pairing_position_unassigned";
   }
-  if (job.action == PairingAction::UNASSIGN) table->unassign(pos);
-  if (job.action == PairingAction::DOWNLOAD) {
+  if (job.action == PairingAction::UNASSIGN) {
+    if (table->assigned(pos)) {
+      table->unassign(pos);
+      if (const char *error = saveAssignments(*table)) return error;
+    }
+    if (node <= website::kLastNode && !website::unassign(node, job.generation))
+      return "website_unbind_intent_write_failed";
+    website::refresh();
+  }
+  if ((job.action == PairingAction::ADD && job.websiteDevice[0]) || job.action == PairingAction::BIND) {
+    if (!website::saveIntent(node, job.generation, job.websiteDevice)) return "website_bind_intent_write_failed";
+  }
+  if (job.action == PairingAction::DOWNLOAD || job.action == PairingAction::WEBSITE_FILE) {
     PairingRandom random;
     if (!random.seed()) return "pairing_entropy_failed";
     if (const char *error = clientCsv(*bundle, pos, mbedtls_ctr_drbg_random, &random.ctx, reply.csv, reply.csvSize))
       return error;
+    if (job.action == PairingAction::WEBSITE_FILE) return nullptr;
     const time_t utc = time(nullptr);
     table->downloaded(pos, utc >= 1704067200 && uint64_t(utc) <= UINT32_MAX ? uint32_t(utc) : 0,
                       uint32_t(nowUs() / 1000000), bootCounter);
   }
-  reply.position = pos;
-  return saveAssignments(*table);
+  return job.action == PairingAction::DOWNLOAD ? saveAssignments(*table) : nullptr;
+}
+
+const char *websiteFile(uint16_t node, uint32_t generation, PairingReply &reply) {
+  PairingJob job;
+  job.action = PairingAction::WEBSITE_FILE;
+  job.position = node - (kWizardGateway + 1);
+  job.generation = generation;
+  return pairingJob(job, reply);
 }
 
 void storageTask(void *) {
   StorageStatus s;
   static FsOutboxFile file;
-  s.mounted = LittleFS.begin(false, "/littlefs", 4, "archives");
+  s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   if (!s.mounted) {
     // Only an entirely erased partition is formatted: it holds no data.
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "archives");
-    if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, "/littlefs", 4, "archives");
+    if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   }
   if (!s.mounted) snprintf(s.error, sizeof(s.error), "littlefs_mount_failed");
   else {
     outbox.setGuard(lockIndex, unlockIndex, nullptr);
     if (const char *error = outbox.begin(file)) snprintf(s.error, sizeof(s.error), "%s", error);
   }
+  website::storageInit();
   outboxReady.store(outbox.online());
   logEvent(outbox.online() ? "Durable outbox online" : "Durable outbox offline; durable records are refused");
   publishStorage(s);
   for (;;) {
     StorageJob job;
-    if (xQueueReceive(storageQ, &job, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (xQueueReceive(storageQ, &job, pdMS_TO_TICKS(200)) == pdTRUE) {
       switch (job.type) {
         case JobType::WRITE: {
           const uint64_t t0 = nowUs();
           Completion c;
           c.key = job.write.key;
-          c.result = outbox.admit(job.write.record);
+          c.result = website::tagAdmission(job.write.record, job.write.reportsIdentity) ?
+              outbox.admit(job.write.record) : Admit::IO_ERROR;
+          if (c.result == Admit::NOT_ADMITTED) website::noteQuota(job.write.record.client);
           const uint32_t took = uint32_t(nowUs() - t0);
           s.worstWriteUs = std::max(s.worstWriteUs, took);
           ++s.writes;
@@ -654,6 +759,7 @@ void storageTask(void *) {
           xQueueSend(completionQ, &c, pdMS_TO_TICKS(100));
           break;
         }
+        case JobType::WEBSITE_WAKE: break;
         case JobType::PROVISION: provisionJob(job.id); break;
         case JobType::CREATE: {
           std::unique_ptr<PairingJob> request(job.pairing);
@@ -703,6 +809,10 @@ void storageTask(void *) {
           break;
         }
         case JobType::CONSUME: {
+          if (website::ownsOutbox()) {
+            setResult(job.id, false, "website_manages_outbox");
+            break;
+          }
           const bool ok = outbox.consume(job.value);
           setResult(job.id, ok, ok ? "Exported records released for reuse" : "consume_failed_or_beyond_last");
           break;
@@ -713,14 +823,22 @@ void storageTask(void *) {
           page.ok = outbox.online();
           page.lastSequence = outbox.lastSequence(); page.consumed = outbox.consumed();
           page.oldest = outbox.oldestRetained();
+          GatewayStatus gateway;
+          const uint32_t generation = status(gateway) ? gateway.generationTag : 0;
           for (uint32_t seq = std::max(job.value + 1, page.oldest ? page.oldest : 1);
-               page.ok && seq <= page.lastSequence && page.count < kRecordPage; ++seq)
-            if (outbox.read(seq, page.records[page.count])) ++page.count;
+               page.ok && seq && seq <= page.lastSequence && page.count < kRecordPage; ++seq) {
+            const size_t pos = page.count;
+            if (!outbox.read(seq, page.records[pos])) continue;
+            page.quarantineReasons[pos] = website::archiveQuarantineReason(outbox, page.records[pos], generation,
+                                                               page.identityTags[pos]);
+            ++page.count;
+          }
           xQueueOverwrite(pageQ, &page);
           break;
         }
       }
     }
+    website::storageTick(outbox, websiteFile);
     publishStorage(s);
   }
 }
@@ -883,7 +1001,8 @@ void radioTask(void *) {
     fail(State::RADIO_RECOVERY, "client_table_allocation_failed");
     idleForever();
   }
-  sink.configure(config.gatewayId, population, security.generationTag(), {lookupHook, enqueueHook, nullptr}, clientTable);
+  sink.configure(config.gatewayId, population, security.generationTag(),
+                 {nullptr, enqueueHook, nullptr, website::reportFingerprint, lookupHook}, clientTable);
   xSemaphoreTake(viewMutex, portMAX_DELAY);
   published = copies;
   publishedCount = population;
@@ -1039,7 +1158,7 @@ bool start() {
   completionQ = xQueueCreate(8, sizeof(Completion));
   pageQ = xQueueCreate(1, sizeof(RecordPage));
   pairingQ = xQueueCreate(1, sizeof(PairingReply *));
-  if (!logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
+  if (!website::init() || !logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
       !storageQ || !completionQ || !pageQ || !pairingQ)
     return false;
   if (bootMagic != 0x4757424Fu || esp_reset_reason() == ESP_RST_POWERON) { bootMagic = 0x4757424Fu; bootCounter = 0; }
@@ -1063,6 +1182,7 @@ bool start() {
   if (xTaskCreatePinnedToCore(radioTask, "alora-radio", RADIO_STACK, nullptr, RADIO_PRIORITY, nullptr, 1) != pdPASS)
     return false;
   started.store(true);
+  if (!website::start()) Serial.println("[Website] task allocation failed");
   return true;
 }
 
@@ -1173,7 +1293,8 @@ uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const ch
   return queuePairing(JobType::CREATE, std::move(request), error);
 }
 
-PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation) {
+PairingReply *pairingRequest(PairingAction action, uint16_t position, const char *label, uint32_t generation,
+                             const char *websiteDevice) {
   // The single HTTP task issues at most one request at a time. Discard any
   // timed-out reply, including secrets, instead of serving it to a later request.
   if (!pairingQ) return nullptr;
@@ -1191,6 +1312,7 @@ PairingReply *pairingRequest(PairingAction action, uint16_t position, const char
     request->generation = generation;
     request->deadline = deadline;
     if (label) snprintf(request->label, sizeof(request->label), "%s", label);
+    if (websiteDevice) snprintf(request->websiteDevice, sizeof(request->websiteDevice), "%s", websiteDevice);
   }
   const char *error;
   const uint32_t id = queuePairing(JobType::PAIRING, std::move(request), error);
@@ -1210,6 +1332,13 @@ bool lastResult(CommandResult &out) {
   xSemaphoreGive(viewMutex);
   return true;
 }
+void wakeWebsiteStorage() {
+  if (!storageQ) return;
+  StorageJob job;
+  job.type = JobType::WEBSITE_WAKE;
+  xQueueSend(storageQ, &job, 0);
+}
+
 bool records(uint32_t after, RecordPage &out) {
   if (!storageQ || !pageQ) return false;
   xQueueReset(pageQ);
@@ -1220,7 +1349,7 @@ bool records(uint32_t after, RecordPage &out) {
   return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "fc6ebff8c6e4ef5e88407ef1d10fc00b9709a216"; }
+const char *clientCommit() { return "8da957ce3559611b13aa9241a086476d99b5a55a"; }
 
 } // namespace adaptive
 } // namespace gw

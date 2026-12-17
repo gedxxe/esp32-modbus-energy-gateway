@@ -44,16 +44,18 @@ struct PendingWrite {
   uint64_t key = 0;
   uint32_t crc = 0;
   StoredRecord record{};
+  bool reportsIdentity = false;
 };
 
 // Why the sink answered the way it did; the newest per Client is shown.
 enum class SinkReason : uint8_t {
   NONE, TELEMETRY_NEW, TELEMETRY_STALE, TELEMETRY_REPEAT, DURABLE_QUEUED, DURABLE_PENDING,
   DURABLE_DUPLICATE, DURABLE_CONFLICT, QUEUE_FULL, INDEX_BUSY, STORAGE_OFFLINE, STORE_FAILED,
-  INVALID_BYTES, UNREGISTERED, STATUS_NEW, STATUS_REPEAT
+  INVALID_BYTES, UNREGISTERED, STATUS_NEW, STATUS_REPEAT, QUOTA_NOT_ADMITTED
 };
 inline const char *sinkReasonName(SinkReason r) {
   switch (r) {
+    case SinkReason::QUOTA_NOT_ADMITTED: return "quota_not_admitted";
     case SinkReason::NONE: return "none";
     case SinkReason::TELEMETRY_NEW: return "telemetry_accepted";
     case SinkReason::TELEMETRY_STALE: return "telemetry_older_kept_newer";
@@ -112,7 +114,8 @@ struct ClientState {
   bool hasTelemetry = false, hasCheckpoint = false, hasGas = false, hasStatus = false;
   // Last STATION_STATUS heartbeat: lora_app::StatusFlag bits and station profile.
   uint8_t statusFlags = 0, statusProfile = 0;
-  uint32_t statusKey = 0, statusSequence = 0, statuses = 0;
+  uint32_t statusKey = 0, statusSequence = 0, statuses = 0, deviceFingerprint = 0;
+  bool reportsFingerprint = false;
   uint64_t statusUs = 0;
   TelemetryValue live{};
   CheckpointValue checkpoint{};
@@ -129,10 +132,14 @@ class StationSink {
  public:
   using LookupFn = bool (*)(void *, uint64_t key, uint32_t crc, Lookup &result);  // false: index busy/offline
   using EnqueueFn = bool (*)(void *, const PendingWrite &);
+  using FingerprintFn = void (*)(uint16_t, uint32_t, uint32_t);
+  using IdentityLookupFn = bool (*)(uint64_t, uint32_t, uint32_t, uint32_t, bool, Lookup &);
   struct Hooks {
     LookupFn lookup = nullptr;
     EnqueueFn enqueue = nullptr;
     void *context = nullptr;
+    FingerprintFn fingerprint = nullptr;
+    IdentityLookupFn identityLookup = nullptr;
   };
 
   // `table` must hold `population` entries and outlive the sink. The firmware
@@ -169,7 +176,8 @@ class StationSink {
     }
     c->lastKind = r.kind;
     if (r.kind == fort::lora_app::POWER_TELEMETRY) return telemetry(*c, r);
-    if (r.kind == fort::lora_app::STATION_STATUS) return status(*c, r);
+    if (r.kind == fort::lora_app::STATION_STATUS)
+      return status(*c, r, p.size == fort::lora_app::detail::STATUS_BYTES);
     return durable(*c, r, p);
   }
 
@@ -184,7 +192,8 @@ class StationSink {
         if (c) ++c->durableStored;
       } else {
         ++counters_.storeFailed;
-        if (c) c->lastReason = result == Admit::CONFLICT ? SinkReason::DURABLE_CONFLICT : SinkReason::STORE_FAILED;
+        if (c) c->lastReason = result == Admit::CONFLICT ? SinkReason::DURABLE_CONFLICT :
+            result == Admit::NOT_ADMITTED ? SinkReason::QUOTA_NOT_ADMITTED : SinkReason::STORE_FAILED;
       }
       return;
     }
@@ -231,12 +240,17 @@ class StationSink {
     return result;
   }
 
-  SinkResult status(ClientState &c, const fort::lora_app::Record &r) {
+  SinkResult status(ClientState &c, const fort::lora_app::Record &r, bool hasFingerprint) {
     ++c.statuses;
     const bool repeat = c.hasStatus && c.statusKey == r.key && c.statusSequence == r.sequence;
-    c.hasStatus = true; c.statusFlags = r.index; c.statusProfile = r.profile;
-    c.statusKey = r.key; c.statusSequence = r.sequence; c.statusUs = nowUs_;
     if (repeat) { ++c.duplicates; return ack(c, SinkReason::STATUS_REPEAT, SinkResult::DUPLICATE); }
+    if (c.hasStatus && c.statusKey == r.key && int32_t(r.sequence - c.statusSequence) < 0)
+      return ack(c, SinkReason::STATUS_NEW, SinkResult::ACCEPTED);
+    c.hasStatus = true; c.statusFlags = r.index; c.statusProfile = r.profile;
+    c.reportsFingerprint = hasFingerprint;
+    c.deviceFingerprint = r.deviceFingerprint;
+    c.statusKey = r.key; c.statusSequence = r.sequence; c.statusUs = nowUs_;
+    if (hasFingerprint && hooks_.fingerprint) hooks_.fingerprint(c.id, generation_, r.deviceFingerprint);
     return ack(c, SinkReason::STATUS_NEW, SinkResult::ACCEPTED);
   }
 
@@ -278,11 +292,14 @@ class StationSink {
     const uint64_t key = recordKey(c.id, generation_, r);
     const uint32_t crc = crc32(p.bytes, p.size);
     Lookup found = Lookup::NONE;
-    if (!hooks_.lookup) {
+    if (!hooks_.lookup && !hooks_.identityLookup) {
       ++counters_.storageOffline;
       return refuse(&c, SinkReason::STORAGE_OFFLINE);
     }
-    if (!hooks_.lookup(hooks_.context, key, crc, found)) {
+    const bool read = hooks_.identityLookup ?
+        hooks_.identityLookup(key, crc, generation_, c.deviceFingerprint, c.reportsFingerprint, found) :
+        hooks_.lookup(hooks_.context, key, crc, found);
+    if (!read) {
       ++counters_.indexBusy;
       return refuse(&c, SinkReason::INDEX_BUSY);
     }
@@ -309,6 +326,8 @@ class StationSink {
     write.key = key; write.crc = crc;
     write.record.client = c.id; write.record.generation = generation_; write.record.session = session_;
     write.record.uptimeS = uint32_t(nowUs_ / 1000000ULL);
+    write.reportsIdentity = c.reportsFingerprint;
+    write.record.identityTag = c.deviceFingerprint;
     write.record.length = p.size;
     memcpy(write.record.bytes, p.bytes, p.size);
     if (!free || !hooks_.enqueue || !hooks_.enqueue(hooks_.context, write)) {

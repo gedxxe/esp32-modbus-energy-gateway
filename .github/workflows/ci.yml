@@ -39,7 +39,10 @@ jobs:
 
   source-and-firmware:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -90,7 +93,7 @@ jobs:
       - name: Check out the pinned Adaptive-LoRa and Client trees (read-only, full history)
         run: |
           git clone --filter=blob:none https://github.com/gedxxe/Adaptive-LoRa.git .peer-adaptive
-          git clone --filter=blob:none --branch LoraExperimentalv0.1.0 https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
+          git clone --filter=blob:none --no-checkout https://github.com/gedxxe/esp32-modbus-energy.git .peer-client
       - name: Adaptive Gateway core and Client-Gateway compatibility (both schedulers)
         run: |
           export ADAPTIVE_LORA_MBEDTLS_DIR="$RUNNER_TEMP/mbedtls"
@@ -108,13 +111,50 @@ jobs:
         run: git diff --exit-code -- firmware/include/web/assets.h
       - name: Install pinned PlatformIO Core
         run: python -m pip install platformio==6.1.19
-      - name: Build Heltec V3.4 wire-v1 and Adaptive FRESHNESS/ROTATION firmware
+      - name: Build Heltec V3.4 wire-v1 firmware and provisioning image
+        env:
+          MIDEA_STACK_AUDIT: '1'
         run: |
+          export PLATFORMIO_CORE_DIR="$HOME/.platformio/wire-v1"
+          export PLATFORMIO_BUILD_DIR="$GITHUB_WORKSPACE/firmware/.pio/wire-v1-build"
           python -m platformio run --project-dir firmware -e heltec_v3
+          python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
+      - name: Restore Adaptive Arduino and ESP-IDF package cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.platformio/packages/framework-arduinoespressif32-libs
+            ~/.platformio/packages/framework-espidf
+            firmware/sdkconfig.defaults
+          key: adaptive-hybrid-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/platformio.ini', 'firmware/sdkconfig.adaptive.ini') }}
+      - name: Pin the pioarduino core used by the hybrid SDK child build
+        # pioarduino 55.03.311 installs pioarduino>=6.1.19 into ~/.platformio/penv
+        # and runs the hybrid child build from it. A fresh penv resolves 6.2.1,
+        # whose SCons 4.11.1 fails with "No module named SCons.Tool.FortranCommon".
+        # Seed the penv with the 6.1.19 core used by the bench builds.
+        run: |
+          python -m venv "$HOME/.platformio/penv"
+          "$HOME/.platformio/penv/bin/python" -m pip install --quiet pioarduino==6.1.19
+      - name: Build Heltec V3.4 Adaptive FRESHNESS and ROTATION firmware
+        env:
+          MIDEA_STACK_AUDIT: '1'
+        run: |
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive
           python -m platformio run --project-dir firmware -e heltec_v3_adaptive_rotation
-      - name: Generate first-provisioning filesystem image without uploading
-        run: python -m platformio run --project-dir firmware -e heltec_v3 -t buildfs
+          mv firmware/.pio/wire-v1-build/heltec_v3 firmware/.pio/build/
+      - name: Check effective Adaptive SDK configuration
+        run: |
+          python tools/check_sdkconfig.py --self-test
+          python tools/check_sdkconfig.py heltec_v3_adaptive
+          python tools/check_sdkconfig.py heltec_v3_adaptive_rotation
+      - name: Check FreeRTOS task stack budgets
+        run: |
+          python tools/test_check_stack.py
+          status=0
+          for target in heltec_v3 heltec_v3_adaptive heltec_v3_adaptive_rotation; do
+            python tools/check_stack.py "$target" || status=1
+          done
+          exit "$status"
       - name: Verify flash layout, reserved sequence ledger and archive offsets
         run: python tools/check_flash_layout.py
       - name: Create and verify a source + safe flash-image release
