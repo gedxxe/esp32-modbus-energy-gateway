@@ -8,7 +8,7 @@
 
 namespace gw::adaptive::website {
 namespace {
-enum class Field { Idle, Identity, Anonymous, Username, Password, Domain, RadiusCa, WebCa };
+enum class Field { Idle, Ssid, Identity, Anonymous, Username, Password, Domain, RadiusCa, WebCa };
 
 class Provision {
  public:
@@ -17,7 +17,7 @@ class Provision {
     else profile_.reset(new (std::nothrow) enterprise::Profile);
     if (!certificate_ && !profile_) return false;
     skipLf_ = terminator == '\r';
-    prompt(forWebsite ? Field::WebCa : Field::Identity);
+    prompt(forWebsite ? Field::WebCa : Field::Ssid);
     return true;
   }
 
@@ -62,6 +62,7 @@ class Provision {
     updated_ = millis();
     const char *label = nullptr;
     switch (field) {
+      case Field::Ssid: buffer_ = profile_->ssid; capacity_ = sizeof(profile_->ssid); label = "SSID"; break;
       case Field::Identity: buffer_ = profile_->login.identity; capacity_ = sizeof(profile_->login.identity); label = "Identity"; break;
       case Field::Anonymous: buffer_ = profile_->login.anonymous; capacity_ = sizeof(profile_->login.anonymous); label = "Anonymous identity (optional)"; break;
       case Field::Username: buffer_ = profile_->login.username; capacity_ = sizeof(profile_->login.username); label = "Username"; break;
@@ -128,9 +129,9 @@ Provision provisioning;
 void printEnterpriseStatus() {
   View view;
   if (!website::view(view)) { Serial.println("OUTPUT: website status unavailable"); return; }
-  Serial.printf("OUTPUT: enterprise=%s username_length=%u radius_ca=%s CA_validation=ON "
+  Serial.printf("OUTPUT: enterprise=%s ssid=%s username_length=%u radius_ca=%s CA_validation=ON "
                 "state=%s reason=%s reason_code=%u auth_failures=%u website_ca=%s settings=%s\n",
-                view.enterpriseConfigured ? "set" : "unset", unsigned(view.enterpriseUsernameLength),
+                view.enterpriseConfigured ? "set" : "unset", view.enterpriseSsid, unsigned(view.enterpriseUsernameLength),
                 view.radiusCaConfigured ? "set" : "unset", view.enterprise.state, view.enterprise.reasonLabel,
                 view.enterprise.reason, unsigned(view.enterprise.authFailures), view.websiteCaConfigured ? "set" : "unset",
                 view.settingsPending ? "pending" : view.settingsResult[0] ? view.settingsResult : "idle");
@@ -145,10 +146,10 @@ bool uplinkSerialCommand(const char *line, char terminator) {
     if (!provisioning.start(!strcmp(line, "website-ca"), terminator)) Serial.println("OUTPUT: insufficient memory");
   } else if (!strcmp(line, "wifi-enterprise-status")) {
     printEnterpriseStatus();
-  } else if (!strcmp(line, "wifi-enterprise-learn")) {
+  } else if (!strcmp(line, "wifi-enterprise-learn") || !strncmp(line, "wifi-enterprise-learn ", 22)) {
     // Probe with a throwaway identity, print the presented chain; stores nothing.
-    requestEnterpriseLearn();
-    Serial.println("OUTPUT: learn queued; read the [EAP-LEARN] lines");
+    const bool queued = requestEnterpriseLearn(line[21] ? line + 22 : "");
+    Serial.println(queued ? "OUTPUT: learn queued; read the [EAP-LEARN] lines" : "OUTPUT: learn rejected: invalid SSID or busy");
   } else if (!strcmp(line, "wifi-enterprise-clear") || !strcmp(line, "website-ca-clear")) {
     const bool queued = !strcmp(line, "wifi-enterprise-clear") ? saveEnterprise(nullptr) : saveWebsiteCa(nullptr);
     Serial.println(queued ? "OUTPUT: settings queued" : "OUTPUT: settings busy or unavailable");

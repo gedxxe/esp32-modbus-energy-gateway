@@ -86,6 +86,7 @@ constexpr time_t kBuildFloor = time_t(
 static_assert(kBuildFloor > kSaneUtc, "build time floor");
 std::atomic<bool> clockTrusted{false};
 std::atomic<bool> learnRequest{false};
+char learnSsid[enterprise::kSsidCapacity]{};  // written before learnRequest is set
 
 void applyClockFloor() {
   if (time(nullptr) >= kBuildFloor) return;
@@ -452,6 +453,8 @@ void publishEnterprise(const enterprise::Profile *profile) {
   published.enterpriseConfigured = profile != nullptr;
   published.radiusCaConfigured = profile && profile->ca[0];
   published.enterpriseUsernameLength = profile ? strlen(profile->login.username) : 0;
+  memset(published.enterpriseSsid, 0, sizeof(published.enterpriseSsid));
+  if (profile) memcpy(published.enterpriseSsid, profile->ssid, sizeof(published.enterpriseSsid));
 }
 bool loadDiagnostics() {
   if (diagnosticsLoaded) return true;
@@ -1193,7 +1196,7 @@ void task(void *) {
     }
     // A new PEAP exchange can only start before this task enters HTTPS and
     // station readiness stays false until the handshake and DHCP complete.
-    if (learnRequest.exchange(false)) uplink.requestLearn();
+    if (learnRequest.exchange(false, std::memory_order_acquire)) uplink.requestLearn(learnSsid);
     applyClockFloor();
     const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
       HeapBlocks heap;
@@ -1366,8 +1369,14 @@ bool setClock(uint64_t unixSeconds) {
   return true;
 }
 uint32_t trustedUtc() { return utc(); }
-bool requestEnterpriseLearn() {
-  learnRequest.store(true);
+bool requestEnterpriseLearn(const char *ssid) {
+  if (learnRequest.load(std::memory_order_acquire)) return false;
+  memset(learnSsid, 0, sizeof(learnSsid));
+  if (ssid && ssid[0]) {
+    if (!enterprise::ssidText(ssid, strnlen(ssid, sizeof(learnSsid)) + 1) || strlen(ssid) >= sizeof(learnSsid)) return false;
+    memcpy(learnSsid, ssid, strlen(ssid));
+  }
+  learnRequest.store(true, std::memory_order_release);
   return true;
 }
 void refresh() {
@@ -1452,10 +1461,13 @@ void storageInit() {
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
   std::unique_ptr<enterprise::Profile> savedEnterprise;
-  if (prefs.getBytesLength(kEnterprise) == sizeof(enterprise::Profile)) {
+  const size_t enterpriseBytes = prefs.getBytesLength(kEnterprise);
+  if (enterpriseBytes == sizeof(enterprise::Profile) || enterpriseBytes == enterprise::kV1Bytes) {
     savedEnterprise.reset(new (std::nothrow) enterprise::Profile);
-    if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), sizeof(*savedEnterprise)) !=
-                            sizeof(*savedEnterprise) || !savedEnterprise->valid())) savedEnterprise.reset();
+    if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), enterpriseBytes) != enterpriseBytes ||
+                            !(enterpriseBytes == enterprise::kV1Bytes ? savedEnterprise->upgradeV1()
+                                                                       : savedEnterprise->valid())))
+      savedEnterprise.reset();
   }
   std::unique_ptr<char[]> savedCa;
   const size_t caLength = prefs.getBytesLength(kWebsiteCa);

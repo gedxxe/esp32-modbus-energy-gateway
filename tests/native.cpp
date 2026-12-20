@@ -1039,6 +1039,8 @@ void enterpriseProfileAndRetry() {
   strcpy(profile.login.identity, "identity@example.test");
   strcpy(profile.login.username, "public-fixture");
   strcpy(profile.login.password, "fixture-only");
+  CHECK(!profile.valid());  // the SSID is part of the profile, never assumed
+  strcpy(profile.ssid, "Example Corp WiFi");
   CHECK(profile.valid());
   CHECK(!ready(profile.ca[0], true));
   strcpy(profile.ca, "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n");
@@ -1057,6 +1059,29 @@ void enterpriseProfileAndRetry() {
   memset(profile.login.identity, 'x', sizeof(profile.login.identity));
   CHECK(!profile.valid());
   CHECK(!hostname("radius.example.test.", 20));
+
+  // SSID rules: 1 to 32 printable bytes, NUL-terminated.
+  CHECK(ssidText("x", 2) && ssidText("Example Corp WiFi", kSsidCapacity));
+  CHECK(!ssidText("", kSsidCapacity));
+  char longSsid[kSsidCapacity + 1];
+  memset(longSsid, 'a', 33); longSsid[33] = 0;
+  CHECK(!ssidText(longSsid, sizeof(longSsid)));
+  CHECK(!ssidText("bad\tname", kSsidCapacity));
+
+  // A v1 record (no SSID field) upgrades to version 2 with the only SSID v1
+  // firmware joined; other fields stay byte-identical.
+  Profile v1;
+  v1.version = 1;
+  strcpy(v1.login.identity, "identity@example.test");
+  strcpy(v1.login.username, "public-fixture");
+  strcpy(v1.login.password, "fixture-only");
+  Profile stored;
+  memcpy(&stored, &v1, kV1Bytes);
+  CHECK(stored.version == 1 && !stored.valid());
+  CHECK(stored.upgradeV1() && stored.version == 2 && !strcmp(stored.ssid, kV1Ssid));
+  CHECK(!strcmp(stored.login.username, "public-fixture"));
+  CHECK(!stored.upgradeV1());  // already version 2
+  CHECK(sizeof(Profile) == kV1Bytes + kSsidCapacity);
 
   Retry retry;
   CHECK(retry.due(0));

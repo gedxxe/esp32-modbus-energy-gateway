@@ -44,6 +44,7 @@ struct View {
   TlsDiagnostics tls;
   EnterpriseStatus enterprise;
   uint8_t enterpriseUsernameLength = 0;
+  char enterpriseSsid[33]{};  // not secret; shown by wifi-enterprise-status
   bool enterpriseConfigured = false, radiusCaConfigured = false, websiteCaConfigured = false;
 };
 
@@ -81,7 +82,8 @@ bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate);
 bool setClock(uint64_t unixSeconds);
 // UTC only after SNTP or wifi-time set it; 0 while the clock holds the build-time floor.
 uint32_t trustedUtc();
-bool requestEnterpriseLearn();
+// Empty SSID: use the saved enterprise profile's SSID.
+bool requestEnterpriseLearn(const char *ssid);
 void refresh();
 bool view(View &out);
 void nodeView(uint32_t generation, const ClientState &client, NodeView &out);

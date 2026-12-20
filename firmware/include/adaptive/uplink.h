@@ -16,7 +16,8 @@ class Uplink {
   bool tick(uint64_t now, bool clockReady, bool (*heapReady)());
   const EnterpriseStatus &status() const { return status_; }
   // Learn the RADIUS chain with a throwaway identity (see eap_capture.h).
-  void requestLearn() { learnRequested_ = true; }
+  // An empty SSID uses the saved enterprise profile's SSID.
+  void requestLearn(const char *ssid);
 
  private:
   enum class Phase { Fallback, Prepare, Connecting, Online, Cleanup, Learning };
@@ -45,6 +46,7 @@ class Uplink {
   bool replace_ = false, configured_ = false, profileMemoryError_ = false;
   bool pskChanged_ = false, heapActive_ = false, learnRequested_ = false;
   bool leafPin_ = false;   // stored PEM is the server leaf, not a CA
+  char ssid_[enterprise::kSsidCapacity]{}, learnSsid_[enterprise::kSsidCapacity]{};
   uint8_t pin_[32]{};
 };
 }  // namespace gw::adaptive::website

@@ -9,11 +9,9 @@
 namespace gw::adaptive::eap {
 constexpr size_t kMaxCerts = 4, kMaxDer = 2048;
 
-// SHA-1 thumbprint of the root the managed Windows profile pins for the Midea
-// SSID. Public data; the learned chain is trusted only when a certificate in
-// it carries this exact thumbprint.
-constexpr uint8_t kRadiusRootSha1[20] = {0x1a, 0x35, 0xbc, 0xa7, 0x90, 0x7c, 0x6e, 0x42, 0x89, 0xbc,
-                                         0x8b, 0x77, 0x7c, 0x62, 0x29, 0xb9, 0x25, 0x88, 0xdd, 0xc5};
+// Learn mode trusts nothing by itself: the operator compares the printed
+// SHA-1/SHA-256 with a fingerprint from an already-trusted client (for
+// example the Windows Wi-Fi profile) before provisioning the PEM.
 
 struct CertInfo {
   char subject[112]{}, issuer[112]{};
@@ -25,8 +23,7 @@ struct Capture {
   CertInfo certs[kMaxCerts];
   uint8_t count = 0;
   bool truncated = false;
-  int8_t pinned = -1;   // index whose SHA-1 equals kRadiusRootSha1
-  int8_t derIndex = -1; // which certificate der[] holds (pinned, else top of chain)
+  int8_t derIndex = -1; // which certificate der[] holds: the top of the chain
   uint16_t derLength = 0;
   uint8_t der[kMaxDer]{};
 };

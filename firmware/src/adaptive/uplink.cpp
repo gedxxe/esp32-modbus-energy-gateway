@@ -123,6 +123,16 @@ bool Uplink::start() {
   return true;
 }
 
+void Uplink::requestLearn(const char *ssid) {
+  const char *chosen = ssid && ssid[0] ? ssid : ssid_;
+  if (!enterprise::ssidText(chosen, enterprise::kSsidCapacity)) {
+    Serial.println("[EAP-LEARN] refused: give an SSID (wifi-enterprise-learn <ssid>) or save a profile first");
+    return;
+  }
+  memcpy(learnSsid_, chosen, sizeof(learnSsid_));
+  learnRequested_ = true;
+}
+
 void Uplink::setEnterprise(std::unique_ptr<enterprise::Profile> profile) {
   pending_ = std::move(profile);
   replace_ = true;
@@ -146,7 +156,7 @@ bool Uplink::connectEnterprise() {
   const auto *username = reinterpret_cast<const unsigned char *>(p.username);
   const auto *password = reinterpret_cast<const unsigned char *>(p.password);
   const auto *ca = reinterpret_cast<const unsigned char *>(radiusCa_.get());
-  const bool common = stationConfig(enterprise::kSsid, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
+  const bool common = stationConfig(ssid_, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
       esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP) == ESP_OK &&
       // In IDF 5.5 this setter fills the phase-2 setting shared by PEAP and TTLS.
       esp_eap_client_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2) == ESP_OK &&
@@ -175,7 +185,7 @@ bool Uplink::connectLearn() {
   snprintf(secret, sizeof(secret), "%08lx%08lx", static_cast<unsigned long>(esp_random()),
            static_cast<unsigned long>(esp_random()));
   const auto *name = reinterpret_cast<const unsigned char *>(user);
-  const bool ok = stationConfig(enterprise::kSsid, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
+  const bool ok = stationConfig(learnSsid_, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
       esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP) == ESP_OK &&
       esp_eap_client_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2) == ESP_OK &&
       esp_eap_client_set_identity(name, strlen(user)) == ESP_OK &&
@@ -203,11 +213,7 @@ void Uplink::reportLearn(unsigned reason) {
     printHex(cert.sha256, sizeof(cert.sha256));
     Serial.println();
   }
-  if (capture->pinned >= 0) {
-    Serial.printf("[EAP-LEARN] pin=MATCH index=%d (Windows-pinned root)\n", int(capture->pinned));
-  } else {
-    Serial.println("[EAP-LEARN] pin=NO_MATCH (root not in the presented chain or different server)");
-  }
+  Serial.println("[EAP-LEARN] compare these fingerprints with a trusted client before using the PEM");
   if (capture->derIndex >= 0) {
     Serial.printf("[EAP-LEARN] pem index=%d\n", int(capture->derIndex));
     printPem(capture->der, capture->derLength);
@@ -282,9 +288,14 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     if (phase_ == Phase::Connecting || phase_ == Phase::Online) phase_ = Phase::Cleanup;
     if (phase_ == Phase::Cleanup && !cleanup(now)) return false;
     phase_ = Phase::Fallback;
-    const bool sameLogin = login_ && pending_ && login_->sameAccount(pending_->login);
+    // The failure count follows one account on one SSID: re-saving the same
+    // login cannot clear it, a different network or login starts fresh.
+    const bool sameLogin = login_ && pending_ && login_->sameAccount(pending_->login) &&
+                           !strcmp(ssid_, pending_->ssid);
     login_.reset();
     radiusCa_.reset();
+    memset(ssid_, 0, sizeof(ssid_));
+    if (pending_) memcpy(ssid_, pending_->ssid, sizeof(ssid_));
     configured_ = bool(pending_);
     profileMemoryError_ = false;
     if (pending_ && pending_->ca[0]) {
@@ -383,6 +394,12 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
       return false;
     }
     if (hasIp()) {
+      // Fail closed: with a pinned server certificate the link counts only
+      // after the handshake hook has actually matched the pin.
+      if (leafPin_ && verdict != eap::PinState::Ok) {
+        failed(now, 0, "CERT_PIN_NOT_CHECKED", false);
+        return false;
+      }
       if (phase_ == Phase::Connecting) {
         phase_ = Phase::Online;
         finishHeap();

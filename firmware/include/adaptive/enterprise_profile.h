@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "core/bytes.h"
+#include <cstddef>
 #include <initializer_list>
 
 namespace gw::adaptive::enterprise {
-constexpr char kSsid[] = "Midea";
-constexpr size_t kPemCapacity = 4097;
+constexpr size_t kPemCapacity = 4097, kSsidCapacity = 33;
+// Version 1 profiles (LoraExperimental v0.2.x) stored no SSID; that firmware
+// joined only the "Midea" SSID, so an upgraded v1 record keeps that name.
+constexpr char kV1Ssid[] = "Midea";
+
+inline bool ssidText(const char *ssid, size_t capacity) {
+  const void *end = memchr(ssid, 0, capacity);
+  if (!end || !ssid[0]) return false;
+  const size_t length = static_cast<const char *>(end) - ssid;
+  if (length > 32) return false;
+  for (size_t i = 0; i < length; ++i) {
+    const auto ch = static_cast<unsigned char>(ssid[i]);
+    if (ch < 0x20 || ch == 0x7f) return false;
+  }
+  return true;
+}
 
 inline bool hostname(const char *name, size_t length) {
   if (!length || length > 253) return false;
@@ -55,12 +70,24 @@ struct Login {
 };
 
 struct Profile {
-  uint8_t version = 1;
+  uint8_t version = 2;
   Login login;
   char ca[kPemCapacity]{};
+  char ssid[kSsidCapacity]{};  // appended in version 2; v1 records end before it
 
-  bool valid() const { return version == 1 && login.valid() && (!ca[0] || pemText(ca, sizeof(ca))); }
+  bool valid() const {
+    return version == 2 && login.valid() && ssidText(ssid, sizeof(ssid)) && (!ca[0] || pemText(ca, sizeof(ca)));
+  }
+  // Converts a record read with kV1Bytes into version 2.
+  bool upgradeV1() {
+    if (version != 1) return false;
+    memcpy(ssid, kV1Ssid, sizeof(kV1Ssid));
+    version = 2;
+    return valid();
+  }
 };
+constexpr size_t kV1Bytes = offsetof(Profile, ssid);
+static_assert(kV1Bytes == 1 + 4 * 129 + 254 + kPemCapacity, "v1 enterprise record layout");
 
 class Retry {
  public:

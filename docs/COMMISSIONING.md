@@ -72,14 +72,16 @@ Restore the normal gateway application after the check.
 
 ### Adaptive Gateway uplink
 
-The FRESHNESS and ROTATION images use `Midea` WPA2-Enterprise with PEAP and
+The FRESHNESS and ROTATION images join a WPA2-Enterprise SSID with PEAP and
 MSCHAPv2 when an enterprise profile, a trusted RADIUS CA, and a valid clock are
-available. The existing **Website → Factory Wi-Fi** settings supply the PSK
+available. The SSID is part of the profile; nothing in the firmware assumes a
+network name. Profiles saved by v0.2.x had no SSID field and are read as
+`Midea`, the only SSID that firmware joined. The existing **Website → Factory Wi-Fi** settings supply the PSK
 fallback. The gateway keeps its local access point up during either uplink.
 
 Use a USB serial terminal at 115200 baud with local echo and logging disabled.
-Enter `wifi-enterprise` and wait for each prompt before entering the identity,
-optional anonymous identity, username, password, and optional RADIUS server
+Enter `wifi-enterprise` and wait for each prompt before entering the SSID
+(1 to 32 bytes, 2.4 GHz only), the identity, optional anonymous identity, username, password, and optional RADIUS server
 domain. Paste the RADIUS CA PEM and finish with a line containing only `.`.
 Press Enter at the initial PEM prompt to save the profile pending a CA. Enter
 `Ctrl+C` to cancel. Firmware echoes `*` for input characters. The PEM limit is
@@ -90,15 +92,20 @@ connection state, and the last failure reason and count. `wifi-enterprise-clear`
 queues removal of the enterprise profile.
 
 The RADIUS server may send only its own certificate, without the issuing CA.
-Run `wifi-enterprise-learn` to read that chain. The gateway uses a random
+Run `wifi-enterprise-learn <ssid>` to read that chain, or
+`wifi-enterprise-learn` alone for the SSID of the saved profile. The gateway uses a random
 throwaway identity and stops the handshake as soon as the certificate arrives,
 so no username or password is sent. It prints the subject, issuer, SHA-1,
 SHA-256 and PEM. Compare the SHA-1 with the fingerprint pinned by an
 already-trusted client of the same SSID, for example the Windows Wi-Fi
 profile, before you use it. Paste that PEM at the CA prompt. A certificate
-that is not a CA is pinned by its SHA-256. The TLS handshake must present
-exactly that leaf, inside its validity dates, before the inner MSCHAPv2
-starts. A CA certificate keeps the normal chain and domain checks.
+that is not a CA is pinned by its SHA-256. Every handshake, including
+re-authentication, must present exactly that leaf inside its validity dates
+before the inner MSCHAPv2 starts, and the link only counts as connected after
+the pin matched (`CERT_PIN_NOT_CHECKED` otherwise). A mismatch logs
+`CERT_PIN_MISMATCH`, sends no credentials and does not count toward the
+authentication limit. With a CA certificate, also enter the server domain:
+without it, any certificate from that CA is accepted. A CA certificate keeps the normal chain and domain checks.
 `wifi-enterprise-status` shows `CA_validation=ON` in both cases.
 
 Until SNTP or `wifi-time` provides a trusted time, the system clock is raised
