@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#if defined(GATEWAY_STACK_ADAPTIVE)
+#include "adaptive/uplink.h"
+#include <Arduino.h>
+#include <esp_eap_client.h>
+#include <esp_event.h>
+#include <esp_heap_caps.h>
+#include <esp_netif.h>
+#include <esp_random.h>
+#include <esp_wifi.h>
+#include <esp_wifi_default.h>
+#include <algorithm>
+
+namespace gw::adaptive::website {
+namespace {
+constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+constexpr uint64_t kConnectSeconds = 40;
+
+void logHeap(const char *stage, long minimum) {
+  Serial.printf("[EAP] heap %s free=%u min=%ld largest=%u\n", stage,
+                unsigned(heap_caps_get_free_size(kHeapCaps)), minimum,
+                unsigned(heap_caps_get_largest_free_block(kHeapCaps)));
+}
+
+const char *reasonName(unsigned reason) {
+  switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND: return "NO_AP_FOUND";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: return "NO_AP_FOUND_COMPATIBLE_SECURITY";
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "NO_AP_FOUND_AUTH_THRESHOLD";
+    case WIFI_REASON_AUTH_FAIL: return "AUTH_FAIL";
+    case WIFI_REASON_802_1X_AUTH_FAILED: return "802_1X_AUTH_FAILED";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "HANDSHAKE_TIMEOUT";
+    case WIFI_REASON_ASSOC_FAIL: return "ASSOC_FAIL";
+    default: return "DISCONNECTED";
+  }
+}
+
+esp_err_t stationConfig(const char *ssid, const char *psk, wifi_auth_mode_t mode) {
+  wifi_config_t config{};
+  memcpy(config.sta.ssid, ssid, strlen(ssid));
+  if (psk) memcpy(config.sta.password, psk, strlen(psk));
+  config.sta.threshold.rssi = -127;
+  config.sta.threshold.authmode = mode;
+  config.sta.pmf_cfg.capable = true;
+  const auto result = esp_wifi_set_config(WIFI_IF_STA, &config);
+  wipe(config.sta.password, sizeof(config.sta.password));
+  return result;
+}
+}  // namespace
+
+bool Uplink::start() {
+  // Arduino's STA event handler retries its first failure even with
+  // auto-reconnect disabled. Use IDF's netif and own all connection attempts.
+  esp_netif_config_t config = ESP_NETIF_DEFAULT_WIFI_STA();
+  auto *station = esp_netif_new(&config);
+  if (!station) return false;
+  const auto onDisconnect = [](void *context, esp_event_base_t, int32_t, void *data) {
+    const auto &event = *static_cast<const wifi_event_sta_disconnected_t *>(data);
+    auto &uplink = *static_cast<Uplink *>(context);
+    if (event.reason != WIFI_REASON_ASSOC_LEAVE)
+      uplink.disconnectReason_.store(event.reason ? unsigned(event.reason) : unsigned(WIFI_REASON_UNSPECIFIED));
+  };
+  const bool attached = esp_netif_attach_wifi_station(station) == ESP_OK;
+  const bool handler = attached && esp_wifi_set_default_wifi_sta_handlers() == ESP_OK &&
+      esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, onDisconnect, this) == ESP_OK;
+  if (!handler || esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+    if (handler) esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, onDisconnect);
+    if (attached) esp_netif_destroy_default_wifi(station);
+    else esp_netif_destroy(station);
+    return false;
+  }
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  station_ = station;
+  return true;
+}
+
+void Uplink::setEnterprise(std::unique_ptr<enterprise::Profile> profile) {
+  pending_ = std::move(profile);
+  replace_ = true;
+}
+
+void Uplink::setPsk(const WifiSettings &profile) {
+  psk_ = profile;
+  pskChanged_ = true;
+  pskDelay_ = 0;
+  pskAt_ = 0;
+}
+
+bool Uplink::hasIp() const {
+  auto *station = static_cast<esp_netif_t *>(station_);
+  esp_netif_ip_info_t info{};
+  return esp_netif_is_netif_up(station) && esp_netif_get_ip_info(station, &info) == ESP_OK && info.ip.addr;
+}
+
+bool Uplink::connectEnterprise() {
+  auto &p = *enterprise_;
+  const auto *identity = reinterpret_cast<const unsigned char *>(p.anonymous[0] ? p.anonymous : p.identity);
+  const auto *username = reinterpret_cast<const unsigned char *>(p.username);
+  const auto *password = reinterpret_cast<const unsigned char *>(p.password);
+  const auto *ca = reinterpret_cast<const unsigned char *>(p.ca);
+  return stationConfig(enterprise::kSsid, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
+      esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP) == ESP_OK &&
+      // In IDF 5.5 this setter fills the phase-2 setting shared by PEAP and TTLS.
+      esp_eap_client_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2) == ESP_OK &&
+      esp_eap_client_set_identity(identity, strlen(reinterpret_cast<const char *>(identity))) == ESP_OK &&
+      esp_eap_client_set_username(username, strlen(p.username)) == ESP_OK &&
+      esp_eap_client_set_password(password, strlen(p.password)) == ESP_OK &&
+      esp_eap_client_set_ca_cert(ca, strlen(p.ca) + 1) == ESP_OK &&
+      (!p.domain[0] || esp_eap_client_set_domain_name(p.domain) == ESP_OK) &&
+      esp_eap_client_set_disable_time_check(false) == ESP_OK &&
+      esp_wifi_sta_enterprise_enable() == ESP_OK && esp_wifi_connect() == ESP_OK;
+}
+
+void Uplink::finishHeap() {
+  if (!heapActive_) return;
+  const auto minimum = heap_.finish();
+  logHeap("during", minimum == kHeapUnmeasured ? -1L : long(minimum));
+  heapActive_ = false;
+}
+
+bool Uplink::cleanup(uint64_t now) {
+  if (now < cleanupAt_) return false;
+  esp_wifi_disconnect();
+  const auto error = esp_wifi_sta_enterprise_disable();
+  if (error != ESP_OK) {
+    status_.state = "cleanup_failed";
+    Serial.printf("[EAP] teardown failed: %s\n", esp_err_to_name(error));
+    cleanupAt_ = now + enterprise::Retry::kFirstDelay;
+    return false;
+  }
+  // The disable API also clears the SDK options and deinitializes PEAP.
+  esp_eap_client_clear_identity();
+  esp_eap_client_clear_username();
+  esp_eap_client_clear_password();
+  esp_eap_client_clear_ca_cert();
+  finishHeap();
+  logHeap("after", heap_caps_get_minimum_free_size(kHeapCaps));
+  disconnectReason_.store(0);
+  cleanupAt_ = 0;
+  phase_ = Phase::Fallback;
+  pskAt_ = 0;
+  return true;
+}
+
+void Uplink::failed(uint64_t now, unsigned reason, const char *label, bool auth) {
+  const auto wait = retry_.fail(now, auth, esp_random());
+  status_.reason = reason;
+  status_.reasonLabel = label;
+  status_.authFailures = retry_.authFailures();
+  Serial.printf("[EAP] %s reason=%u auth_failures=%u retry_s=%lu locked=%u\n", label, reason,
+                unsigned(status_.authFailures), static_cast<unsigned long>(wait), unsigned(retry_.locked()));
+  finishHeap();
+  phase_ = Phase::Cleanup;
+}
+
+bool Uplink::fallback(uint64_t now, unsigned reason) {
+  if (pskChanged_) {
+    esp_wifi_disconnect();
+    pskChanged_ = false;
+    return false;
+  }
+  if (!psk_.ssid[0]) return false;
+  const bool up = !reason && hasIp();
+  if (up) pskDelay_ = 0;
+  else if (now >= pskAt_) {
+    if (stationConfig(psk_.ssid, psk_.password, psk_.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN) == ESP_OK)
+      esp_wifi_connect();
+    pskDelay_ = pskDelay_ ? std::min<uint32_t>(300, pskDelay_ * 2) : 15;
+    pskAt_ = now + pskDelay_;
+  }
+  return up;
+}
+
+bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
+  if (!station_) { status_.state = "station_unavailable"; return false; }
+  if (replace_) {
+    if (phase_ == Phase::Connecting || phase_ == Phase::Online) phase_ = Phase::Cleanup;
+    if (phase_ == Phase::Cleanup && !cleanup(now)) return false;
+    phase_ = Phase::Fallback;
+    const bool sameLogin = enterprise_ && pending_ && !strcmp(enterprise_->identity, pending_->identity) &&
+        !strcmp(enterprise_->anonymous, pending_->anonymous) && !strcmp(enterprise_->username, pending_->username) &&
+        !strcmp(enterprise_->password, pending_->password);
+    enterprise_ = std::move(pending_);
+    replace_ = false;
+    if (!sameLogin) retry_.reset();
+    status_ = {};
+    status_.authFailures = retry_.authFailures();
+  }
+  // Finish teardown before allowing fallback or starting another TLS operation.
+  if (phase_ == Phase::Cleanup) { cleanup(now); return false; }
+  const auto reason = disconnectReason_.exchange(0);
+  if (phase_ == Phase::Connecting || phase_ == Phase::Online) {
+    if (reason) {
+      failed(now, reason, reasonName(reason), reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_802_1X_AUTH_FAILED);
+      return false;
+    }
+    if (hasIp()) {
+      if (phase_ == Phase::Connecting) {
+        phase_ = Phase::Online;
+        finishHeap();
+        logHeap("associated", heap_caps_get_minimum_free_size(kHeapCaps));
+        Serial.println("[EAP] connected with CA validation ON");
+        retry_.reset();
+        status_ = {};
+      }
+      status_.state = "connected";
+      return true;
+    }
+    if (phase_ == Phase::Online) {
+      phase_ = Phase::Connecting;
+      deadline_ = now + kConnectSeconds;
+    }
+    if (now >= deadline_) failed(now, 0, "CONNECT_TIMEOUT", false);
+    status_.state = "connecting";
+    return false;
+  }
+  if (!enterprise_ || !enterprise_->ready(clockReady) || !retry_.due(now)) {
+    phase_ = Phase::Fallback;
+    status_.state = !enterprise_ ? "unset" : !enterprise_->ca[0] ? "needs_ca" :
+                    !clockReady ? "needs_time" : retry_.locked() ? "locked" : "backoff";
+    return fallback(now, reason);
+  }
+  if (phase_ != Phase::Prepare) {
+    esp_wifi_disconnect();
+    phase_ = Phase::Prepare;
+    status_.state = "preparing";
+    return false;
+  }
+  if (!heapReady()) {
+    failed(now, 0, "LOW_HEAP", false);
+    return false;
+  }
+  logHeap("before", heap_caps_get_minimum_free_size(kHeapCaps));
+  heap_.start();
+  heapActive_ = true;
+  if (!connectEnterprise()) {
+    failed(now, 0, "EAP_SETUP_FAILED", false);
+    return false;
+  }
+  status_.state = "connecting";
+  deadline_ = now + kConnectSeconds;
+  phase_ = Phase::Connecting;
+  return false;
+}
+}  // namespace gw::adaptive::website
+#endif

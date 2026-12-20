@@ -17,6 +17,7 @@
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "adaptive/website.h"
+#include "adaptive/uplink_serial.h"
 #include "board/reference.h"
 #endif
 namespace gw {
@@ -541,10 +542,8 @@ esp_err_t archiveRecord(httpd_req_t *req) {
 void startWeb() {
 #if defined(GATEWAY_STACK_ADAPTIVE)
   WiFi.persistent(false);  // Verified station settings are owned by the storage task.
-  WiFi.mode(WIFI_AP_STA);
-#else
-  WiFi.mode(WIFI_AP);
 #endif
+  WiFi.mode(WIFI_AP);
   WiFi.setSleep(false);
   uint8_t entropy[4];
   esp_fill_random(entropy, sizeof(entropy));
@@ -660,8 +659,15 @@ void startWeb() {
 void serviceWeb() {
   // Long enough for a website credentials file on one line.
   static SerialLine<512> input;
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  adaptive::website::expireUplinkSerial();
+#endif
   while (Serial.available()) {
-    const auto result = input.push(char(Serial.read()));
+    const char byte = char(Serial.read());
+#if defined(GATEWAY_STACK_ADAPTIVE)
+    if (adaptive::website::uplinkSerialByte(byte)) continue;
+#endif
+    const auto result = input.push(byte);
     if (result == SerialLineResult::Rejected) {
       Serial.println("OUTPUT: command rejected: line too long or contains a NUL byte");
       continue;
@@ -673,6 +679,8 @@ void serviceWeb() {
 #if defined(GATEWAY_STACK_ADAPTIVE)
                        " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
                        " | website-quarantine | website-attach <node> <device_id> | website-discard <node>"
+                       " | wifi-enterprise | wifi-enterprise-status | wifi-enterprise-clear | wifi-time <unix-seconds>"
+                       " | website-ca | website-ca-clear"
 #endif
                        ". Other settings use the authorized local dashboard.");
       else if (!strcmp(line, "status")) {
@@ -689,7 +697,7 @@ void serviceWeb() {
 #endif
       }
 #if defined(GATEWAY_STACK_ADAPTIVE)
-      else if (!strncmp(line, "website-", 8))
+      else if (!adaptive::website::uplinkSerialCommand(line, byte) && !strncmp(line, "website-", 8))
         adaptiveSerialWebsite(line);
 #endif
       input.clear();

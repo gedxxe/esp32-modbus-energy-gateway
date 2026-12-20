@@ -658,6 +658,13 @@ void adaptiveSerialStatus() {
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
   adaptive::website::View site;
   adaptive::website::view(site);
+  const auto httpTask = xTaskGetHandle("httpd");
+  Serial.printf("OUTPUT: uptime_s=%lu boots=%lu largest=%lu station=%d clock=%d website=%s "
+                "radio_stack_min=%u storage_stack_min=%u website_stack_min=%u http_stack_min=%u loop_stack_min=%u\n",
+                static_cast<unsigned long>(millis() / 1000), static_cast<unsigned long>(s.bootCount),
+                static_cast<unsigned long>(s.largestInternal), int(site.staConnected), int(site.clockReady), site.state,
+                unsigned(s.radioStackMin), unsigned(s.storage.stackMin), unsigned(site.stackMin),
+                httpTask ? unsigned(uxTaskGetStackHighWaterMark(httpTask)) : 0, unsigned(uxTaskGetStackHighWaterMark(nullptr)));
   const auto measured = [](uint32_t bytes) {
     return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
   };
