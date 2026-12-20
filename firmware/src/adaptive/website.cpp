@@ -2,6 +2,7 @@
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
 #include "adaptive/tls_budget.h"
+#include "adaptive/uplink.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 
@@ -16,6 +17,7 @@
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_tls_errors.h>
+#include <esp_sntp.h>
 #include <esp_timer.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/ecp.h>
@@ -30,6 +32,7 @@
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <sys/time.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "core/bytes.h"
@@ -39,8 +42,8 @@ namespace gw::adaptive::website {
 namespace {
 constexpr char kNamespace[] = "gw_website", kPartition[] = "gw_nvs";
 constexpr char kCredentials[] = "credentials", kWifi[] = "wifi", kCache[] = "bindings";
+constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
-constexpr size_t kRequestMax = 16 * 1024;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 // 12 KiB is left for the other tasks. Bench (v0.2.2, Heltec V3.4, AP+STA):
@@ -48,12 +51,50 @@ constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr TlsHeapBudget kTlsBudget{
     tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 12 * 1024};
 constexpr size_t kHeapReserve = kTlsBudget.reserve;
-constexpr size_t kHttpSetupReserve = 4096;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
 uint64_t seconds() { return uint64_t(esp_timer_get_time()) / 1000000; }
+
+// The PEAP certificate check needs a wall clock before SNTP can run (SNTP
+// needs the network that PEAP opens). The system clock is raised to this build
+// time floor for the supplicant only; utc() stays 0 until SNTP or wifi-time
+// set a trusted time, so no record or website exchange uses the floor.
+constexpr int buildMonth(const char *d) {
+  return d[0] == 'J' ? (d[1] == 'a' ? 1 : d[2] == 'n' ? 6 : 7) : d[0] == 'F' ? 2 : d[0] == 'M' ? (d[2] == 'r' ? 3 : 5) :
+         d[0] == 'A' ? (d[1] == 'p' ? 4 : 8) : d[0] == 'S' ? 9 : d[0] == 'O' ? 10 : d[0] == 'N' ? 11 : 12;
+}
+constexpr int64_t civilDays(int y, int m, int d) {  // days since 1970-01-01
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const int yoe = y - era * 400;
+  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return int64_t(era) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+constexpr int digit(char c) { return c == ' ' ? 0 : c - '0'; }
+static_assert(civilDays(1970, 1, 1) == 0 && civilDays(2000, 3, 1) == 11017 && civilDays(2026, 12, 20) == 20807,
+              "civil day count");
+static_assert(buildMonth("Jan") == 1 && buildMonth("Jun") == 6 && buildMonth("Jul") == 7 &&
+                  buildMonth("Mar") == 3 && buildMonth("May") == 5 && buildMonth("Apr") == 4 &&
+                  buildMonth("Aug") == 8 && buildMonth("Dec") == 12,
+              "build month");
+// __DATE__ is "Mmm dd yyyy" in build-machine local time; a day of margin
+// keeps the floor earlier than the real UTC time.
+constexpr time_t kBuildFloor = time_t(
+    (civilDays(digit(__DATE__[7]) * 1000 + digit(__DATE__[8]) * 100 + digit(__DATE__[9]) * 10 + digit(__DATE__[10]),
+               buildMonth(__DATE__), digit(__DATE__[4]) * 10 + digit(__DATE__[5])) - 1) * 86400);
+static_assert(kBuildFloor > kSaneUtc, "build time floor");
+std::atomic<bool> clockTrusted{false};
+std::atomic<bool> learnRequest{false};
+
+void applyClockFloor() {
+  if (time(nullptr) >= kBuildFloor) return;
+  timeval floor{kBuildFloor, 0};
+  settimeofday(&floor, nullptr);
+}
+
 uint32_t utc() {
+  if (!clockTrusted.load()) return 0;
   const auto now = time(nullptr);
   return now >= kSaneUtc && uint64_t(now) <= UINT32_MAX ? uint32_t(now) : 0;
 }
@@ -154,9 +195,11 @@ struct Forward {
   const char *state = nullptr;
 };
 struct SettingsUpdate {
-  bool isWifi = false;
+  enum class Kind { Credentials, Psk, Enterprise, WebsiteCa } kind = Kind::Credentials;
   Credentials credentials;
   WifiSettings wifi;
+  std::unique_ptr<enterprise::Profile> enterprise;
+  std::unique_ptr<char[]> websiteCa;
   ~SettingsUpdate() { gw::wipe(&credentials, sizeof(credentials)); gw::wipe(&wifi, sizeof(wifi)); }
 };
 
@@ -175,6 +218,10 @@ View published;
 Backoff tlsRetry;  // Website task only. Shared by every HTTPS operation.
 Credentials credentials;
 WifiSettings wifi;
+std::unique_ptr<enterprise::Profile> nextEnterprise;
+std::unique_ptr<char[]> nextWebsiteCa, websiteCa;  // website task owns the active CA.
+bool nextWebsiteCaInvalid = false;
+uint32_t enterpriseRevision = 0, websiteCaRevision = 0;
 uint32_t activeScope = 0;
 uint32_t configRevision = 0, wifiRevision = 0, revision = 1, completedSyncRevision = 0;
 std::unique_ptr<SettingsUpdate> settingsUpdate;
@@ -377,15 +424,34 @@ bool candidateLocked(unsigned index, Card &out) {
   }
   return false;
 }
-bool writeVerified(const char *key, const void *value, size_t size, bool secret = false) {
+bool writeVerified(const char *key, const void *value, size_t size, bool secret = false,
+                   bool *changed = nullptr) {
   if (!nvsReady) return false;
   auto back = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[size]);
   if (!back) return false;
   Preferences prefs;
-  const bool ok = prefs.begin(kNamespace, false, kPartition) && prefs.putBytes(key, value, size) == size &&
-      prefs.getBytes(key, back.get(), size) == size && !memcmp(value, back.get(), size);
+  if (!prefs.begin(kNamespace, false, kPartition)) return false;
+  const bool same = changed && prefs.getBytesLength(key) == size && prefs.getBytes(key, back.get(), size) == size &&
+      !memcmp(value, back.get(), size);
+  const bool ok = same || (prefs.putBytes(key, value, size) == size &&
+      prefs.getBytes(key, back.get(), size) == size && !memcmp(value, back.get(), size));
   if (secret) gw::wipe(back.get(), size);
+  if (changed) *changed = ok && !same;
   return ok;
+}
+
+bool removeSetting(const char *key, bool &changed) {
+  Preferences prefs;
+  if (!nvsReady || !prefs.begin(kNamespace, false, kPartition)) return false;
+  if (!prefs.isKey(key)) { changed = false; return true; }
+  changed = prefs.remove(key) && !prefs.isKey(key);
+  return changed;
+}
+
+void publishEnterprise(const enterprise::Profile *profile) {
+  published.enterpriseConfigured = profile != nullptr;
+  published.radiusCaConfigured = profile && profile->ca[0];
+  published.enterpriseUsernameLength = profile ? strlen(profile->login.username) : 0;
 }
 bool loadDiagnostics() {
   if (diagnosticsLoaded) return true;
@@ -550,7 +616,10 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   options.method = HTTP_METHOD_POST;
   options.timeout_ms = kIoTimeoutMs;
   options.disable_auto_redirect = true;
-  options.crt_bundle_attach = esp_crt_bundle_attach;
+  if (websiteCa) {
+    options.cert_pem = websiteCa.get();
+    options.cert_len = strlen(websiteCa.get()) + 1;
+  } else options.crt_bundle_attach = esp_crt_bundle_attach;
   // esp_http_client streams requests and parses response headers across reads.
   // The endpoint's Host header is bounded by Credentials::endpoint.
   options.buffer_size = 512;
@@ -682,9 +751,8 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer &overflow) {
-  auto &base = scratch.transfer;
-  body = base;
+bool makeSync(const GatewayStatus &gateway, size_t &length) {
+  auto &body = scratch.transfer;
   {
     View diagnostics;
     view(diagnostics);
@@ -705,17 +773,16 @@ bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer 
     info["lost_records"] = diagnostics.lostRecords;
     info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
     length = measureJson(doc);
-    if (doc.overflowed() || length + 16 > sizeof(base) ||
-        serializeJson(doc, base, sizeof(base)) != length) return false;
+    if (doc.overflowed() || length + 16 > sizeof(body) ||
+        serializeJson(doc, body, sizeof(body)) != length) return false;
   }
   constexpr char nodes[] = ",\"nodes\":[";
   memcpy(body + --length, nodes, sizeof(nodes) - 1);
   length += sizeof(nodes) - 1;
-  size_t capacity = sizeof(base);
-
   const uint64_t now = uint64_t(esp_timer_get_time());
   bool comma = false;
-  // Restart at the first unsent node only when this poll has a limited heap budget.
+  // The website merges node metrics by ID. Continue with the first unsent
+  // node when a roster spans multiple polls, reusing the same TLS scratch.
   static uint16_t start = 0;
   for (uint16_t i = 0; i < gateway.population; ++i) {
     const uint16_t pos = (start + i) % gateway.population;
@@ -742,20 +809,7 @@ bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer 
         comma ? "," : "", unsigned(c.id), (unsigned long)std::min<uint64_t>(age, UINT32_MAX),
         std::round(c.rssi * 4) / 4, std::round(c.snr * 4) / 4, unsigned(c.statusFlags), fingerprint, counts);
     if (n <= 0 || size_t(n) >= sizeof(row)) return false;
-    const size_t needed = length + size_t(n) + 2;
-    if (needed > capacity && body == base) {
-      const size_t free = heap_caps_get_free_size(kHeapCaps);
-      const size_t fixed = kTlsBudget.minimumFree() + kHttpSetupReserve;
-      const size_t limit = free > fixed ? std::min(kSyncRequestMax, free - fixed) : 0;
-      if (limit >= needed && overflow.reserve(limit)) {
-        if (kTlsBudget.admits(tlsHeap())) {
-          body = reinterpret_cast<char *>(overflow.data.get());
-          capacity = overflow.capacity;
-          memcpy(body, base, length);
-        } else overflow = {};
-      }
-    }
-    if (needed > capacity) { start = pos; break; }
+    if (length + size_t(n) + 2 > sizeof(body)) { start = pos; break; }
     memcpy(body + length, row, size_t(n));
     length += size_t(n);
     comma = true;
@@ -772,17 +826,12 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   Http http;
   int64_t declared = 0;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
-  int code;
-  {
-    Buffer overflow;
-    char *body;
-    size_t length;
-    if (!makeSync(gateway, body, length, overflow)) {
-      setState("sync_error", false, "sync_request_capacity");
-      return false;
-    }
-    code = openPost(http, config, body, length, deadline, declared, headers);
+  size_t length;
+  if (!makeSync(gateway, length)) {
+    setState("sync_error", false, "sync_request_capacity");
+    return false;
   }
+  const int code = openPost(http, config, scratch.transfer, length, deadline, declared, headers);
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
@@ -1070,43 +1119,44 @@ bool bind(const Credentials &config, BindingJob &job) {
     return false;
   }
   if (!job.file || job.error) { setState("online", true, job.error ? job.error : "bind_file_unavailable"); return false; }
-  String body;
-  bool built;
+  auto &body = scratch.transfer;
+  size_t length;
   {
-    GuardedJson allocator;
+    GuardedJson allocator(reinterpret_cast<char *>(scratch.io), sizeof(scratch.io));
     JsonDocument doc(&allocator);
     doc["action"] = "bind";
     doc["lora_node_id"] = job.node;
     doc["device_id"] = static_cast<const char *>(job.intent.device);
     doc["lora_credential"] = static_cast<const char *>(job.file->csv);
-    const size_t length = measureJson(doc);
-    built = !doc.overflowed() && length <= kRequestMax && body.reserve(length) && serializeJson(doc, body) == length;
+    length = measureJson(doc);
+    if (doc.overflowed() || length >= sizeof(body) || serializeJson(doc, body, sizeof(body)) != length)
+      length = 0;
     const auto encodedFile = doc["lora_credential"].as<JsonString>();
     if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
   }
-  if (!built) {
-    if (body.length()) gw::wipe(body.begin(), body.length());
+  if (!length) {
+    gw::wipe(body, sizeof(body));
     setState("online", true, "bind_request_capacity");
     return false;
   }
-  const int code = post(config, body.c_str(), body.length());
-  gw::wipe(body.begin(), body.length());
+  const int code = post(config, body, length);
+  gw::wipe(body, length);
   if (code == 201) return true;
   httpError("bind", code);
   return false;
 }
 
 void task(void *) {
-  // Use the existing task stack for its settings snapshot.
   Credentials remote;
-  WifiSettings sta;
-  uint32_t configSeen = 0, wifiSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
+  static Uplink uplink;
+  if (!uplink.start()) Serial.println("[Website] station initialization failed");
+  sntp_set_time_sync_notification_cb([](timeval *) { clockTrusted.store(true); });
+  uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
-  uint64_t nextSync = 0, retryWifi = 0, nextBindAt = 0;
+  uint64_t nextSync = 0, nextBindAt = 0;
   Backoff syncRetry, durableRetry;
-  uint32_t wifiDelay = 0;
-  bool wasConnected = false;
+  bool wasConnected = false, invalidCa = false;
   bool liveTurn = false;
   static GatewayStatus gateway;
   for (;;) {
@@ -1114,7 +1164,6 @@ void task(void *) {
     uint32_t currentRevision, syncRevision;
     bool running, pending, problem;
     BindingJob job;
-    bool stationChanged = false;
     {
       Lock lock;
       if (configSeen != configRevision) {
@@ -1122,8 +1171,18 @@ void task(void *) {
         nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
       }
       if (wifiSeen != wifiRevision) {
-        wifiSeen = wifiRevision; sta = wifi; stationChanged = true;
-        retryWifi = 0; wifiDelay = 0;
+        wifiSeen = wifiRevision;
+        uplink.setPsk(wifi);
+      }
+      if (enterpriseSeen != enterpriseRevision) {
+        enterpriseSeen = enterpriseRevision;
+        uplink.setEnterprise(std::move(nextEnterprise));
+      }
+      if (caSeen != websiteCaRevision) {
+        caSeen = websiteCaRevision;
+        websiteCa = std::move(nextWebsiteCa);
+        invalidCa = nextWebsiteCaInvalid;
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
       }
       currentRevision = revision;
       syncRevision = completedSyncRevision;
@@ -1132,20 +1191,16 @@ void task(void *) {
       problem = cacheFailed;
       if (bindingReply.node) { job = std::move(bindingReply); bindingReply = {}; }
     }
-    if (stationChanged) {
-      WiFi.setAutoReconnect(false);
-      WiFi.disconnect(false, false);
-      wasConnected = false;
-    }
-    const bool staUp = sta.ssid[0] && WiFi.status() == WL_CONNECTED && !stationChanged;
-    if (!staUp && sta.ssid[0] && seconds() >= retryWifi) {
-      WiFi.begin(sta.ssid, sta.password);
-      wifiDelay = std::max<uint32_t>(15, retrySeconds(wifiDelay));
-      retryWifi = seconds() + wifiDelay;
-    }
+    // A new PEAP exchange can only start before this task enters HTTPS and
+    // station readiness stays false until the handshake and DHCP complete.
+    if (learnRequest.exchange(false)) uplink.requestLearn();
+    applyClockFloor();
+    const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
+      HeapBlocks heap;
+      return ensureTlsHeap(heap);
+    });
     if (staUp && !wasConnected) {
       configTime(0, 0, "pool.ntp.org", "time.google.com");
-      wifiDelay = 0; retryWifi = seconds() + 2;
       nextSync = 0;
       syncRetry.reset();
       tlsRetry.reset();
@@ -1157,8 +1212,10 @@ void task(void *) {
       published.stackMin = uxTaskGetStackHighWaterMark(nullptr);
       published.staConnected = staUp;
       published.clockReady = timeSet;
+      published.enterprise = uplink.status();
     }
     if (!valid(remote)) { setState("unconfigured", false); continue; }
+    if (invalidCa) { setState("configuration_error", false, "website_ca_unreadable"); continue; }
     if (!staUp) { setState("waiting_wifi", false); continue; }
     if (!timeSet) { setState("waiting_sntp", false); continue; }
     if (!status(gateway) || !gateway.configured) { setState("waiting_network", false); continue; }
@@ -1279,8 +1336,39 @@ bool save(const Credentials &s) {
 bool save(const WifiSettings &s) {
   if (!valid(s)) return false;
   auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
-  if (update) { update->wifi = s; update->isWifi = true; }
+  if (update) { update->wifi = s; update->kind = SettingsUpdate::Kind::Psk; }
   return enqueueSettings(std::move(update));
+}
+bool saveEnterprise(std::unique_ptr<enterprise::Profile> profile) {
+  if (profile && !profile->valid()) return false;
+  auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
+  if (update) { update->kind = SettingsUpdate::Kind::Enterprise; update->enterprise = std::move(profile); }
+  return enqueueSettings(std::move(update));
+}
+bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate) {
+  if (certificate && !enterprise::pemText(certificate->pem, sizeof(certificate->pem))) return false;
+  auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
+  if (!update) return false;
+  update->kind = SettingsUpdate::Kind::WebsiteCa;
+  if (certificate) {
+    const size_t length = strlen(certificate->pem) + 1;
+    update->websiteCa.reset(new (std::nothrow) char[length]);
+    if (!update->websiteCa) return false;
+    memcpy(update->websiteCa.get(), certificate->pem, length);
+  }
+  return enqueueSettings(std::move(update));
+}
+bool setClock(uint64_t unixSeconds) {
+  if (unixSeconds < kSaneUtc || unixSeconds > UINT32_MAX || unixSeconds < utc()) return false;
+  timeval now{static_cast<time_t>(unixSeconds), 0};
+  if (settimeofday(&now, nullptr) != 0) return false;
+  clockTrusted.store(true);
+  return true;
+}
+uint32_t trustedUtc() { return utc(); }
+bool requestEnterpriseLearn() {
+  learnRequest.store(true);
+  return true;
 }
 void refresh() {
   if (mutex) { Lock lock; ++revision; }
@@ -1363,6 +1451,19 @@ void storageInit() {
       prefs.getBytes(kCredentials, &remote, sizeof(remote)) != sizeof(remote) || !valid(remote)) remote = {};
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
+  std::unique_ptr<enterprise::Profile> savedEnterprise;
+  if (prefs.getBytesLength(kEnterprise) == sizeof(enterprise::Profile)) {
+    savedEnterprise.reset(new (std::nothrow) enterprise::Profile);
+    if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), sizeof(*savedEnterprise)) !=
+                            sizeof(*savedEnterprise) || !savedEnterprise->valid())) savedEnterprise.reset();
+  }
+  std::unique_ptr<char[]> savedCa;
+  const size_t caLength = prefs.getBytesLength(kWebsiteCa);
+  if (caLength && caLength <= enterprise::kPemCapacity) {
+    savedCa.reset(new (std::nothrow) char[caLength]);
+    if (savedCa && (prefs.getBytes(kWebsiteCa, savedCa.get(), caLength) != caLength ||
+                    !enterprise::pemText(savedCa.get(), caLength))) savedCa.reset();
+  }
   // Runs once at boot on the storage owner task. A temporary heap block keeps
   // these 3 KB off both its 8 KB stack and the DRAM that website TLS needs.
   struct InitScratch { BindingIndex cached; IntentRef storedIntents[kLastNode + 1]; };
@@ -1394,6 +1495,12 @@ void storageInit() {
   }
   Lock lock;
   credentials = remote; wifi = sta;
+  publishEnterprise(savedEnterprise.get());
+  published.websiteCaConfigured = bool(savedCa);
+  nextEnterprise = std::move(savedEnterprise);
+  nextWebsiteCaInvalid = caLength && !savedCa;
+  nextWebsiteCa = std::move(savedCa);
+  ++enterpriseRevision; ++websiteCaRevision;
   activeScope = credentialScope(remote);
   ++configRevision; ++wifiRevision; ++revision;
   published.credentialsConfigured = valid(remote);
@@ -1661,18 +1768,42 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     }
   }
   if (update) {
-    const bool isWifi = update->isWifi;
-    const bool ok = isWifi ? writeVerified(kWifi, &update->wifi, sizeof(wifi), true) :
-                             writeVerified(kCredentials, &update->credentials, sizeof(credentials), true);
+    bool changed = false, ok = false;
+    using Kind = SettingsUpdate::Kind;
+    switch (update->kind) {
+      case Kind::Psk:
+        ok = writeVerified(kWifi, &update->wifi, sizeof(wifi), true, &changed);
+        break;
+      case Kind::Credentials:
+        ok = writeVerified(kCredentials, &update->credentials, sizeof(credentials), true, &changed);
+        break;
+      case Kind::Enterprise:
+        ok = update->enterprise ? writeVerified(kEnterprise, update->enterprise.get(), sizeof(enterprise::Profile), true, &changed) :
+                                 removeSetting(kEnterprise, changed);
+        break;
+      case Kind::WebsiteCa:
+        ok = update->websiteCa ? writeVerified(kWebsiteCa, update->websiteCa.get(), strlen(update->websiteCa.get()) + 1, false, &changed) :
+                                removeSetting(kWebsiteCa, changed);
+        break;
+    }
     Lock lock;
     published.settingsPending = false;
     strlcpy(published.settingsResult, ok ? "saved" : "settings_write_or_readback_failed",
             sizeof(published.settingsResult));
-    if (ok) {
-      if (isWifi) {
+    if (ok && changed) {
+      if (update->kind == Kind::Psk) {
         wifi = update->wifi;
         published.wifiConfigured = wifi.ssid[0];
         ++wifiRevision;
+      } else if (update->kind == Kind::Enterprise) {
+        publishEnterprise(update->enterprise.get());
+        nextEnterprise = std::move(update->enterprise);
+        ++enterpriseRevision;
+      } else if (update->kind == Kind::WebsiteCa) {
+        published.websiteCaConfigured = bool(update->websiteCa);
+        nextWebsiteCa = std::move(update->websiteCa);
+        nextWebsiteCaInvalid = false;
+        ++websiteCaRevision;
       } else {
         const uint32_t scope = credentialScope(update->credentials);
         if (activeScope != scope) {

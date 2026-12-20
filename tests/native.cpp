@@ -2,6 +2,7 @@
 #include "core/gateway.h"
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
+#include "../firmware/include/adaptive/enterprise_profile.h"
 #include "storage/sequences.h"
 #include "storage/archive.h"
 #include <map>
@@ -1031,6 +1032,50 @@ std::vector<uint8_t> unhex(const std::string &s) {
     v.push_back(uint8_t(std::stoul(s.substr(i, 2), nullptr, 16)));
   return v;
 }
+void enterpriseProfileAndRetry() {
+  using namespace gw::adaptive::enterprise;
+  Profile profile;
+  CHECK(!profile.valid());
+  strcpy(profile.login.identity, "identity@example.test");
+  strcpy(profile.login.username, "public-fixture");
+  strcpy(profile.login.password, "fixture-only");
+  CHECK(profile.valid());
+  CHECK(!ready(profile.ca[0], true));
+  strcpy(profile.ca, "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n");
+  CHECK(profile.valid());
+  CHECK(!ready(profile.ca[0], false) && ready(profile.ca[0], true));
+  strcpy(profile.login.domain, "radius.example.test");
+  CHECK(profile.valid());
+  Login update = profile.login;
+  strcpy(update.domain, "other.example.test");
+  strcpy(update.anonymous, "anonymous@example.test");
+  CHECK(profile.login.sameAccount(update));
+  strcpy(update.password, "new-fixture");
+  CHECK(!profile.login.sameAccount(update));
+  strcpy(profile.login.domain, "radius.-example.test");
+  CHECK(!profile.valid());
+  memset(profile.login.identity, 'x', sizeof(profile.login.identity));
+  CHECK(!profile.valid());
+  CHECK(!hostname("radius.example.test.", 20));
+
+  Retry retry;
+  CHECK(retry.due(0));
+  CHECK(retry.fail(0, false, 7) == 37);
+  CHECK(!retry.due(36) && retry.due(37));
+  CHECK(retry.authFailures() == 0);
+  CHECK(retry.fail(37, true, 0) == 60);
+  CHECK(retry.fail(97, false, 0) == 120);
+  CHECK(retry.authFailures() == 1);
+  CHECK(retry.fail(217, true, 0) == 240);
+  CHECK(retry.fail(457, true, 0) == 480);
+  CHECK(retry.locked() && !retry.due(3600));
+  retry.reset();
+  for (unsigned i = 0; i < 8; ++i) CHECK(retry.fail(0, false, UINT32_MAX) <= Retry::kMaxDelay);
+  CHECK(!retry.locked() && retry.authFailures() == 0);
+  const auto cappedMinimum = retry.fail(0, false, 0);
+  CHECK(cappedMinimum < retry.fail(0, false, 15));
+}
+
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1074,5 +1119,6 @@ int main(int argc, char **argv) {
   expiredQueuedPollNotRevived();
   fourNodePtmp();
   retainedLastValidReading();
+  enterpriseProfileAndRetry();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

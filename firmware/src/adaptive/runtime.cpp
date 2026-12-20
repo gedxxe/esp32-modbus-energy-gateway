@@ -707,8 +707,8 @@ const char *pairingJob(const PairingJob &job, PairingReply &reply) {
     if (const char *error = clientCsv(*bundle, pos, mbedtls_ctr_drbg_random, &random.ctx, reply.csv, reply.csvSize))
       return error;
     if (job.action == PairingAction::WEBSITE_FILE) return nullptr;
-    const time_t utc = time(nullptr);
-    table->downloaded(pos, utc >= 1704067200 && uint64_t(utc) <= UINT32_MAX ? uint32_t(utc) : 0,
+    const uint32_t utc = website::trustedUtc();
+    table->downloaded(pos, utc,
                       uint32_t(nowUs() / 1000000), bootCounter);
   }
   return job.action == PairingAction::DOWNLOAD ? saveAssignments(*table) : nullptr;

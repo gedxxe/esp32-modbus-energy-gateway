@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "adaptive/website_contract.h"
+#include "adaptive/enterprise_profile.h"
+#include <memory>
 
 namespace gw::adaptive {
 struct PairingReply;
@@ -12,6 +14,12 @@ struct Credentials {
 };
 struct WifiSettings {
   char ssid[33]{}, password[65]{};
+};
+struct WebsiteCa { char pem[enterprise::kPemCapacity]{}; };
+struct EnterpriseStatus {
+  const char *state = "unset", *reasonLabel = "none";
+  unsigned reason = 0;
+  uint8_t authFailures = 0;
 };
 constexpr uint32_t kHeapUnmeasured = UINT32_MAX;
 struct TlsDiagnostics {
@@ -34,6 +42,9 @@ struct View {
   char lastRejectedEvent[64]{}, lastRejectedCode[24]{};
   char state[24] = "starting", error[48]{}, settingsResult[48]{};
   TlsDiagnostics tls;
+  EnterpriseStatus enterprise;
+  uint8_t enterpriseUsernameLength = 0;
+  bool enterpriseConfigured = false, radiusCaConfigured = false, websiteCaConfigured = false;
 };
 
 // ESP-IDF's minimum-heap reset is global. Pairing and HTTPS share this guard.
@@ -65,6 +76,12 @@ bool valid(const Credentials &settings);
 bool valid(const WifiSettings &settings);
 bool save(const Credentials &settings);
 bool save(const WifiSettings &settings);
+bool saveEnterprise(std::unique_ptr<enterprise::Profile> settings);
+bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate);
+bool setClock(uint64_t unixSeconds);
+// UTC only after SNTP or wifi-time set it; 0 while the clock holds the build-time floor.
+uint32_t trustedUtc();
+bool requestEnterpriseLearn();
 void refresh();
 bool view(View &out);
 void nodeView(uint32_t generation, const ClientState &client, NodeView &out);

@@ -62,6 +62,70 @@ Bench power interruptions must test config save, sequence reservation and archiv
 
 ## Diagnostics inputs and support output
 
+For the 2.4 GHz `Midea` coverage check, build `heltec_v3_wifi_scan` and upload the
+application to the identified gateway port. Open serial at 115200 baud and reset
+the board. The diagnostic performs three passive scans and prints each matching
+BSSID, channel, RSSI, numeric ESP-IDF authentication and pairwise cipher modes,
+and the PMF capability and requirement advertised in the beacon. `pmf=unknown`
+means the diagnostic could not read the flags. The diagnostic does not associate.
+Restore the normal gateway application after the check.
+
+### Adaptive Gateway uplink
+
+The FRESHNESS and ROTATION images use `Midea` WPA2-Enterprise with PEAP and
+MSCHAPv2 when an enterprise profile, a trusted RADIUS CA, and a valid clock are
+available. The existing **Website → Factory Wi-Fi** settings supply the PSK
+fallback. The gateway keeps its local access point up during either uplink.
+
+Use a USB serial terminal at 115200 baud with local echo and logging disabled.
+Enter `wifi-enterprise` and wait for each prompt before entering the identity,
+optional anonymous identity, username, password, and optional RADIUS server
+domain. Paste the RADIUS CA PEM and finish with a line containing only `.`.
+Press Enter at the initial PEM prompt to save the profile pending a CA. Enter
+`Ctrl+C` to cancel. Firmware echoes `*` for input characters. The PEM limit is
+4,096 bytes, and each identity, username and password can use up to 128 bytes. Run
+`wifi-enterprise-status` to confirm that storage readback reported `saved`. This
+status shows whether the profile and CA are set, the username length, the
+connection state, and the last failure reason and count. `wifi-enterprise-clear`
+queues removal of the enterprise profile.
+
+The RADIUS server may send only its own certificate, without the issuing CA.
+Run `wifi-enterprise-learn` to read that chain. The gateway uses a random
+throwaway identity and stops the handshake as soon as the certificate arrives,
+so no username or password is sent. It prints the subject, issuer, SHA-1,
+SHA-256 and PEM. Compare the SHA-1 with the fingerprint pinned by an
+already-trusted client of the same SSID, for example the Windows Wi-Fi
+profile, before you use it. Paste that PEM at the CA prompt. A certificate
+that is not a CA is pinned by its SHA-256. The TLS handshake must present
+exactly that leaf, inside its validity dates, before the inner MSCHAPv2
+starts. A CA certificate keeps the normal chain and domain checks.
+`wifi-enterprise-status` shows `CA_validation=ON` in both cases.
+
+Until SNTP or `wifi-time` provides a trusted time, the system clock is raised
+to one day before the build date. Only the supplicant's certificate date
+check uses this floor. Records, website exchanges and pairing downloads wait
+for SNTP, which runs once PEAP is up, or for `wifi-time <unix-seconds>`.
+No profile field or certificate is forwarded to the website. Stored station
+credentials are protected by the same on-device access assumptions as existing
+gateway provisioning data.
+
+The gateway retries failed PEAP connections after a jittered exponential delay,
+starting at 30 seconds and capped at 15 minutes. `AUTH_FAIL` and
+`802_1X_AUTH_FAILED` count toward the three-failure limit. AP, association and
+handshake timeouts have separate reason codes. After three authentication
+failures the gateway keeps using the PSK fallback until reboot or a change of
+enterprise login. Stop a bench session at the limit before attempting new
+credentials. The gateway logs heap samples for the PEAP exchange and exposes the
+HTTPS minimum and task stack high-water marks through `status`.
+
+Use the existing website credential file to configure the HTTPS endpoint. For a
+private HTTPS server, enter `website-ca`, paste its CA PEM, and finish with a
+line containing only `.`. The HTTPS stack continues to verify the endpoint
+hostname. `website-ca-clear` restores the built-in public CA bundle. The RADIUS
+and HTTPS trust settings are independent.
+
+### Runtime status
+
 **Serial Monitor INPUT + Enter**:
 
 ```text
