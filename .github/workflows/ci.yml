@@ -125,6 +125,8 @@ jobs:
           path: |
             ~/.platformio/packages/framework-arduinoespressif32-libs
             ~/.platformio/packages/framework-espidf
+            ~/.platformio/midea-hybrid/*/sdkconfig.defaults
+            ~/.platformio/midea-hybrid/*/sdkconfig.sdk
             firmware/sdkconfig.defaults
           key: adaptive-hybrid-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/platformio.ini', 'firmware/sdkconfig.adaptive.ini') }}
       - name: Pin the pioarduino core used by the hybrid SDK child build

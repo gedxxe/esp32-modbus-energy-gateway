@@ -679,7 +679,7 @@ void serviceWeb() {
 #if defined(GATEWAY_STACK_ADAPTIVE)
                        " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
                        " | website-quarantine | website-attach <node> <device_id> | website-discard <node>"
-                       " | wifi-enterprise | wifi-enterprise-status | wifi-enterprise-clear | wifi-time <unix-seconds>"
+                       " | wifi-enterprise | wifi-enterprise-status | wifi-enterprise-clear | wifi-enterprise-learn | wifi-time <unix-seconds>"
                        " | website-ca | website-ca-clear"
 #endif
                        ". Other settings use the authorized local dashboard.");

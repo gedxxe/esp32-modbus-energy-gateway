@@ -15,10 +15,14 @@ class Uplink {
   void setPsk(const WifiSettings &profile);
   bool tick(uint64_t now, bool clockReady, bool (*heapReady)());
   const EnterpriseStatus &status() const { return status_; }
+  // Learn the RADIUS chain with a throwaway identity (see eap_capture.h).
+  void requestLearn() { learnRequested_ = true; }
 
  private:
-  enum class Phase { Fallback, Prepare, Connecting, Online, Cleanup };
+  enum class Phase { Fallback, Prepare, Connecting, Online, Cleanup, Learning };
   bool connectEnterprise();
+  bool connectLearn();
+  void reportLearn(unsigned reason);
   bool cleanup(uint64_t now);
   void failed(uint64_t now, unsigned reason, const char *label, bool auth);
   bool fallback(uint64_t now, unsigned reason);
@@ -39,6 +43,8 @@ class Uplink {
   uint32_t pskDelay_ = 0;
   size_t lowestFree_ = 0, smallestBlock_ = 0;
   bool replace_ = false, configured_ = false, profileMemoryError_ = false;
-  bool pskChanged_ = false, heapActive_ = false;
+  bool pskChanged_ = false, heapActive_ = false, learnRequested_ = false;
+  bool leafPin_ = false;   // stored PEM is the server leaf, not a CA
+  uint8_t pin_[32]{};
 };
 }  // namespace gw::adaptive::website

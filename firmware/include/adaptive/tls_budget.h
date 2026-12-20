@@ -22,10 +22,13 @@ inline constexpr std::size_t kOutContentBytes = CONFIG_MBEDTLS_SSL_OUT_CONTENT_L
 inline constexpr std::size_t kRecordOverheadBytes = 384;
 inline constexpr std::size_t kInBufferBytes = kInContentBytes + kRecordOverheadBytes;
 inline constexpr std::size_t kOutBufferBytes = kOutContentBytes + kRecordOverheadBytes;
-// The v0.2.1 bench needed about 66 KB for a TLS session with two 16.7 KB
-// record buffers. Allow 32 KiB for the remaining handshake, X.509 and
-// session allocations. The certificate chain can change this estimate.
-inline constexpr std::size_t kHandshakeBytes = 32 * 1024;
+// With a 16 KiB IN and 4 KiB OUT record (dynamic buffers), the Client bench
+// (LoraExperimental v0.3.0, same SDK fragment and website chain) peaked at
+// about 37 KB per HTTPS session. 24 KiB for the handshake, X.509 and session
+// allocations keeps a margin above that. The former 32 KiB figure came from
+// two 16.7 KB records and never admitted a session after 802.1X joined, when
+// the supplicant keeps about 10 KB of EAP state.
+inline constexpr std::size_t kHandshakeBytes = 24 * 1024;
 }  // namespace gw::adaptive::tls
 #endif
 #endif

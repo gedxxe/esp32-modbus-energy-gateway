@@ -79,6 +79,9 @@ bool save(const WifiSettings &settings);
 bool saveEnterprise(std::unique_ptr<enterprise::Profile> settings);
 bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate);
 bool setClock(uint64_t unixSeconds);
+// UTC only after SNTP or wifi-time set it; 0 while the clock holds the build-time floor.
+uint32_t trustedUtc();
+bool requestEnterpriseLearn();
 void refresh();
 bool view(View &out);
 void nodeView(uint32_t generation, const ClientState &client, NodeView &out);

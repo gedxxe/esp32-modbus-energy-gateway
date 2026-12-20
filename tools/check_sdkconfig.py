@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Compare the Adaptive image's linked SDK configuration with its prebuilt baseline."""
+"""Build or reuse the verified Client/Gateway SDK and check what the image links."""
 
 import argparse
 import configparser
 import hashlib
 from io import StringIO
+import json
 from pathlib import Path
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 TARGETS = ("heltec_v3_adaptive", "heltec_v3_adaptive_rotation", "heltec_v3_adaptive_stress")
@@ -21,12 +23,65 @@ TLS = {
     "CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN": "4096",
 }
 SYMMETRIC = "CONFIG_MBEDTLS_SSL_MAX_CONTENT_LEN"
-FIXED = {
-    "CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE": "y",
-    "CONFIG_MBEDTLS_DYNAMIC_BUFFER": "n",
+SHARED = {
+    **TLS,
+    "CONFIG_ARDUINO_EVENT_RUNNING_CORE": "0",
+    "CONFIG_ARDUINO_EVENT_RUN_CORE0": "y",
+    "CONFIG_ARDUINO_EVENT_RUN_CORE1": "n",
+    "CONFIG_ARDUINO_RUNNING_CORE": "0",
+    "CONFIG_ARDUINO_RUN_CORE0": "y",
+    "CONFIG_ARDUINO_RUN_CORE1": "n",
+    "CONFIG_ESP32S3_SPIRAM_SUPPORT": "n",
+    "CONFIG_ESP32_WIFI_AMPDU_RX_ENABLED": "n",
+    "CONFIG_ESP32_WIFI_AMPDU_TX_ENABLED": "n",
+    "CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM": "12",
+    "CONFIG_ESPTOOLPY_FLASHSIZE": '"8MB"',
+    "CONFIG_ESPTOOLPY_FLASHSIZE_16MB": "n",
+    "CONFIG_ESPTOOLPY_FLASHSIZE_8MB": "y",
+    "CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS": "y",
+    "CONFIG_ESP_SLEEP_POWER_DOWN_FLASH": "n",
+    "CONFIG_ESP_SYSTEM_PD_FLASH": "n",
+    "CONFIG_ESP_WIFI_AMPDU_RX_ENABLED": "n",
+    "CONFIG_ESP_WIFI_AMPDU_TX_ENABLED": "n",
+    "CONFIG_ESP_WIFI_DISABLE_KEY_USAGE_CHECK": "n",
+    "CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": "12",
+    "CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT": "y",
+    "CONFIG_ESP_WIFI_MBEDTLS_TLS_CLIENT": "y",
+    "CONFIG_LWIP_TCP_SND_BUF_DEFAULT": "2872",
+    "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE": "y",
+    "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL": "y",
+    "CONFIG_MBEDTLS_DYNAMIC_BUFFER": "y",
     "CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA": "n",
     "CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT": "n",
+    "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC": "n",
+    "CONFIG_MBEDTLS_HAVE_TIME_DATE": "y",
+    "CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC": "y",
+    "CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE": "y",
+    "CONFIG_MBEDTLS_SSL_PROTO_DTLS": "n",
+    "CONFIG_SPIRAM": "n",
+    "CONFIG_TCP_SND_BUF_DEFAULT": "2872",
 }
+SHARED_REMOVALS = {
+    "CONFIG_BLE_MESH_ALLOC_FROM_PSRAM_FIRST", "CONFIG_BLE_MESH_MEM_ALLOC_MODE_EXTERNAL",
+    "CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL", "CONFIG_DEFAULT_PSRAM_CLK_IO", "CONFIG_DEFAULT_PSRAM_CS_IO",
+    "CONFIG_ESP32_WIFI_RX_BA_WIN", "CONFIG_ESP32_WIFI_TX_BA_WIN", "CONFIG_ESP_COREDUMP_USE_STACK_SIZE",
+    "CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND", "CONFIG_ESP_WIFI_RX_BA_WIN", "CONFIG_ESP_WIFI_TX_BA_WIN",
+    "CONFIG_FATFS_ALLOC_PREFER_EXTRAM", "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM",
+    "CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM", "CONFIG_MBEDTLS_SSL_DTLS_CONNECTION_ID", "CONFIG_MBEDTLS_SSL_DTLS_SRTP",
+    "CONFIG_MDNS_MEMORY_ALLOC_SPIRAM", "CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM", "CONFIG_NIMBLE_MEM_ALLOC_MODE_EXTERNAL",
+    "CONFIG_NVS_ALLOCATE_CACHE_IN_SPIRAM", "CONFIG_PM_SLP_SPIRAM_HALFSLEEP_ENABLED",
+    "CONFIG_PM_SLP_SPIRAM_HALFSLEEP_EXIT_WAIT_DELAY", "CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND",
+}
+PROVENANCE_FILES = (
+    "sdkconfig", "esp32s3/qio_qspi/include/sdkconfig.h", "esp32s3/lib/libmbedx509.a",
+    "esp32s3/lib/libwpa_supplicant.a",
+)
+TLS_WRAPS = (
+    "mbedtls_ssl_write_client_hello", "mbedtls_ssl_handshake_client_step", "mbedtls_ssl_tls13_handshake_client_step",
+    "mbedtls_ssl_handshake_server_step", "mbedtls_ssl_tls13_handshake_server_step", "mbedtls_ssl_read",
+    "mbedtls_ssl_write", "mbedtls_ssl_session_reset", "mbedtls_ssl_free", "mbedtls_ssl_setup",
+    "mbedtls_ssl_send_alert_message", "mbedtls_ssl_close_notify",
+)
 
 # The hybrid dummy project omits these optional Arduino lib-builder components.
 # A value change to a key appearing in both files is forbidden even in these menus.
@@ -69,7 +124,7 @@ def bootstrap_ini(options, partition_name):
     # Reproduce the board options that pioarduino incorporates into sdkconfig
     # and its fingerprint, without pulling application source into the IDF pass.
     config = configparser.ConfigParser(interpolation=None)
-    selected = ("platform", "platform_packages", "board", "framework", "custom_sdkconfig", "build_unflags")
+    selected = ("platform", "platform_packages", "board", "framework", "custom_sdkconfig", "custom_component_add", "build_unflags")
     values = {}
     for key, value in options.items():
         if key in selected or key.startswith("board_"):
@@ -81,9 +136,37 @@ def bootstrap_ini(options, partition_name):
     return output.getvalue()
 
 
-def prepare_hybrid_for_spaced_path(env):
+def provenance(package):
+    return {name: hashlib.sha256((package / name).read_bytes()).hexdigest() for name in PROVENANCE_FILES}
+
+
+def client_seed(core, active, options, sdk):
+    if active is None:
+        return None
+    for stamp in sorted((core / "midea-sdk-cache").glob("*/firmware/verified-sdk.json")):
+        try:
+            expected = {name.replace("\\", "/"): digest for name, digest in json.loads(stamp.read_text(encoding="utf-8")).items()}
+            if expected != active:
+                continue
+            seed = configparser.ConfigParser(interpolation=None)
+            seed.read(stamp.parent / "platformio.ini", encoding="utf-8")
+            config = seed["env:heltec_v3"]
+            keys = ("platform", "board", "custom_sdkconfig", "custom_component_add", "board_build.memory_type",
+                    "board_build.arduino.memory_type", "board_build.psram_type")
+            if any(config.get(key, "").strip() != str(options.get(key, "")).strip() for key in keys):
+                continue
+            defaults = stamp.parent / "sdkconfig.defaults"
+            generated = stamp.parent / "sdkconfig.heltec_v3"
+            if defaults.is_file() and generated.read_bytes() == sdk.read_bytes():
+                return defaults, generated
+        except (OSError, ValueError, AttributeError, configparser.Error, KeyError):
+            continue
+    return None
+
+
+def prepare_shared_sdk(env):
     project = Path(env.subst("$PROJECT_DIR")).resolve()
-    if not any(char.isspace() for char in str(project)) or env.IsIntegrationDump() or env.IsCleanTarget():
+    if env.IsIntegrationDump() or env.IsCleanTarget():
         return
 
     # pioarduino 55.03.311 rejects spaces in IDF build paths and resolves
@@ -93,6 +176,38 @@ def prepare_hybrid_for_spaced_path(env):
     platform = env.PioPlatform()
     package = Path(platform.get_package_dir("framework-arduinoespressif32-libs")).resolve()
     options = env.GetProjectConfig().items(env=env["PIOENV"], as_dict=True)
+    for key in ("custom_sdkconfig", "custom_component_add"):
+        options[key] = env.GetProjectOption(key, "")
+    sdk = package / env.BoardConfig().get("build.mcu") / "sdkconfig"
+    core = Path(env.subst("$PROJECT_CORE_DIR"))
+    try:
+        active = provenance(package)
+    except FileNotFoundError:
+        active = None
+    shared = client_seed(core, active, options, sdk)
+    if shared:
+        print("Using the verified Energy Station Client SDK seed", flush=True)
+        defaults, generated = shared
+    else:
+        defaults, generated = prepare_gateway_seed(env, project, package, options, sdk)
+        active = provenance(package)
+
+    failures, _, _ = audit(parse_config(sdk.with_name("sdkconfig.orig").read_text(encoding="utf-8")),
+                           parse_config(sdk.read_text(encoding="utf-8")))
+    if failures:
+        raise ValueError("unexpected shared SDK configuration:\n  " + "\n  ".join(failures))
+    for source, name in ((defaults, "sdkconfig.defaults"), (generated, f"sdkconfig.{env['PIOENV']}")):
+        target = project / name
+        if not target.is_file() or target.read_bytes() != source.read_bytes():
+            shutil.copyfile(source, target)
+
+    env.Append(LINKFLAGS=["-Wl,--wrap=" + name for name in TLS_WRAPS])
+    build = Path(env.subst("$BUILD_DIR"))
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "sdk-provenance.json").write_text(json.dumps(active, indent=2) + "\n", encoding="utf-8")
+
+
+def prepare_gateway_seed(env, project, package, options, sdk):
     partition = project / options["board_build.partitions"]
     ini = bootstrap_ini(options, partition.name)
     fingerprint = hashlib.sha256(ini.encode("utf-8") + partition.read_bytes()).hexdigest()[:16]
@@ -101,7 +216,6 @@ def prepare_hybrid_for_spaced_path(env):
         raise ValueError("ESP-IDF needs a PlatformIO packages directory whose physical path has no spaces")
 
     defaults = staging / "sdkconfig.defaults"
-    sdk = package / env.BoardConfig().get("build.mcu") / "sdkconfig"
     generated = staging / "sdkconfig.sdk"
     if not (defaults.is_file() and generated.is_file() and (package / "sdkconfig").is_file()
             and sdk.read_bytes() == generated.read_bytes()):
@@ -120,10 +234,7 @@ def prepare_hybrid_for_spaced_path(env):
                        cwd=staging, env=child_env, check=True)
         if not defaults.is_file() or not generated.is_file() or sdk.read_bytes() != generated.read_bytes():
             raise ValueError("Hybrid SDK bootstrap did not install the generated libraries")
-    for source, name in ((defaults, "sdkconfig.defaults"), (generated, f"sdkconfig.{env['PIOENV']}")):
-        target = project / name
-        if not target.is_file() or target.read_bytes() != source.read_bytes():
-            shutil.copyfile(source, target)
+    return defaults, generated
 
 
 def parse_config(text):
@@ -150,19 +261,18 @@ def audit(prebuilt, effective):
     before, menus = prebuilt
     after, _ = effective
     failures = []
-    for key, value in TLS.items():
-        if after.get(key) != value:
+    for key, value in SHARED.items():
+        if after.get(key, "n") != value:
             failures.append(f"{key}: expected {value}, got {after.get(key, '<absent>')}")
     if SYMMETRIC in after:
         failures.append(f"{SYMMETRIC}: must be absent with asymmetric records")
-    for key, value in FIXED.items():
-        if after.get(key, "n") != value:
-            failures.append(f"{key}: expected {value}, got {after[key]}")
 
     removed, added = 0, 0
     for key in sorted(before.keys() | after.keys()):
         old, new = before.get(key), after.get(key)
-        if old == new or key in TLS or key == SYMMETRIC:
+        if old == new or key in SHARED or key == SYMMETRIC:
+            continue
+        if new is None and (key in SHARED_REMOVALS or key.startswith("CONFIG_SPIRAM_")):
             continue
         if not PROTECTED.match(key) or key in MATTER_WIFI:
             if new is None and (key in PREBUILT_ONLY or PREBUILT_ONLY_MENUS.intersection(menus[key])
@@ -207,16 +317,27 @@ def check(env):
 
     header = (sdk / "qio_qspi/include/sdkconfig.h").read_text(encoding="utf-8")
     defines = dict(re.findall(r"^#define (CONFIG_\w+) (.+)$", header, re.MULTILINE))
-    for key, value in (TLS | FIXED).items():
+    for key, value in SHARED.items():
         expected = {"y": "1", "n": None}.get(value, value)
-        if defines.get(key) != expected:
+        actual = defines.get(key)
+        # The compiled header expresses legacy aliases as CONFIG references.
+        if actual and actual.startswith("CONFIG_"):
+            actual = defines.get(actual)
+        if actual != expected:
             failures.append(f"compiled sdkconfig.h: {key} must be {expected or '<absent>'}")
     if SYMMETRIC in defines:
         failures.append(f"compiled sdkconfig.h: {SYMMETRIC} must be absent")
 
+    stamp = json.loads((link_map.parent / "sdk-provenance.json").read_text(encoding="utf-8"))
+    if stamp != provenance(sdk.parent):
+        failures.append("linked SDK differs from the four-file build provenance")
+    with link_map.open(encoding="utf-8", errors="replace") as entries:
+        if not any("__wrap_mbedtls_ssl_setup" in line for line in entries):
+            failures.append("dynamic TLS record wrappers are missing from the link map")
+
     if failures:
         raise ValueError("unexpected SDK configuration:\n  " + "\n  ".join(failures))
-    print(f"PASS: {env}: 16384-byte RX and 4096-byte TX, fixed buffers, "
+    print(f"PASS: {env}: shared SDK provenance, PEAP and 16384-byte RX / 4096-byte TX dynamic records, "
           f"{removed} prebuilt-only and {added} hybrid-only managed/build symbols")
 
 
@@ -241,7 +362,7 @@ CONFIG_CAMERA_TASK_STACK_SIZE=4096
         self.before = parse_config(self.baseline)
         self.after, _ = parse_config(self.baseline)
         self.after.pop(SYMMETRIC)
-        self.after.update(TLS)
+        self.after.update(SHARED)
         self.after.pop("CONFIG_CAMERA_TASK_STACK_SIZE")
         self.after["CONFIG_SR_NSN_NSNET3"] = "n"
 
@@ -272,15 +393,34 @@ CONFIG_CAMERA_TASK_STACK_SIZE=4096
         self.assertNotIn("extra_scripts", sdk)
         self.assertNotIn("build_src_flags", sdk)
 
+    def test_client_seed_matches_four_files_and_sdk_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Path(directory)
+            seed = core / "midea-sdk-cache" / "fixture" / "firmware"
+            seed.mkdir(parents=True)
+            options = {"board": "heltec_wifi_lora_32_V3", "custom_sdkconfig": "CONFIG_SPIRAM=n"}
+            (seed / "platformio.ini").write_text("[env:heltec_v3]\nboard = heltec_wifi_lora_32_V3\n"
+                                               "custom_sdkconfig = CONFIG_SPIRAM=n\n", encoding="utf-8")
+            defaults = seed / "sdkconfig.defaults"
+            defaults.touch()
+            generated = seed / "sdkconfig.heltec_v3"
+            generated.write_text("sdk\n", encoding="utf-8")
+            stamp = {name: "fixture" for name in PROVENANCE_FILES}
+            (seed / "verified-sdk.json").write_text(json.dumps({name.replace("/", "\\"): value
+                                                              for name, value in stamp.items()}), encoding="utf-8")
+            self.assertEqual(client_seed(core, stamp, options, generated), (defaults, generated))
+            self.assertIsNone(client_seed(core, {**stamp, PROVENANCE_FILES[3]: "stale"}, options, generated))
+            self.assertIsNone(client_seed(core, stamp, {**options, "custom_sdkconfig": "CONFIG_SPIRAM=y"}, generated))
+
     def test_missing_or_wrong_tls(self):
         self.after.pop("CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN")
         self.after["CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN"] = "16384"
-        self.after["CONFIG_MBEDTLS_DYNAMIC_BUFFER"] = "y"
+        self.after["CONFIG_MBEDTLS_DYNAMIC_BUFFER"] = "n"
         self.after[SYMMETRIC] = "16384"
-        self.assertEqual(len(self.inspect()[0]), 5)
+        self.assertEqual(len(self.inspect()[0]), 4)
 
     def test_protected_keys_and_unknown_changes(self):
-        for key in self.before[0].keys() - TLS.keys() - FIXED.keys() - {SYMMETRIC}:
+        for key in self.before[0].keys() - SHARED.keys() - {SYMMETRIC}:
             with self.subTest(key=key):
                 initial = self.after.copy()
                 self.after[key] = "unexpected"
@@ -306,6 +446,6 @@ def main():
 
 if "Import" in globals():
     Import("env")  # SCons build hook
-    prepare_hybrid_for_spaced_path(env)
+    prepare_shared_sdk(env)
 elif __name__ == "__main__":
     main()

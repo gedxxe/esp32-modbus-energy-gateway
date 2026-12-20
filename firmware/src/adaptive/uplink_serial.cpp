@@ -145,6 +145,10 @@ bool uplinkSerialCommand(const char *line, char terminator) {
     if (!provisioning.start(!strcmp(line, "website-ca"), terminator)) Serial.println("OUTPUT: insufficient memory");
   } else if (!strcmp(line, "wifi-enterprise-status")) {
     printEnterpriseStatus();
+  } else if (!strcmp(line, "wifi-enterprise-learn")) {
+    // Probe with a throwaway identity, print the presented chain; stores nothing.
+    requestEnterpriseLearn();
+    Serial.println("OUTPUT: learn queued; read the [EAP-LEARN] lines");
   } else if (!strcmp(line, "wifi-enterprise-clear") || !strcmp(line, "website-ca-clear")) {
     const bool queued = !strcmp(line, "wifi-enterprise-clear") ? saveEnterprise(nullptr) : saveWebsiteCa(nullptr);
     Serial.println(queued ? "OUTPUT: settings queued" : "OUTPUT: settings busy or unavailable");

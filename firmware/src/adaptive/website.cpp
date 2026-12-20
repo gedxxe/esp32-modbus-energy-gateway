@@ -17,6 +17,7 @@
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_tls_errors.h>
+#include <esp_sntp.h>
 #include <esp_timer.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/ecp.h>
@@ -54,7 +55,46 @@ constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
 uint64_t seconds() { return uint64_t(esp_timer_get_time()) / 1000000; }
+
+// The PEAP certificate check needs a wall clock before SNTP can run (SNTP
+// needs the network that PEAP opens). The system clock is raised to this build
+// time floor for the supplicant only; utc() stays 0 until SNTP or wifi-time
+// set a trusted time, so no record or website exchange uses the floor.
+constexpr int buildMonth(const char *d) {
+  return d[0] == 'J' ? (d[1] == 'a' ? 1 : d[2] == 'n' ? 6 : 7) : d[0] == 'F' ? 2 : d[0] == 'M' ? (d[2] == 'r' ? 3 : 5) :
+         d[0] == 'A' ? (d[1] == 'p' ? 4 : 8) : d[0] == 'S' ? 9 : d[0] == 'O' ? 10 : d[0] == 'N' ? 11 : 12;
+}
+constexpr int64_t civilDays(int y, int m, int d) {  // days since 1970-01-01
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const int yoe = y - era * 400;
+  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return int64_t(era) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+constexpr int digit(char c) { return c == ' ' ? 0 : c - '0'; }
+static_assert(civilDays(1970, 1, 1) == 0 && civilDays(2000, 3, 1) == 11017 && civilDays(2026, 12, 20) == 20807,
+              "civil day count");
+static_assert(buildMonth("Jan") == 1 && buildMonth("Jun") == 6 && buildMonth("Jul") == 7 &&
+                  buildMonth("Mar") == 3 && buildMonth("May") == 5 && buildMonth("Apr") == 4 &&
+                  buildMonth("Aug") == 8 && buildMonth("Dec") == 12,
+              "build month");
+// __DATE__ is "Mmm dd yyyy" in build-machine local time; a day of margin
+// keeps the floor earlier than the real UTC time.
+constexpr time_t kBuildFloor = time_t(
+    (civilDays(digit(__DATE__[7]) * 1000 + digit(__DATE__[8]) * 100 + digit(__DATE__[9]) * 10 + digit(__DATE__[10]),
+               buildMonth(__DATE__), digit(__DATE__[4]) * 10 + digit(__DATE__[5])) - 1) * 86400);
+static_assert(kBuildFloor > kSaneUtc, "build time floor");
+std::atomic<bool> clockTrusted{false};
+std::atomic<bool> learnRequest{false};
+
+void applyClockFloor() {
+  if (time(nullptr) >= kBuildFloor) return;
+  timeval floor{kBuildFloor, 0};
+  settimeofday(&floor, nullptr);
+}
+
 uint32_t utc() {
+  if (!clockTrusted.load()) return 0;
   const auto now = time(nullptr);
   return now >= kSaneUtc && uint64_t(now) <= UINT32_MAX ? uint32_t(now) : 0;
 }
@@ -1110,6 +1150,7 @@ void task(void *) {
   Credentials remote;
   static Uplink uplink;
   if (!uplink.start()) Serial.println("[Website] station initialization failed");
+  sntp_set_time_sync_notification_cb([](timeval *) { clockTrusted.store(true); });
   uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
@@ -1152,7 +1193,9 @@ void task(void *) {
     }
     // A new PEAP exchange can only start before this task enters HTTPS and
     // station readiness stays false until the handshake and DHCP complete.
-    const bool staUp = uplink.tick(seconds(), utc() != 0, [] {
+    if (learnRequest.exchange(false)) uplink.requestLearn();
+    applyClockFloor();
+    const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
       HeapBlocks heap;
       return ensureTlsHeap(heap);
     });
@@ -1318,7 +1361,14 @@ bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate) {
 bool setClock(uint64_t unixSeconds) {
   if (unixSeconds < kSaneUtc || unixSeconds > UINT32_MAX || unixSeconds < utc()) return false;
   timeval now{static_cast<time_t>(unixSeconds), 0};
-  return settimeofday(&now, nullptr) == 0;
+  if (settimeofday(&now, nullptr) != 0) return false;
+  clockTrusted.store(true);
+  return true;
+}
+uint32_t trustedUtc() { return utc(); }
+bool requestEnterpriseLearn() {
+  learnRequest.store(true);
+  return true;
 }
 void refresh() {
   if (mutex) { Lock lock; ++revision; }
