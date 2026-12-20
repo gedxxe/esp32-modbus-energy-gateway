@@ -62,6 +62,14 @@ Bench power interruptions must test config save, sequence reservation and archiv
 
 ## Diagnostics inputs and support output
 
+For the 2.4 GHz `Midea` coverage check, build `heltec_v3_wifi_scan` and upload the
+application to the identified gateway port. Open serial at 115200 baud and reset
+the board. The diagnostic performs three passive scans and prints each matching
+BSSID, channel, RSSI, numeric ESP-IDF authentication and pairwise cipher modes,
+and the PMF capability and requirement advertised in the beacon. `pmf=unknown`
+means the diagnostic could not read the flags. The diagnostic does not associate.
+Restore the normal gateway application after the check.
+
 **Serial Monitor INPUT + Enter**:
 
 ```text
