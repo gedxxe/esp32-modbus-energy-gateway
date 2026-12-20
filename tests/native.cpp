@@ -3,6 +3,7 @@
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
 #include "../firmware/include/adaptive/enterprise_profile.h"
+#include "adaptive/website_endpoint.h"
 #include "storage/sequences.h"
 #include "storage/archive.h"
 #include <map>
@@ -1101,6 +1102,35 @@ void enterpriseProfileAndRetry() {
   CHECK(cappedMinimum < retry.fail(0, false, 15));
 }
 
+void websiteEndpoint() {
+  using gw::adaptive::website::endpointAuthority;
+  using gw::adaptive::website::validEndpoint;
+  CHECK(validEndpoint("https://server.example/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:8443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:1/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:65535/api/iot-gateway"));
+  CHECK(validEndpoint("https://192.0.2.10:8443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:80/api/iot-gateway"));
+  size_t authorityLength;
+  const char *authority = endpointAuthority("https://server.example:80/api/iot-gateway", authorityLength);
+  CHECK(authority && std::string(authority, authorityLength) == "server.example:80");
+  CHECK(!validEndpoint("https://server.example:0/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:65536/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:123456/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:08443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:abc/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443:443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443"));
+  CHECK(!validEndpoint("https://server.example.:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example-:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example@server.example:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://[::1]:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443/api/iot-gateway?test=1"));
+  CHECK(!validEndpoint("https://server.example:8443/api/iot-gateway#test"));
+}
+
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1145,5 +1175,6 @@ int main(int argc, char **argv) {
   fourNodePtmp();
   retainedLastValidReading();
   enterpriseProfileAndRetry();
+  websiteEndpoint();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

@@ -3,6 +3,7 @@
 #include "adaptive/website.h"
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
+#include "adaptive/website_endpoint.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 
@@ -631,6 +632,16 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   options.user_data = &responseHeaders;
   http.handle = esp_http_client_init(&options);
   if (!http.handle) { tlsRetry.retry(seconds()); return 0; }
+  // ESP-IDF parses the TCP port separately from the TLS host. Preserve the
+  // explicit port in HTTP Host, including :80 which ESP-IDF omits by default.
+  size_t authorityLength;
+  const char *authority = endpointAuthority(config.endpoint, authorityLength);
+  if (authority && memchr(authority, ':', authorityLength)) {
+    char hostHeader[sizeof(config.endpoint)];
+    memcpy(hostHeader, authority, authorityLength);
+    hostHeader[authorityLength] = '\0';
+    if (esp_http_client_set_header(http.handle, "Host", hostHeader) != ESP_OK) return 0;
+  }
   char authorization[sizeof(config.bearer) + 7];
   snprintf(authorization, sizeof(authorization), "Bearer %s", config.bearer);
   const bool headers = esp_http_client_set_header(http.handle, "Authorization", authorization) == ESP_OK &&
@@ -1293,17 +1304,8 @@ uint32_t HeapLowWater::finish() {
 }
 
 bool valid(const Credentials &c) {
-  constexpr char prefix[] = "https://", path[] = "/api/iot-gateway";
   if (!memchr(c.endpoint, 0, sizeof(c.endpoint)) || !memchr(c.gateway, 0, sizeof(c.gateway)) ||
-      c.bearer[43] || !fort::iot::identifier(c.gateway) || strncmp(c.endpoint, prefix, sizeof(prefix) - 1)) return false;
-  const char *host = c.endpoint + sizeof(prefix) - 1;
-  const char *end = strchr(host, '/');
-  if (!end || end == host || strcmp(end, path) || end[-1] == '.' || end[-1] == '-') return false;
-  for (const char *p = host; p < end; ++p) {
-    const char ch = *p;
-    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) continue;
-    if (p == host || p[-1] == '.' || (ch != '.' && ch != '-')) return false;
-  }
+      c.bearer[43] || !fort::iot::identifier(c.gateway) || !validEndpoint(c.endpoint)) return false;
   for (size_t i = 0; i < 43; ++i) {
     const char ch = c.bearer[i];
     if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||

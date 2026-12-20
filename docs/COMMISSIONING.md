@@ -132,10 +132,13 @@ HTTPS minimum and task stack high-water marks through `status`.
 
 Upload the downloaded `gateway_credentials.json` under **Website**. The Gateway
 connects to the `endpoint` in that file. A compatible deployment serves the
-Gateway API at `/api/iot-gateway` on the default HTTPS port, for example
-`https://server.example/api/iot-gateway`. The current credential parser accepts
-a host without an explicit port. The Gateway verifies the server certificate
-against the endpoint host and uses its built-in public CA bundle by default.
+Gateway API at `/api/iot-gateway` over HTTPS. The endpoint can omit the port,
+as in `https://server.example/api/iot-gateway`, or specify a port from 1 to
+65535 without leading zeroes, as in `https://192.0.2.10:8443/api/iot-gateway`.
+An explicit port requires an Adaptive v0.3.0 image built with this change.
+The Gateway verifies the server certificate against the endpoint host and
+uses its built-in public CA bundle by default. For an IP address endpoint,
+the server certificate must identify that IP address.
 
 For HTTPS signed by a private CA, run `website-ca`, paste the long-lived private
 root CA in PEM format, and finish with a line containing only `.`. Leave the
