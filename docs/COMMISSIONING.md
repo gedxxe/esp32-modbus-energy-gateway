@@ -89,10 +89,22 @@ status shows whether the profile and CA are set, the username length, the
 connection state, and the last failure reason and count. `wifi-enterprise-clear`
 queues removal of the enterprise profile.
 
-On a cold boot, a configured PSK network can provide time via SNTP before the
-gateway switches to PEAP. With only enterprise available and an unset clock,
-`wifi-time <unix-seconds>` sets UTC from a trusted clock over USB. PEAP waits for
-both the trusted CA and a valid clock, and checks certificate validity dates.
+The RADIUS server may send only its own certificate, without the issuing CA.
+Run `wifi-enterprise-learn` to read that chain. The gateway uses a random
+throwaway identity and stops the handshake as soon as the certificate arrives,
+so no username or password is sent. It prints the subject, issuer, SHA-1,
+SHA-256 and PEM. Compare the SHA-1 with the fingerprint pinned by an
+already-trusted client of the same SSID, for example the Windows Wi-Fi
+profile, before you use it. Paste that PEM at the CA prompt. A certificate
+that is not a CA is pinned by its SHA-256. The TLS handshake must present
+exactly that leaf, inside its validity dates, before the inner MSCHAPv2
+starts. A CA certificate keeps the normal chain and domain checks.
+`wifi-enterprise-status` shows `CA_validation=ON` in both cases.
+
+Until SNTP or `wifi-time` provides a trusted time, the system clock is raised
+to one day before the build date. Only the supplicant's certificate date
+check uses this floor. Records, website exchanges and pairing downloads wait
+for SNTP, which runs once PEAP is up, or for `wifi-time <unix-seconds>`.
 No profile field or certificate is forwarded to the website. Stored station
 credentials are protected by the same on-device access assumptions as existing
 gateway provisioning data.
