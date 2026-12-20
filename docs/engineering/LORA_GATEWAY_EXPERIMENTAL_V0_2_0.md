@@ -5,11 +5,11 @@ The Adaptive FRESHNESS and ROTATION builds use wire v7, schedule 4 and the Clien
 ## Commissioning
 
 1. Configure the local AP password and dashboard access code under **Provisioning**. Create the LoRa network and reboot to activate it.
-2. Download `gateway_credentials.json` from the Gateway card on the website. Open the Gateway dashboard on its AP and install the file under **Website**. Enter factory Wi-Fi settings in the same tab. The Gateway applies settings after the storage task verifies NVS readback. Local HTTP uses the AP address. AP+STA shares one 2.4 GHz radio, so the AP channel may follow the factory network when the station associates.
+2. Download `gateway_credentials.json` from the Gateway card on the website. Open the Gateway dashboard on its AP and install the file under **Website**. Enter the WPA2-Personal SSID and passphrase in the same tab. On v0.3.0, use the `wifi-enterprise` serial command and its SSID prompt for WPA2-Enterprise PEAP/MSCHAPv2. The Gateway applies settings after the storage task verifies NVS readback. Local HTTP uses the AP address. AP+STA shares one 2.4 GHz radio, so the AP channel may follow the station network after association.
 3. After **Website** shows Online, select a candidate in **Provisioning ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ Add Client**. The Gateway saves the binding request before executing it over HTTPS and regenerates the same Client CSV from the provisioned AL08 network when needed. Download the CSV or obtain it from the website card after the binding appears there. For a locally paired Client, select **Bind website card** once the Gateway has synced. Pending intents survive a restart and are scoped to the Gateway's website identity and AL08 generation.
 4. Verify the card name, location, identity fingerprint, authenticated contact age and forwarding state in **Connected clients**. The OLED rotates through named cards and shows website state. For a dry run, see the [v0.1.0 bench procedure](LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12b-hardware-commissioning-stages-reference).
 
-Website credentials and factory Wi-Fi settings stay in NVS on the Gateway. The firmware uses the ESP-IDF root certificate bundle and waits for SNTP before opening TLS. The firmware API returns connection and save status without returning the credential file, bearer or factory Wi-Fi settings.
+The Gateway uses the compatible HTTPS Gateway API endpoint in the downloaded credential. The v0.2.0 baseline uses the ESP-IDF public CA bundle and waits for SNTP before opening TLS. The v0.3.0 Adaptive images also support a long-lived private HTTPS root installed via `website-ca`. The server continues to present its short-lived leaf certificate. Website credentials and station Wi-Fi settings stay in NVS on the Gateway. The firmware API returns connection and save status without exposing the saved settings. See [current uplink commissioning](../COMMISSIONING.md#adaptive-gateway-uplink).
 
 ## Delivery and recovery
 
@@ -29,8 +29,8 @@ When the dashboard is not reachable (for example a laptop whose security policy 
 
 | Command | Effect |
 | --- | --- |
-| `website-credentials {"schema":1,"endpoint":"https://.../api/iot-gateway","gateway_id":"...","bearer":"..."}` | Installs the downloaded `gateway_credentials.json` (paste it on one line). |
-| `website-wifi {"ssid":"...","password":"..."}` | Saves the factory Wi-Fi for the station connection. |
+| `website-credentials {"schema":1,"endpoint":"https://server.example/api/iot-gateway","gateway_id":"...","bearer":"..."}` | Installs the downloaded `gateway_credentials.json` (paste it on one line). |
+| `website-wifi {"ssid":"CorpWiFi","password":"<passphrase>"}` | Saves the WPA2-Personal settings for the station connection. |
 | `website-sync` | Requests a sync now. |
 | `website-bind <node 2..128> <device_id>` | Binds an assigned Client to an available website card, like the dashboard's Bind button. |
 | `website-quarantine` | Lists sequence, node, identity tag and reason for held records. |

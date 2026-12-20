@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![SX1262](assets/badges/radio.svg) ![Heltec V3.4](assets/badges/board.svg) ![PTMP](assets/badges/protocol.svg)
 
 # Radio parameters, antenna gain and regional reference

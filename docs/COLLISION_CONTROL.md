@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="190" /></p>
-
 ![LoRa v1](assets/badges/protocol.svg) ![SX1262](assets/badges/radio.svg) ![RadioLib 7.8.1](assets/badges/radiolib.svg)
 
 # LoRa PTMP · collision-aware medium access
@@ -11,6 +9,8 @@
 **Compatibility contract:** the gateway and ESP32-S3 node use the unchanged **Energy Station protocol v1**. At the source defaults, both use **915 MHz, BW 125 kHz, SF7, CR4/5, preamble 8, sync 0x12, CRC enabled and 14 dBm configured TX power**. Node application packet fields and HMAC tags do not change when the channel access method changes.
 
 ## Architecture
+
+The rules below apply to the wire-v1 LoRa link. Adaptive website forwarding uses the station Wi-Fi interface to reach the HTTPS endpoint in the Gateway credential. See [Adaptive uplink commissioning](COMMISSIONING.md#adaptive-gateway-uplink) for Wi-Fi, API and certificate setup.
 
 <a href="assets/ptmp-topology.svg"><img src="assets/ptmp-topology.svg" width="100%" alt="Four independent ESP32-S3 nodes and a single Heltec V3.4 (ESP32-S3) gateway" /></a>
 

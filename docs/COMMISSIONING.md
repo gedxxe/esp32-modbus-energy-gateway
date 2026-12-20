@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
@@ -62,9 +60,12 @@ Bench power interruptions must test config save, sequence reservation and archiv
 
 ## Diagnostics inputs and support output
 
-For the 2.4 GHz `Midea` coverage check, build `heltec_v3_wifi_scan` and upload the
-application to the identified gateway port. Open serial at 115200 baud and reset
-the board. The diagnostic performs three passive scans and prints each matching
+For a 2.4 GHz coverage check, the `heltec_v3_wifi_scan` diagnostic filters on the
+SSID set by `GATEWAY_SCAN_SSID`. `Midea` is the tested example and compiled
+default. Set that build flag to the target SSID before building the diagnostic
+for another network. Upload the application to the identified gateway port,
+open serial at 115200 baud and reset the board. The diagnostic performs three
+passive scans and prints each matching
 BSSID, channel, RSSI, numeric ESP-IDF authentication and pairwise cipher modes,
 and the PMF capability and requirement advertised in the beacon. `pmf=unknown`
 means the diagnostic could not read the flags. The diagnostic does not associate.
@@ -72,17 +73,21 @@ Restore the normal gateway application after the check.
 
 ### Adaptive Gateway uplink
 
-The FRESHNESS and ROTATION images join a WPA2-Enterprise SSID with PEAP and
-MSCHAPv2 when an enterprise profile, a trusted RADIUS CA, and a valid clock are
-available. The SSID is part of the profile; nothing in the firmware assumes a
-network name. Profiles saved by v0.2.x had no SSID field and are read as
-`Midea`, the only SSID that firmware joined. The existing **Website → Factory Wi-Fi** settings supply the PSK
-fallback. The gateway keeps its local access point up during either uplink.
+The FRESHNESS and ROTATION images can join a site-selected 2.4 GHz WPA2-Personal
+or WPA2-Enterprise network. For WPA2-Personal, enter the SSID and passphrase in
+**Website → Factory Wi-Fi**. For WPA2-Enterprise with PEAP/MSCHAPv2, enter the
+SSID at the `wifi-enterprise` prompt. Enterprise association requires a saved
+profile, trusted RADIUS certificate material and a usable clock. The firmware
+reads a legacy v1 enterprise profile without an SSID as `Midea`, the tested
+example and upgrade default. Re-enter the profile to select another network.
+The Personal settings also supply the PSK fallback. The Gateway keeps its local
+access point up during either uplink.
 
 Use a USB serial terminal at 115200 baud with local echo and logging disabled.
 Enter `wifi-enterprise` and wait for each prompt before entering the SSID
-(1 to 32 bytes, 2.4 GHz only), the identity, optional anonymous identity, username, password, and optional RADIUS server
-domain. Paste the RADIUS CA PEM and finish with a line containing only `.`.
+(1 to 32 bytes, for example `CorpWiFi`), the identity, optional anonymous
+identity, username, password, and optional RADIUS server domain. Paste the
+RADIUS CA PEM and finish with a line containing only `.`.
 Press Enter at the initial PEM prompt to save the profile pending a CA. Enter
 `Ctrl+C` to cancel. Firmware echoes `*` for input characters. The PEM limit is
 4,096 bytes, and each identity, username and password can use up to 128 bytes. Run
@@ -125,11 +130,18 @@ enterprise login. Stop a bench session at the limit before attempting new
 credentials. The gateway logs heap samples for the PEAP exchange and exposes the
 HTTPS minimum and task stack high-water marks through `status`.
 
-Use the existing website credential file to configure the HTTPS endpoint. For a
-private HTTPS server, enter `website-ca`, paste its CA PEM, and finish with a
-line containing only `.`. The HTTPS stack continues to verify the endpoint
-hostname. `website-ca-clear` restores the built-in public CA bundle. The RADIUS
-and HTTPS trust settings are independent.
+Upload the downloaded `gateway_credentials.json` under **Website**. The Gateway
+connects to the `endpoint` in that file. A compatible deployment serves the
+Gateway API at `/api/iot-gateway` on the default HTTPS port, for example
+`https://server.example/api/iot-gateway`. The current credential parser accepts
+a host without an explicit port. The Gateway verifies the server certificate
+against the endpoint host and uses its built-in public CA bundle by default.
+
+For HTTPS signed by a private CA, run `website-ca`, paste the long-lived private
+root CA in PEM format, and finish with a line containing only `.`. Leave the
+short-lived leaf certificate on the server so it can rotate under the same
+root. Run `website-ca-clear` to restore the built-in public CA bundle. The
+RADIUS and HTTPS trust settings are independent.
 
 ### Runtime status
 

@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![Board](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 # Gateway hardware: Heltec WiFi LoRa 32 V3.4
@@ -37,6 +35,10 @@ Machine-readable companion: [wiring-heltec-v3.csv](wiring-heltec-v3.csv). Not us
 - **Regional authorization is the operator's responsibility.** The software default carrier is 915.000 MHz. Confirm the Indonesian frequency plan, EIRP, antenna gain and feeder loss (see [RF_COMPLIANCE_ID.md](RF_COMPLIANCE_ID.md)) before provisioning; a profile without a valid regional record keeps the radio off.
 - **Power.** Use a stable 5 V USB supply or the Heltec battery input. Wi-Fi bursts plus LoRa TX at high power draw several hundred mA; weak USB hubs cause brownouts that look like radio faults.
 - **Do not flash the filesystem image on an active gateway.** It replaces the LittleFS partition (legacy archives and the Adaptive durable outbox).
+
+## Adaptive Wi-Fi
+
+The ESP32-S3 shares one 2.4 GHz Wi-Fi radio between the local AP and station connection. The AP channel may follow the station's channel after it joins a WPA2-Personal or WPA2-Enterprise PEAP/MSCHAPv2 network. Check local dashboard connectivity after association with the intended SSID. See [uplink commissioning](COMMISSIONING.md#adaptive-gateway-uplink).
 
 ## Flash layout (8 MB)
 

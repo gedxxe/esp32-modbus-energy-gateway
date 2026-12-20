@@ -2,7 +2,7 @@
 
 Firmware for a **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, onboard SX1262, 902–928 MHz) gateway that receives power-meter and gas flow-meter data from the separate [Energy Station Client firmware](https://github.com/gedxxe/esp32-modbus-energy), which runs on the same Heltec board.
 
-The Gateway serves its dashboard on a **local Wi-Fi access point**. In LoraExperimental v0.2.0, Adaptive builds can join factory Wi-Fi as a station and forward authorized Client records to the Midea website. The durable outbox and CSV download remain available offline.
+The Gateway serves its dashboard on a **local Wi-Fi access point**. Adaptive builds can join a 2.4 GHz Wi-Fi network as a station and forward authorized Client records to the HTTPS Gateway API endpoint in the downloaded Gateway credential. The durable outbox and CSV download remain available offline.
 
 ## Two radio stacks, one owner per image
 
@@ -58,12 +58,14 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 ## Using the Adaptive Gateway
 
 1. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in desktop Chrome or Edge. Flash the Gateway, then flash each Client with the Client image.
-2. Join the Wi-Fi `Midea-Gateway-XXXX` (open on first setup) and open http://192.168.4.1. Under **Provisioning → Gateway access**, set a permanent Wi-Fi password and access code. Under **Provisioning**, choose **Create network**, select the site's RF profile and capacity, then **Add Client** and download its file. Reboot the Gateway to activate the network.
+2. Join the Gateway's local Wi-Fi access point (open on first setup) and open the dashboard URL shown in the serial boot output. Under **Provisioning → Gateway access**, set a permanent Wi-Fi password and access code. Under **Provisioning**, choose **Create network**, select the site's RF profile and capacity, then **Add Client** and download its file. Reboot the Gateway to activate the network.
 3. In the Client dashboard's LoRa panel, upload that file, select Adaptive-LoRa, save and reboot. Delete the downloaded file. Leave both boards powered while they wait for airtime. On a new Indonesian-profile network, allow about 61 minutes after the last board boots, or use "Skip wait" on each dashboard if that radio has not transmitted during the last hour. A reboot resumes the remaining wait instead of restarting it.
 
 To pair another Client later, use **Add Client** again. See the [commissioning guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing) for the local flasher and Advanced CSV workflows.
 
-To enable website forwarding, open **Website**, upload the Gateway card's `gateway_credentials.json`, enter the factory Wi-Fi settings and wait for the first sync. In **Provisioning**, choose an available website card when you add a Client, or bind a previously paired Client there after connectivity returns.
+To enable website forwarding, upload the downloaded `gateway_credentials.json` under **Website**. For WPA2-Personal, enter the SSID and passphrase under **Website → Factory Wi-Fi**. For WPA2-Enterprise with PEAP/MSCHAPv2, use the `wifi-enterprise` serial command and enter the network name at the SSID prompt.
+
+The HTTPS endpoint uses the built-in public CA bundle by default. For a privately signed endpoint, install the long-lived private root CA with `website-ca` and let the server present its short-lived leaf certificate. After the first sync, choose an available website card in **Provisioning** when you add a Client, or bind a previously paired Client. See [Adaptive Gateway uplink commissioning](docs/COMMISSIONING.md#adaptive-gateway-uplink).
 
 ## Limits that matter
 
