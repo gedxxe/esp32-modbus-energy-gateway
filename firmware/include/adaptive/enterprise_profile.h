@@ -30,15 +30,14 @@ inline bool pemText(const char *pem, size_t capacity) {
          strstr(pem, end) && !strstr(pem, "PRIVATE KEY");
 }
 
-struct Profile {
-  uint8_t version = 1;
-  char identity[129]{}, anonymous[129]{}, username[129]{}, password[129]{}, domain[254]{};
-  char ca[kPemCapacity]{};
+inline bool ready(bool trustedCa, bool clockReady) { return trustedCa && clockReady; }
 
-  ~Profile() { wipe(this, sizeof(*this)); }
+struct Login {
+  char identity[129]{}, anonymous[129]{}, username[129]{}, password[129]{}, domain[254]{};
+  ~Login() { wipe(this, sizeof(*this)); }
 
   bool valid() const {
-    if (version != 1 || !identity[0] || !username[0] || !password[0]) return false;
+    if (!identity[0] || !username[0] || !password[0]) return false;
     for (const auto field : {identity, anonymous, username, password}) {
       size_t i = 0;
       for (; i < sizeof(identity) && field[i]; ++i) {
@@ -47,11 +46,20 @@ struct Profile {
       }
       if (i == sizeof(identity)) return false;
     }
-    return memchr(domain, 0, sizeof(domain)) && (!domain[0] || hostname(domain, strlen(domain))) &&
-           (!ca[0] || pemText(ca, sizeof(ca)));
+    return memchr(domain, 0, sizeof(domain)) && (!domain[0] || hostname(domain, strlen(domain)));
   }
 
-  bool ready(bool clockReady) const { return ca[0] && clockReady; }
+  bool sameAccount(const Login &other) const {
+    return !strcmp(username, other.username) && !strcmp(password, other.password);
+  }
+};
+
+struct Profile {
+  uint8_t version = 1;
+  Login login;
+  char ca[kPemCapacity]{};
+
+  bool valid() const { return version == 1 && login.valid() && (!ca[0] || pemText(ca, sizeof(ca))); }
 };
 
 class Retry {

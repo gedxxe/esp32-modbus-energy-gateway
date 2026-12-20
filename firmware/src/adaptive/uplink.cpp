@@ -27,6 +27,7 @@ const char *reasonName(unsigned reason) {
     case WIFI_REASON_NO_AP_FOUND: return "NO_AP_FOUND";
     case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: return "NO_AP_FOUND_COMPATIBLE_SECURITY";
     case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "NO_AP_FOUND_AUTH_THRESHOLD";
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "NO_AP_FOUND_RSSI_THRESHOLD";
     case WIFI_REASON_AUTH_FAIL: return "AUTH_FAIL";
     case WIFI_REASON_802_1X_AUTH_FAILED: return "802_1X_AUTH_FAILED";
     case WIFI_REASON_HANDSHAKE_TIMEOUT:
@@ -88,17 +89,16 @@ void Uplink::setPsk(const WifiSettings &profile) {
 }
 
 bool Uplink::hasIp() const {
-  auto *station = static_cast<esp_netif_t *>(station_);
   esp_netif_ip_info_t info{};
-  return esp_netif_is_netif_up(station) && esp_netif_get_ip_info(station, &info) == ESP_OK && info.ip.addr;
+  return esp_netif_is_netif_up(station_) && esp_netif_get_ip_info(station_, &info) == ESP_OK && info.ip.addr;
 }
 
 bool Uplink::connectEnterprise() {
-  auto &p = *enterprise_;
+  const auto &p = *login_;
   const auto *identity = reinterpret_cast<const unsigned char *>(p.anonymous[0] ? p.anonymous : p.identity);
   const auto *username = reinterpret_cast<const unsigned char *>(p.username);
   const auto *password = reinterpret_cast<const unsigned char *>(p.password);
-  const auto *ca = reinterpret_cast<const unsigned char *>(p.ca);
+  const auto *ca = reinterpret_cast<const unsigned char *>(radiusCa_.get());
   return stationConfig(enterprise::kSsid, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
       esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP) == ESP_OK &&
       // In IDF 5.5 this setter fills the phase-2 setting shared by PEAP and TTLS.
@@ -106,7 +106,8 @@ bool Uplink::connectEnterprise() {
       esp_eap_client_set_identity(identity, strlen(reinterpret_cast<const char *>(identity))) == ESP_OK &&
       esp_eap_client_set_username(username, strlen(p.username)) == ESP_OK &&
       esp_eap_client_set_password(password, strlen(p.password)) == ESP_OK &&
-      esp_eap_client_set_ca_cert(ca, strlen(p.ca) + 1) == ESP_OK &&
+      esp_eap_client_use_default_cert_bundle(false) == ESP_OK &&
+      esp_eap_client_set_ca_cert(ca, strlen(radiusCa_.get()) + 1) == ESP_OK &&
       (!p.domain[0] || esp_eap_client_set_domain_name(p.domain) == ESP_OK) &&
       esp_eap_client_set_disable_time_check(false) == ESP_OK &&
       esp_wifi_sta_enterprise_enable() == ESP_OK && esp_wifi_connect() == ESP_OK;
@@ -115,7 +116,8 @@ bool Uplink::connectEnterprise() {
 void Uplink::finishHeap() {
   if (!heapActive_) return;
   const auto minimum = heap_.finish();
-  logHeap("during", minimum == kHeapUnmeasured ? -1L : long(minimum));
+  Serial.printf("[EAP] heap during sampled_free_min=%u min=%ld sampled_largest_min=%u\n", unsigned(lowestFree_),
+                minimum == kHeapUnmeasured ? -1L : long(minimum), unsigned(smallestBlock_));
   heapActive_ = false;
 }
 
@@ -178,10 +180,23 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     if (phase_ == Phase::Connecting || phase_ == Phase::Online) phase_ = Phase::Cleanup;
     if (phase_ == Phase::Cleanup && !cleanup(now)) return false;
     phase_ = Phase::Fallback;
-    const bool sameLogin = enterprise_ && pending_ && !strcmp(enterprise_->identity, pending_->identity) &&
-        !strcmp(enterprise_->anonymous, pending_->anonymous) && !strcmp(enterprise_->username, pending_->username) &&
-        !strcmp(enterprise_->password, pending_->password);
-    enterprise_ = std::move(pending_);
+    const bool sameLogin = login_ && pending_ && login_->sameAccount(pending_->login);
+    login_.reset();
+    radiusCa_.reset();
+    configured_ = bool(pending_);
+    profileMemoryError_ = false;
+    if (pending_ && pending_->ca[0]) {
+      const size_t length = strlen(pending_->ca) + 1;
+      login_.reset(new (std::nothrow) enterprise::Login(pending_->login));
+      radiusCa_.reset(new (std::nothrow) char[length]);
+      if (login_ && radiusCa_) memcpy(radiusCa_.get(), pending_->ca, length);
+      else {
+        login_.reset();
+        radiusCa_.reset();
+        profileMemoryError_ = true;
+      }
+    }
+    pending_.reset();
     replace_ = false;
     if (!sameLogin) retry_.reset();
     status_ = {};
@@ -190,6 +205,10 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
   // Finish teardown before allowing fallback or starting another TLS operation.
   if (phase_ == Phase::Cleanup) { cleanup(now); return false; }
   const auto reason = disconnectReason_.exchange(0);
+  if (heapActive_) {
+    lowestFree_ = std::min(lowestFree_, heap_caps_get_free_size(kHeapCaps));
+    smallestBlock_ = std::min(smallestBlock_, heap_caps_get_largest_free_block(kHeapCaps));
+  }
   if (phase_ == Phase::Connecting || phase_ == Phase::Online) {
     if (reason) {
       failed(now, reason, reasonName(reason), reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_802_1X_AUTH_FAILED);
@@ -215,9 +234,9 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     status_.state = "connecting";
     return false;
   }
-  if (!enterprise_ || !enterprise_->ready(clockReady) || !retry_.due(now)) {
+  if (!enterprise::ready(bool(radiusCa_), clockReady) || !retry_.due(now)) {
     phase_ = Phase::Fallback;
-    status_.state = !enterprise_ ? "unset" : !enterprise_->ca[0] ? "needs_ca" :
+    status_.state = !configured_ ? "unset" : profileMemoryError_ ? "profile_no_memory" : !radiusCa_ ? "needs_ca" :
                     !clockReady ? "needs_time" : retry_.locked() ? "locked" : "backoff";
     return fallback(now, reason);
   }
@@ -228,10 +247,13 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     return false;
   }
   if (!heapReady()) {
+    logHeap("admission", heap_caps_get_minimum_free_size(kHeapCaps));
     failed(now, 0, "LOW_HEAP", false);
     return false;
   }
   logHeap("before", heap_caps_get_minimum_free_size(kHeapCaps));
+  lowestFree_ = heap_caps_get_free_size(kHeapCaps);
+  smallestBlock_ = heap_caps_get_largest_free_block(kHeapCaps);
   heap_.start();
   heapActive_ = true;
   if (!connectEnterprise()) {

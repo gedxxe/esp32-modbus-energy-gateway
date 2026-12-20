@@ -2,6 +2,7 @@
 #pragma once
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/website.h"
+#include <esp_netif.h>
 #include <atomic>
 #include <memory>
 
@@ -25,8 +26,10 @@ class Uplink {
   void finishHeap();
 
   std::atomic<unsigned> disconnectReason_{0};
-  void *station_ = nullptr;
-  std::unique_ptr<enterprise::Profile> enterprise_, pending_;
+  esp_netif_t *station_ = nullptr;
+  std::unique_ptr<enterprise::Profile> pending_;
+  std::unique_ptr<enterprise::Login> login_;
+  std::unique_ptr<char[]> radiusCa_;
   WifiSettings psk_;
   enterprise::Retry retry_;
   EnterpriseStatus status_;
@@ -34,6 +37,8 @@ class Uplink {
   Phase phase_ = Phase::Fallback;
   uint64_t deadline_ = 0, pskAt_ = 0, cleanupAt_ = 0;
   uint32_t pskDelay_ = 0;
-  bool replace_ = false, pskChanged_ = false, heapActive_ = false;
+  size_t lowestFree_ = 0, smallestBlock_ = 0;
+  bool replace_ = false, configured_ = false, profileMemoryError_ = false;
+  bool pskChanged_ = false, heapActive_ = false;
 };
 }  // namespace gw::adaptive::website

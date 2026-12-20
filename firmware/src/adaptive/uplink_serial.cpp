@@ -62,11 +62,11 @@ class Provision {
     updated_ = millis();
     const char *label = nullptr;
     switch (field) {
-      case Field::Identity: buffer_ = profile_->identity; capacity_ = sizeof(profile_->identity); label = "Identity"; break;
-      case Field::Anonymous: buffer_ = profile_->anonymous; capacity_ = sizeof(profile_->anonymous); label = "Anonymous identity (optional)"; break;
-      case Field::Username: buffer_ = profile_->username; capacity_ = sizeof(profile_->username); label = "Username"; break;
-      case Field::Password: buffer_ = profile_->password; capacity_ = sizeof(profile_->password); label = "Password"; break;
-      case Field::Domain: buffer_ = profile_->domain; capacity_ = sizeof(profile_->domain); label = "Server domain (optional)"; break;
+      case Field::Identity: buffer_ = profile_->login.identity; capacity_ = sizeof(profile_->login.identity); label = "Identity"; break;
+      case Field::Anonymous: buffer_ = profile_->login.anonymous; capacity_ = sizeof(profile_->login.anonymous); label = "Anonymous identity (optional)"; break;
+      case Field::Username: buffer_ = profile_->login.username; capacity_ = sizeof(profile_->login.username); label = "Username"; break;
+      case Field::Password: buffer_ = profile_->login.password; capacity_ = sizeof(profile_->login.password); label = "Password"; break;
+      case Field::Domain: buffer_ = profile_->login.domain; capacity_ = sizeof(profile_->login.domain); label = "Server domain (optional)"; break;
       case Field::RadiusCa: buffer_ = profile_->ca; capacity_ = sizeof(profile_->ca); label = "RADIUS CA PEM (line with . to finish, empty to skip)"; break;
       case Field::WebCa: buffer_ = certificate_->pem; capacity_ = sizeof(certificate_->pem); label = "Website CA PEM (line with . to finish)"; break;
       case Field::Idle: return;

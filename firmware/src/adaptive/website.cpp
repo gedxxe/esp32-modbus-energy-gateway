@@ -43,7 +43,6 @@ constexpr char kNamespace[] = "gw_website", kPartition[] = "gw_nvs";
 constexpr char kCredentials[] = "credentials", kWifi[] = "wifi", kCache[] = "bindings";
 constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
-constexpr size_t kRequestMax = 16 * 1024;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 // 12 KiB is left for the other tasks. Bench (v0.2.2, Heltec V3.4, AP+STA):
@@ -51,7 +50,6 @@ constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr TlsHeapBudget kTlsBudget{
     tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 12 * 1024};
 constexpr size_t kHeapReserve = kTlsBudget.reserve;
-constexpr size_t kHttpSetupReserve = 4096;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
@@ -161,7 +159,7 @@ struct SettingsUpdate {
   Credentials credentials;
   WifiSettings wifi;
   std::unique_ptr<enterprise::Profile> enterprise;
-  std::unique_ptr<WebsiteCa> websiteCa;
+  std::unique_ptr<char[]> websiteCa;
   ~SettingsUpdate() { gw::wipe(&credentials, sizeof(credentials)); gw::wipe(&wifi, sizeof(wifi)); }
 };
 
@@ -181,7 +179,7 @@ Backoff tlsRetry;  // Website task only. Shared by every HTTPS operation.
 Credentials credentials;
 WifiSettings wifi;
 std::unique_ptr<enterprise::Profile> nextEnterprise;
-std::unique_ptr<WebsiteCa> nextWebsiteCa, websiteCa;  // website task owns the active CA.
+std::unique_ptr<char[]> nextWebsiteCa, websiteCa;  // website task owns the active CA.
 bool nextWebsiteCaInvalid = false;
 uint32_t enterpriseRevision = 0, websiteCaRevision = 0;
 uint32_t activeScope = 0;
@@ -413,7 +411,7 @@ bool removeSetting(const char *key, bool &changed) {
 void publishEnterprise(const enterprise::Profile *profile) {
   published.enterpriseConfigured = profile != nullptr;
   published.radiusCaConfigured = profile && profile->ca[0];
-  published.enterpriseUsernameLength = profile ? strlen(profile->username) : 0;
+  published.enterpriseUsernameLength = profile ? strlen(profile->login.username) : 0;
 }
 bool loadDiagnostics() {
   if (diagnosticsLoaded) return true;
@@ -579,8 +577,8 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   options.timeout_ms = kIoTimeoutMs;
   options.disable_auto_redirect = true;
   if (websiteCa) {
-    options.cert_pem = websiteCa->pem;
-    options.cert_len = strlen(websiteCa->pem) + 1;
+    options.cert_pem = websiteCa.get();
+    options.cert_len = strlen(websiteCa.get()) + 1;
   } else options.crt_bundle_attach = esp_crt_bundle_attach;
   // esp_http_client streams requests and parses response headers across reads.
   // The endpoint's Host header is bounded by Credentials::endpoint.
@@ -713,9 +711,8 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer &overflow) {
-  auto &base = scratch.transfer;
-  body = base;
+bool makeSync(const GatewayStatus &gateway, size_t &length) {
+  auto &body = scratch.transfer;
   {
     View diagnostics;
     view(diagnostics);
@@ -736,17 +733,16 @@ bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer 
     info["lost_records"] = diagnostics.lostRecords;
     info["candidates_unavailable"] = diagnostics.candidatesUnavailable;
     length = measureJson(doc);
-    if (doc.overflowed() || length + 16 > sizeof(base) ||
-        serializeJson(doc, base, sizeof(base)) != length) return false;
+    if (doc.overflowed() || length + 16 > sizeof(body) ||
+        serializeJson(doc, body, sizeof(body)) != length) return false;
   }
   constexpr char nodes[] = ",\"nodes\":[";
   memcpy(body + --length, nodes, sizeof(nodes) - 1);
   length += sizeof(nodes) - 1;
-  size_t capacity = sizeof(base);
-
   const uint64_t now = uint64_t(esp_timer_get_time());
   bool comma = false;
-  // Restart at the first unsent node only when this poll has a limited heap budget.
+  // The website merges node metrics by ID. Continue with the first unsent
+  // node when a roster spans multiple polls, reusing the same TLS scratch.
   static uint16_t start = 0;
   for (uint16_t i = 0; i < gateway.population; ++i) {
     const uint16_t pos = (start + i) % gateway.population;
@@ -773,20 +769,7 @@ bool makeSync(const GatewayStatus &gateway, char *&body, size_t &length, Buffer 
         comma ? "," : "", unsigned(c.id), (unsigned long)std::min<uint64_t>(age, UINT32_MAX),
         std::round(c.rssi * 4) / 4, std::round(c.snr * 4) / 4, unsigned(c.statusFlags), fingerprint, counts);
     if (n <= 0 || size_t(n) >= sizeof(row)) return false;
-    const size_t needed = length + size_t(n) + 2;
-    if (needed > capacity && body == base) {
-      const size_t free = heap_caps_get_free_size(kHeapCaps);
-      const size_t fixed = kTlsBudget.minimumFree() + kHttpSetupReserve;
-      const size_t limit = free > fixed ? std::min(kSyncRequestMax, free - fixed) : 0;
-      if (limit >= needed && overflow.reserve(limit)) {
-        if (kTlsBudget.admits(tlsHeap())) {
-          body = reinterpret_cast<char *>(overflow.data.get());
-          capacity = overflow.capacity;
-          memcpy(body, base, length);
-        } else overflow = {};
-      }
-    }
-    if (needed > capacity) { start = pos; break; }
+    if (length + size_t(n) + 2 > sizeof(body)) { start = pos; break; }
     memcpy(body + length, row, size_t(n));
     length += size_t(n);
     comma = true;
@@ -803,17 +786,12 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   Http http;
   int64_t declared = 0;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
-  int code;
-  {
-    Buffer overflow;
-    char *body;
-    size_t length;
-    if (!makeSync(gateway, body, length, overflow)) {
-      setState("sync_error", false, "sync_request_capacity");
-      return false;
-    }
-    code = openPost(http, config, body, length, deadline, declared, headers);
+  size_t length;
+  if (!makeSync(gateway, length)) {
+    setState("sync_error", false, "sync_request_capacity");
+    return false;
   }
+  const int code = openPost(http, config, scratch.transfer, length, deadline, declared, headers);
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
@@ -1101,27 +1079,28 @@ bool bind(const Credentials &config, BindingJob &job) {
     return false;
   }
   if (!job.file || job.error) { setState("online", true, job.error ? job.error : "bind_file_unavailable"); return false; }
-  String body;
-  bool built;
+  auto &body = scratch.transfer;
+  size_t length;
   {
-    GuardedJson allocator;
+    GuardedJson allocator(reinterpret_cast<char *>(scratch.io), sizeof(scratch.io));
     JsonDocument doc(&allocator);
     doc["action"] = "bind";
     doc["lora_node_id"] = job.node;
     doc["device_id"] = static_cast<const char *>(job.intent.device);
     doc["lora_credential"] = static_cast<const char *>(job.file->csv);
-    const size_t length = measureJson(doc);
-    built = !doc.overflowed() && length <= kRequestMax && body.reserve(length) && serializeJson(doc, body) == length;
+    length = measureJson(doc);
+    if (doc.overflowed() || length >= sizeof(body) || serializeJson(doc, body, sizeof(body)) != length)
+      length = 0;
     const auto encodedFile = doc["lora_credential"].as<JsonString>();
     if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
   }
-  if (!built) {
-    if (body.length()) gw::wipe(body.begin(), body.length());
+  if (!length) {
+    gw::wipe(body, sizeof(body));
     setState("online", true, "bind_request_capacity");
     return false;
   }
-  const int code = post(config, body.c_str(), body.length());
-  gw::wipe(body.begin(), body.length());
+  const int code = post(config, body, length);
+  gw::wipe(body, length);
   if (code == 201) return true;
   httpError("bind", code);
   return false;
@@ -1326,11 +1305,18 @@ bool saveEnterprise(std::unique_ptr<enterprise::Profile> profile) {
 bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate) {
   if (certificate && !enterprise::pemText(certificate->pem, sizeof(certificate->pem))) return false;
   auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
-  if (update) { update->kind = SettingsUpdate::Kind::WebsiteCa; update->websiteCa = std::move(certificate); }
+  if (!update) return false;
+  update->kind = SettingsUpdate::Kind::WebsiteCa;
+  if (certificate) {
+    const size_t length = strlen(certificate->pem) + 1;
+    update->websiteCa.reset(new (std::nothrow) char[length]);
+    if (!update->websiteCa) return false;
+    memcpy(update->websiteCa.get(), certificate->pem, length);
+  }
   return enqueueSettings(std::move(update));
 }
 bool setClock(uint64_t unixSeconds) {
-  if (unixSeconds < kSaneUtc || unixSeconds > UINT32_MAX) return false;
+  if (unixSeconds < kSaneUtc || unixSeconds > UINT32_MAX || unixSeconds < utc()) return false;
   timeval now{static_cast<time_t>(unixSeconds), 0};
   return settimeofday(&now, nullptr) == 0;
 }
@@ -1421,12 +1407,12 @@ void storageInit() {
     if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), sizeof(*savedEnterprise)) !=
                             sizeof(*savedEnterprise) || !savedEnterprise->valid())) savedEnterprise.reset();
   }
-  std::unique_ptr<WebsiteCa> savedCa;
+  std::unique_ptr<char[]> savedCa;
   const size_t caLength = prefs.getBytesLength(kWebsiteCa);
   if (caLength && caLength <= enterprise::kPemCapacity) {
-    savedCa.reset(new (std::nothrow) WebsiteCa);
-    if (savedCa && (prefs.getBytes(kWebsiteCa, savedCa->pem, caLength) != caLength ||
-                    !enterprise::pemText(savedCa->pem, caLength))) savedCa.reset();
+    savedCa.reset(new (std::nothrow) char[caLength]);
+    if (savedCa && (prefs.getBytes(kWebsiteCa, savedCa.get(), caLength) != caLength ||
+                    !enterprise::pemText(savedCa.get(), caLength))) savedCa.reset();
   }
   // Runs once at boot on the storage owner task. A temporary heap block keeps
   // these 3 KB off both its 8 KB stack and the DRAM that website TLS needs.
@@ -1746,7 +1732,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
                                  removeSetting(kEnterprise, changed);
         break;
       case Kind::WebsiteCa:
-        ok = update->websiteCa ? writeVerified(kWebsiteCa, update->websiteCa->pem, strlen(update->websiteCa->pem) + 1, false, &changed) :
+        ok = update->websiteCa ? writeVerified(kWebsiteCa, update->websiteCa.get(), strlen(update->websiteCa.get()) + 1, false, &changed) :
                                 removeSetting(kWebsiteCa, changed);
         break;
     }
