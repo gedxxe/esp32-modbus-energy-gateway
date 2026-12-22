@@ -15,6 +15,7 @@ struct Credentials {
 struct WifiSettings {
   char ssid[33]{}, password[65]{};
 };
+constexpr size_t kNtpHostCapacity = 65;
 struct WebsiteCa { char pem[enterprise::kPemCapacity]{}; };
 struct EnterpriseStatus {
   const char *state = "unset", *reasonLabel = "none";
@@ -33,6 +34,8 @@ struct View {
   bool clockReady = false, online = false, settingsPending = false;
   // parkedSequence: last record skipped (never accepted by the website).
   uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, skippedRecords = 0;
+  const char *clockSource = "none";  // who set the trusted clock
+  uint32_t clockRefusals = 0;        // network times outside the accepted range
   uint32_t stackMin = 0;  // gw-website task high-water mark, bytes
   uint32_t lostRecords = 0, quarantinedRecords = 0;
   uint32_t pinnedSequence = 0;
@@ -80,6 +83,8 @@ bool save(const WifiSettings &settings);
 bool saveEnterprise(std::unique_ptr<enterprise::Profile> settings);
 bool saveWebsiteCa(std::unique_ptr<WebsiteCa> certificate);
 bool setClock(uint64_t unixSeconds);
+// NTP host asked before the DHCP and public servers. Empty removes it.
+bool saveNtpHost(const char *host);
 // UTC only after SNTP or wifi-time set it; 0 while the clock holds the build-time floor.
 uint32_t trustedUtc();
 // Empty SSID: use the saved enterprise profile's SSID.

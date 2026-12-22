@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
+#include "adaptive/clock_policy.h"
 #include "adaptive/heap_admission.h"
 #include "adaptive/heap_trace.h"
 #include "adaptive/tls_budget.h"
@@ -35,6 +36,7 @@
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <utility>
 #include <sys/time.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
@@ -45,7 +47,7 @@ namespace gw::adaptive::website {
 namespace {
 constexpr char kNamespace[] = "gw_website", kPartition[] = "gw_nvs";
 constexpr char kCredentials[] = "credentials", kWifi[] = "wifi", kCache[] = "bindings";
-constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca";
+constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca", kNtpHost[] = "ntp_host";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -62,13 +64,6 @@ constexpr int buildMonth(const char *d) {
   return d[0] == 'J' ? (d[1] == 'a' ? 1 : d[2] == 'n' ? 6 : 7) : d[0] == 'F' ? 2 : d[0] == 'M' ? (d[2] == 'r' ? 3 : 5) :
          d[0] == 'A' ? (d[1] == 'p' ? 4 : 8) : d[0] == 'S' ? 9 : d[0] == 'O' ? 10 : d[0] == 'N' ? 11 : 12;
 }
-constexpr int64_t civilDays(int y, int m, int d) {  // days since 1970-01-01
-  y -= m <= 2;
-  const int era = (y >= 0 ? y : y - 399) / 400;
-  const int yoe = y - era * 400;
-  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  return int64_t(era) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-}
 constexpr int digit(char c) { return c == ' ' ? 0 : c - '0'; }
 static_assert(civilDays(1970, 1, 1) == 0 && civilDays(2000, 3, 1) == 11017 && civilDays(2026, 12, 20) == 20807,
               "civil day count");
@@ -83,6 +78,9 @@ constexpr time_t kBuildFloor = time_t(
                buildMonth(__DATE__), digit(__DATE__[4]) * 10 + digit(__DATE__[5])) - 1) * 86400);
 static_assert(kBuildFloor > kSaneUtc, "build time floor");
 std::atomic<bool> clockTrusted{false};
+// Written by the website task, read by the lwIP task for each answer.
+std::atomic<uint32_t> clockFloor{uint32_t(kBuildFloor)};
+std::atomic<bool> clockAnswered{false}, clockRefused{false};
 std::atomic<bool> learnRequest{false};
 char learnSsid[enterprise::kSsidCapacity]{};  // written before learnRequest is set
 
@@ -194,7 +192,8 @@ struct Forward {
   const char *state = nullptr;
 };
 struct SettingsUpdate {
-  enum class Kind { Credentials, Psk, Enterprise, WebsiteCa } kind = Kind::Credentials;
+  enum class Kind { Credentials, Psk, Enterprise, WebsiteCa, NtpHost } kind = Kind::Credentials;
+  char ntpHost[kNtpHostCapacity]{};  // empty removes the setting
   Credentials credentials;
   WifiSettings wifi;
   std::unique_ptr<enterprise::Profile> enterprise;
@@ -220,7 +219,8 @@ WifiSettings wifi;
 std::unique_ptr<enterprise::Profile> nextEnterprise;
 std::unique_ptr<char[]> nextWebsiteCa, websiteCa;  // website task owns the active CA.
 bool nextWebsiteCaInvalid = false;
-uint32_t enterpriseRevision = 0, websiteCaRevision = 0;
+uint32_t enterpriseRevision = 0, websiteCaRevision = 0, ntpRevision = 0;
+char ntpHost[kNtpHostCapacity]{};
 uint32_t activeScope = 0;
 uint32_t configRevision = 0, wifiRevision = 0, revision = 1, completedSyncRevision = 0;
 std::unique_ptr<SettingsUpdate> settingsUpdate;
@@ -578,6 +578,8 @@ void noteHeapSkip(const HeapBlocks &heap) {
   ++published.heapSkips;
 }
 
+bool certificateDate = false;  // Website task only: the last exchange failed on the validity dates.
+
 void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
   Lock lock;
   auto &tls = published.tls;
@@ -592,6 +594,7 @@ void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
   } else if (flags || high == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ||
              error == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED || error == ESP_ERR_MBEDTLS_CERT_PARTLY_OK) {
     ++tls.openCertificate;
+    certificateDate = flags & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE);
   } else if (error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT || error == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT ||
              high == MBEDTLS_ERR_SSL_TIMEOUT || socketError == ETIMEDOUT) {
     ++tls.openTimeout;
@@ -599,6 +602,105 @@ void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
     ++tls.openConnect;
   }
 }
+
+// Website task only. Keeps the lwIP client on the planned servers. A DHCP
+// answer replaces slot 0 and empties the others, so the slots are compared
+// with the plan and written again when they differ.
+class NetworkClock {
+ public:
+  void begin() {
+    // Before the first DHCP request; otherwise lwIP ignores its time servers.
+    esp_sntp_servermode_dhcp(true);
+  }
+  void setHost(const char *host) {
+    // lwIP reads the name later from its own task: never change the buffer in use.
+    active_ ^= 1;
+    strlcpy(hosts_[active_], host, sizeof(hosts_[active_]));
+    refused_ = 0;
+    checkAt_ = 0;
+  }
+  void connected() {
+    refused_ = 0;
+    checkAt_ = 0;
+    running_ = false;
+  }
+  // The clock was accepted, but the certificate check says the date is wrong.
+  void distrust() { if (source_ != ClockSource::None && source_ != ClockSource::Operator && !verified_) clockRefused.store(true); }
+  void verified(const char *serverTime, size_t size) {
+    const int64_t server = parseServerTime(serverTime, size), local = utc();
+    if (!server || !local) return;
+    if (floor_.verify(server, local)) clockFloor.store(uint32_t(floor_.value()));
+    verified_ = true;
+  }
+  void tick(uint64_t now) {
+    if (clockAnswered.exchange(false)) {
+      source_ = responder();
+      verified_ = false;
+      Serial.printf("[Clock] set from %s\n", clockSourceName(source_));
+      publish();
+    }
+    if (clockRefused.exchange(false)) {
+      const ClockSource source = responder();
+      refused_ |= sourceBit(source);
+      ++refusals_;
+      Serial.printf("[Clock] time from %s refused\n", clockSourceName(source));
+      publish();
+      running_ = false;
+      checkAt_ = now + 60;
+    }
+    if (now < checkAt_) return;
+    checkAt_ = now + 5;
+    const ip_addr_t *first = esp_sntp_getserver(0);
+    if (!esp_sntp_getservername(0) && first && !ip_addr_isany(first) &&
+        !(applied_.slots[0] == ClockSource::Dhcp && dhcpKnown_ && ip_addr_cmp(first, &dhcp_))) {
+      if (!dhcpKnown_ || !ip_addr_cmp(first, &dhcp_)) refused_ &= uint8_t(~sourceBit(ClockSource::Dhcp));
+      dhcp_ = *first;
+      dhcpKnown_ = true;
+      running_ = false;
+    }
+    // Slot 1 never holds only an address unless it is the DHCP server's.
+    const ClockSource second = applied_.slots[1];
+    if (second != ClockSource::None && second != ClockSource::Dhcp && !esp_sntp_getservername(1)) running_ = false;
+    const NtpPlan plan = planNtp(hosts_[active_][0], dhcpKnown_, refused_);
+    if (running_ && plan == applied_) return;
+    if (esp_sntp_enabled()) esp_sntp_stop();
+    for (uint8_t i = 0; i < kNtpSlots; ++i) {
+      switch (plan.slots[i]) {
+        case ClockSource::SavedHost: esp_sntp_setservername(i, hosts_[active_]); break;
+        case ClockSource::Dhcp: esp_sntp_setserver(i, &dhcp_); break;
+        case ClockSource::Pool: esp_sntp_setservername(i, "pool.ntp.org"); break;
+        case ClockSource::PoolBackup: esp_sntp_setservername(i, "time.google.com"); break;
+        default: esp_sntp_setservername(i, nullptr); break;
+      }
+    }
+    esp_sntp_init();
+    applied_ = plan;
+    running_ = true;
+  }
+
+ private:
+  // The slot that answered last has the newest bit of its history set.
+  ClockSource responder() const {
+    for (uint8_t i = 0; i < kNtpSlots; ++i)
+      if (applied_.slots[i] != ClockSource::None && (esp_sntp_getreachability(i) & 1)) return applied_.slots[i];
+    return applied_.slots[0];
+  }
+  void publish() {
+    Lock lock;
+    published.clockSource = clockSourceName(source_);
+    published.clockRefusals = refusals_;
+  }
+  char hosts_[2][kNtpHostCapacity]{};
+  uint8_t active_ = 0, refused_ = 0;
+  ip_addr_t dhcp_{};
+  bool dhcpKnown_ = false, running_ = false, verified_ = false;
+  NtpPlan applied_;
+  ClockFloor floor_{kBuildFloor, 0};
+  ClockSource source_ = ClockSource::None;
+  uint32_t refusals_ = 0;
+  uint64_t checkAt_ = 0;
+};
+NetworkClock networkClock;
 
 struct ResponseHeaders {
   uint32_t retryAfter = UINT32_MAX;
@@ -680,6 +782,7 @@ int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget,
     const esp_err_t detail = esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
     noteOpenFailure(detail ? detail : err, tlsCode, tlsFlags, socketError);
     pacing.failed(seconds());
+    if (std::exchange(certificateDate, false)) networkClock.distrust();
     Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
                   esp_err_to_name(err), socketError, unsigned(-tlsCode), unsigned(tlsFlags),
                   unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
@@ -919,6 +1022,7 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_
       sawPoll = !deserializeJson(doc, value, length) && doc.is<uint32_t>();
       if (sawPoll) poll = std::clamp<uint32_t>(doc.as<uint32_t>(), 5, 3600);
     }
+    if (!strcmp(key, "\"server_time\"")) networkClock.verified(value, length);
     if (!strcmp(key, "\"candidates_truncated\"")) {
       if (length == 4 && !memcmp(value, "true", 4)) truncated = true;
       else if (length != 5 || memcmp(value, "false", 5)) unavailable = true;
@@ -1184,8 +1288,8 @@ void task(void *) {
   Credentials remote;
   static Uplink uplink;
   if (!uplink.start()) Serial.println("[Website] station initialization failed");
-  sntp_set_time_sync_notification_cb([](timeval *) { clockTrusted.store(true); });
-  uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
+  networkClock.begin();
+  uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, ntpSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
   uint64_t nextSync = 0, nextBindAt = 0, syncHeapAt = 0;
@@ -1212,6 +1316,10 @@ void task(void *) {
         enterpriseSeen = enterpriseRevision;
         uplink.setEnterprise(std::move(nextEnterprise));
       }
+      if (ntpSeen != ntpRevision) {
+        ntpSeen = ntpRevision;
+        networkClock.setHost(ntpHost);
+      }
       if (caSeen != websiteCaRevision) {
         caSeen = websiteCaRevision;
         websiteCa = std::move(nextWebsiteCa);
@@ -1234,12 +1342,13 @@ void task(void *) {
       return ensureTlsHeap(heap, kSyncBudget);
     });
     if (staUp && !wasConnected) {
-      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      networkClock.connected();
       nextSync = 0;
       syncRetry.reset();
       pacing.reset();
     }
     wasConnected = staUp;
+    if (staUp) networkClock.tick(seconds());
     const bool timeSet = utc() != 0;
     {
       Lock lock;
@@ -1318,6 +1427,19 @@ void task(void *) {
   }
 }
 }  // namespace
+
+// Replaces ESP-IDF's weak default. Runs in the lwIP task for every NTP answer.
+extern "C" void sntp_sync_time(struct timeval *now) {
+  ClockFloor floor;
+  floor.build = kBuildFloor;
+  floor.verified = clockFloor.load();
+  if (!acceptsNetworkTime(now->tv_sec, floor) || settimeofday(now, nullptr) != 0) {
+    clockRefused.store(true);
+    return;
+  }
+  clockTrusted.store(true);
+  clockAnswered.store(true);
+}
 
 void HeapLowWater::start() {
   if (active_ || heapMonitor.test_and_set(std::memory_order_acquire)) return;
@@ -1399,7 +1521,18 @@ bool setClock(uint64_t unixSeconds) {
   timeval now{static_cast<time_t>(unixSeconds), 0};
   if (settimeofday(&now, nullptr) != 0) return false;
   clockTrusted.store(true);
+  if (mutex) { Lock lock; published.clockSource = clockSourceName(ClockSource::Operator); }
   return true;
+}
+bool saveNtpHost(const char *host) {
+  const size_t length = strnlen(host, kNtpHostCapacity);
+  if (length == kNtpHostCapacity || (length && !enterprise::hostname(host, length))) return false;
+  auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
+  if (update) {
+    update->kind = SettingsUpdate::Kind::NtpHost;
+    memcpy(update->ntpHost, host, length + 1);
+  }
+  return enqueueSettings(std::move(update));
 }
 uint32_t trustedUtc() { return utc(); }
 bool requestEnterpriseLearn(const char *ssid) {
@@ -1509,6 +1642,12 @@ void storageInit() {
     if (savedCa && (prefs.getBytes(kWebsiteCa, savedCa.get(), caLength) != caLength ||
                     !enterprise::pemText(savedCa.get(), caLength))) savedCa.reset();
   }
+  char savedNtp[kNtpHostCapacity]{};
+  const size_t ntpLength = prefs.getBytesLength(kNtpHost);
+  if (ntpLength > 1 && ntpLength <= sizeof(savedNtp) &&
+      (prefs.getBytes(kNtpHost, savedNtp, ntpLength) != ntpLength ||
+       !enterprise::hostname(savedNtp, strnlen(savedNtp, sizeof(savedNtp))))) savedNtp[0] = '\0';
+  savedNtp[sizeof(savedNtp) - 1] = '\0';
   // Runs once at boot on the storage owner task. A temporary heap block keeps
   // these 3 KB off both its 8 KB stack and the DRAM that website TLS needs.
   struct InitScratch { BindingIndex cached; IntentRef storedIntents[kLastNode + 1]; };
@@ -1540,6 +1679,8 @@ void storageInit() {
   }
   Lock lock;
   credentials = remote; wifi = sta;
+  memcpy(ntpHost, savedNtp, sizeof(ntpHost));
+  ++ntpRevision;
   publishEnterprise(savedEnterprise.get());
   published.websiteCaConfigured = bool(savedCa);
   nextEnterprise = std::move(savedEnterprise);
@@ -1835,6 +1976,10 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         ok = update->websiteCa ? writeVerified(kWebsiteCa, update->websiteCa.get(), strlen(update->websiteCa.get()) + 1, false, &changed) :
                                 removeSetting(kWebsiteCa, changed);
         break;
+      case Kind::NtpHost:
+        ok = update->ntpHost[0] ? writeVerified(kNtpHost, update->ntpHost, strlen(update->ntpHost) + 1, false, &changed) :
+                                  removeSetting(kNtpHost, changed);
+        break;
     }
     Lock lock;
     published.settingsPending = false;
@@ -1854,6 +1999,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         nextWebsiteCa = std::move(update->websiteCa);
         nextWebsiteCaInvalid = false;
         ++websiteCaRevision;
+      } else if (update->kind == Kind::NtpHost) {
+        memcpy(ntpHost, update->ntpHost, sizeof(ntpHost));
+        ++ntpRevision;
       } else {
         const uint32_t scope = credentialScope(update->credentials);
         if (activeScope != scope) {

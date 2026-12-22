@@ -170,6 +170,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["wifiConfigured"] = site.wifiConfigured;
   web["staConnected"] = site.staConnected;
   web["clockReady"] = site.clockReady;
+  web["clockSource"] = site.clockSource;
   web["online"] = site.online;
   web["lastSync"] = site.lastSync;
   web["lastForward"] = site.lastForward;
@@ -695,6 +696,7 @@ void adaptiveSerialStatus() {
   const auto measured = [](uint32_t bytes) {
     return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
   };
+  Serial.printf("OUTPUT: clock_source=%s clock_refusals=%lu\n", site.clockSource, (unsigned long)site.clockRefusals);
   Serial.printf("OUTPUT: firmware=\"%s\" website_tls_free_before_bytes=%ld website_tls_largest_before_bytes=%ld "
                 "website_tls_exchange_min_bytes=%ld website_tls_open_alloc=%lu website_tls_open_connect_dns=%lu "
                 "website_tls_open_certificate=%lu website_tls_open_timeout=%lu website_tls_last_mbedtls=%ld\n",

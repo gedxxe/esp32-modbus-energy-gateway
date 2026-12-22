@@ -159,6 +159,10 @@ bool uplinkSerialCommand(const char *line, char terminator) {
     const auto epoch = strtoull(number, &end, 10);
     const bool ok = *number >= '0' && *number <= '9' && end && !*end && setClock(epoch);
     Serial.println(ok ? "OUTPUT: clock set" : "OUTPUT: expected trusted UTC as Unix seconds");
+  } else if (!strncmp(line, "wifi-ntp ", 9)) {
+    const char *host = strcmp(line + 9, "clear") ? line + 9 : "";
+    const bool queued = (host[0] || !strcmp(line + 9, "clear")) && saveNtpHost(host);
+    Serial.println(queued ? "OUTPUT: time server queued" : "OUTPUT: wifi-ntp <host or address, 64 characters> | wifi-ntp clear");
   } else return false;
   return true;
 }

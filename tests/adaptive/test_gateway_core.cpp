@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "adaptive/clock_policy.h"
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/gateway_provisioning.h"
 #include "adaptive/heap_admission.h"
@@ -1018,6 +1019,40 @@ static void loginFailureTests() {
   CHECK(retry.locked() && !retry.due(now + 100000000));
 }
 
+static void clockPolicyTests() {
+  using namespace website;
+  using S = ClockSource;
+  const int64_t build = civilDays(2026, 12, 21) * kDay;
+  ClockFloor floor{build, 0};
+  // Before the floor, on it, normal, and absurdly far ahead.
+  CHECK(!acceptsNetworkTime(0, floor) && !acceptsNetworkTime(build - 1, floor) && acceptsNetworkTime(build, floor));
+  CHECK(acceptsNetworkTime(build + 200 * kDay, floor) && !acceptsNetworkTime(build + kClockHorizon + 1, floor));
+  // Going backwards: allowed until a server has confirmed the date, then not.
+  const int64_t now = build + 100 * kDay;
+  CHECK(acceptsNetworkTime(now - 50 * kDay, floor));
+  CHECK(!floor.verify(now + 2 * kDay, now) && !floor.verify(now - 2 * kDay, now) && floor.value() == build);
+  CHECK(floor.verify(now - 5, now) && floor.value() == now - 5 - kDay);
+  CHECK(!acceptsNetworkTime(now - 50 * kDay, floor) && acceptsNetworkTime(now - 3600, floor));
+  CHECK(!floor.verify(now - 10 * kDay, now - 10 * kDay) && floor.value() == now - 5 - kDay);  // never lowered
+  CHECK(acceptsNetworkTime(build + kClockHorizon, floor));  // the horizon follows the build, not the floor
+
+  const auto is = [](const NtpPlan &p, S a, S b, S c) { return p.slots[0] == a && p.slots[1] == b && p.slots[2] == c; };
+  CHECK(is(planNtp(false, false, 0), S::Pool, S::PoolBackup, S::None));  // as before this change
+  CHECK(is(planNtp(false, true, 0), S::Dhcp, S::Pool, S::PoolBackup));
+  CHECK(is(planNtp(true, true, 0), S::SavedHost, S::Dhcp, S::Pool));
+  CHECK(is(planNtp(true, true, sourceBit(S::SavedHost)), S::Dhcp, S::Pool, S::PoolBackup));
+  CHECK(is(planNtp(false, true, sourceBit(S::Dhcp)), S::Pool, S::PoolBackup, S::None));
+  // Every source refused: ask all of them again instead of none.
+  CHECK(is(planNtp(true, true, 0xff), S::SavedHost, S::Dhcp, S::Pool));
+
+  const auto parse = [](const char *s) { return parseServerTime(s, strlen(s)); };
+  CHECK(parse("\"2026-12-22T15:04:05.678Z\"") == civilDays(2026, 12, 22) * kDay + 15 * 3600 + 4 * 60 + 5);
+  CHECK(parse("2026-12-22T15:04:05Z") == parse("\"2026-12-22T15:04:05.678Z\""));
+  for (const char *bad : {"", "\"", "null", "1798000000", "2026-12-22", "2026-13-22T15:04:05Z", "2026-12-22 15:04:05Z",
+                          "2026-12-22T15:04:05+07:00", "2026-12-22T15:04:05", "2026-12-22T15:04:05."})
+    CHECK(parse(bad) == 0);
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -1035,6 +1070,7 @@ int main() {
   chunkWriterTests();
   heapTraceTests();
   loginFailureTests();
+  clockPolicyTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }
