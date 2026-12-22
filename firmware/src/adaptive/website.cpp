@@ -2290,7 +2290,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   const bool crowded = outbox.unconsumed() >= outbox.capacity() / 2;
   {
     Lock lock;
-    found.begin(holds.refusedSequence());
+    found.begin(holds.round());
     awaitingMarker = completion.sequence;
     awaitingNode = completion.node;
     for (uint16_t id = 2; id <= kLastNode; ++id) {

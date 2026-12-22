@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "adaptive/outbox.h"
+#include <bitset>
 
 namespace gw::adaptive::website {
 
@@ -89,6 +90,18 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
   return true;
 }
 
+// Order in which waiting records get their turn: nodes whose latest answer was
+// an acceptance first, then the round that starts behind the last refused
+// record. A plain value, so one scan of the outbox sorts by one state.
+struct Round {
+  uint32_t start = 0;
+  std::bitset<kLastNode + 1> refusing;
+  uint64_t turn(const StoredRecord &r) const {
+    const bool last = nodeId(r.client) && refusing[r.client];
+    return uint64_t(last) << 32 | uint32_t(r.sequence - start - 1);
+  }
+};
+
 // Holds and failure counts of single records only arise inside the forwarding
 // window, so a small table replaces one deadline per outbox slot (8 KiB of
 // DRAM that TLS needs). When full, the hold expiring first is dropped; that
@@ -127,27 +140,26 @@ class ForwardingHolds {
     h.client = client;
     if (h.strikes < UINT8_MAX) ++h.strikes;
   }
-  // Position of a record when the round starts behind `start`.
-  static uint32_t turnOf(uint32_t sequence, uint32_t start) { return sequence - start - 1; }
   // The server accepted `accepted`, so it works: records it keeps failing on
   // are the problem and wait.
-  void accepted(uint32_t accepted, uint64_t now) {
+  void accepted(const StoredRecord &r, uint64_t now) {
+    if (nodeId(r.client)) round_.refusing[r.client] = false;
     for (auto &h : records_)
-      if (h.sequence && h.sequence != accepted && h.strikes >= kStrikes) deferRecord(h.sequence, h.client, now);
+      if (h.sequence && h.sequence != r.sequence && h.strikes >= kStrikes) deferRecord(h.sequence, h.client, now);
   }
   // An answer that was not an acceptance. The next attempt starts behind this
-  // record and prefers other nodes, so every waiting record gets its turn.
-  void refused(const StoredRecord &r) { refusedSequence_ = r.sequence; refusedClient_ = r.client; }
-  uint32_t refusedSequence() const { return refusedSequence_; }
+  // record, and its node comes after the others until one of its records is
+  // accepted. Any number of refusing nodes thus leaves the others their turn.
+  void refused(const StoredRecord &r) {
+    round_.start = r.sequence;
+    if (nodeId(r.client)) round_.refusing[r.client] = true;
+  }
+  const Round &round() const { return round_; }
   // Order in which to try the window.
   void order(const StoredRecord *records, uint8_t count, uint8_t (&out)[kWindow]) const {
-    const auto before = [&](const StoredRecord &a, const StoredRecord &b) {
-      const bool lastA = a.client == refusedClient_, lastB = b.client == refusedClient_;
-      return lastA != lastB ? lastB : turnOf(a.sequence, refusedSequence_) < turnOf(b.sequence, refusedSequence_);
-    };
     for (uint8_t i = 0; i < count; ++i) {
       uint8_t at = i;
-      for (; at && before(records[i], records[out[at - 1]]); --at) out[at] = out[at - 1];
+      for (; at && round_.turn(records[i]) < round_.turn(records[out[at - 1]]); --at) out[at] = out[at - 1];
       out[at] = i;
     }
   }
@@ -182,8 +194,7 @@ class ForwardingHolds {
   }
   bool nodes_[kLastNode + 1]{};
   Hold records_[kRecordHolds]{};
-  uint32_t refusedSequence_ = 0;
-  uint16_t refusedClient_ = 0;
+  Round round_;
 };
 
 // The next records to send, in the order of the round. No node fills the window
@@ -191,13 +202,12 @@ class ForwardingHolds {
 struct ForwardingWindow {
   StoredRecord rows[kWindow + 1];  // one more while a record is inserted
   uint8_t count = 0;
-  uint32_t start = 0;  // the round begins behind this record
+  Round round;
 
-  void begin(uint32_t behind) { count = 0; start = behind; }
+  void begin(const Round &current) { count = 0; round = current; }
   void offer(const StoredRecord &record) {
     uint8_t at = count;
-    for (; at && ForwardingHolds::turnOf(record.sequence, start) <
-                     ForwardingHolds::turnOf(rows[at - 1].sequence, start); --at) rows[at] = rows[at - 1];
+    for (; at && round.turn(record) < round.turn(rows[at - 1]); --at) rows[at] = rows[at - 1];
     rows[at] = record;
     if (++count <= kWindow) return;
     uint8_t out = kWindow;  // the last record of a node that has several, else the last one
@@ -240,7 +250,7 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
   if (action != Delivery::Consume) holds.refused(record);
   switch (action) {
     case Delivery::Consume:
-      holds.accepted(record.sequence, now);
+      holds.accepted(record, now);
       streak.accepted();
       return {Retired::Accepted, false, 0};
     case Delivery::Reject:

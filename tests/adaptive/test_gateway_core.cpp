@@ -1100,7 +1100,7 @@ struct ForwardingRun {
     for (uint64_t now = from; now < until; ++now) {
       if (!retry.ready(now)) continue;
       ForwardingWindow window;
-      window.begin(holds.refusedSequence());
+      window.begin(holds.round());
       uint8_t order[kWindow];
       for (const auto &r : waiting) if (holds.ready(r, now)) window.offer(r);
       if (!window.count) continue;
@@ -1251,6 +1251,28 @@ static void refusedFrontTests() {
       CHECK(run.accepted.size() == 43 && longest <= 300 && run.requests <= 650);
       // The server accepts other records, so its 400 INVALID_IOT_EVENT is final.
       CHECK(run.rejected.size() == (answer.first == 400 ? bad : 0) && run.waiting.size() + run.rejected.size() == bad);
+    }
+  }
+}
+
+// Several nodes with refused records at the front; node 100 is healthy and gets
+// one record per hour.
+static void refusingNodesTests() {
+  using namespace website;
+  for (const auto &answer : {std::make_pair(425, "IOT_EVENT_TOO_EARLY"), std::make_pair(422, ""),
+                             std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(500, "")}) {
+    for (uint32_t nodes : {2, 3, 10}) {
+      for (uint32_t each : {33, 100}) {
+        ForwardingRun run;
+        for (uint32_t i = 0; i < nodes * each; ++i) run.add(i + 1, uint16_t(2 + i % nodes));
+        uint64_t added = 0, longest = 0;
+        for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+          if (now && now % 3600 == 0) { run.add(nodes * each + uint32_t(now / 3600), 100); added = now; }
+          run.run(now, now + 1, [&](const StoredRecord &r) { return r.client == 100 ? std::make_pair(201, "") : answer; });
+          if (!run.waiting.empty() && run.waiting.back().client == 100) longest = std::max(longest, now - added);
+        }
+        CHECK(run.accepted.size() == 23 && longest <= 300 && run.requests <= 650);
+      }
     }
   }
 }
@@ -1647,6 +1669,7 @@ int main() {
   retryScopeTests();
   refusalStreakTests();
   refusedFrontTests();
+  refusingNodesTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
