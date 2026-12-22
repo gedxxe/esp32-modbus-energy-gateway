@@ -28,12 +28,14 @@ class Uplink {
   void reportLearn(unsigned reason);
   bool cleanup(uint64_t now);
   void failed(uint64_t now, unsigned reason, const char *label, bool auth);
+  bool countsAgainstAccount(unsigned reason) const;
   void deferred(uint64_t now, const char *label);
   bool fallback(uint64_t now, unsigned reason);
   bool hasIp() const;
   void finishHeap();
 
   std::atomic<unsigned> disconnectReason_{0};
+  std::atomic<bool> linkUp_{false};  // associated, including the key exchange
   esp_netif_t *station_ = nullptr;
   std::unique_ptr<enterprise::Profile> pending_;
   std::unique_ptr<enterprise::Login> login_;

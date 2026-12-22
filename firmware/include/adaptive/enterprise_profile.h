@@ -89,6 +89,25 @@ struct Profile {
 constexpr size_t kV1Bytes = offsetof(Profile, ssid);
 static_assert(kV1Bytes == 1 + 4 * 129 + 254 + kPemCapacity, "v1 enterprise record layout");
 
+// Whether a failed login may have cost the directory account one attempt.
+// The password travels only inside the finished TLS tunnel, so an attempt that
+// ended earlier (no answer from RADIUS, wrong certificate, short memory) never
+// counts, whatever reason the driver reports. After that point every attempt
+// that did not bring the link up counts, because a rejection can also show up
+// as a timeout. An error of the key exchange means the login had succeeded.
+struct LoginResult {
+  bool tunnelOpened = false;  // the TLS tunnel of this attempt was finished
+  bool linkUp = false;        // the station had associated completely
+  bool rejected = false;      // the driver reported an authentication failure
+  bool keyExchange = false;   // the driver reported a key handshake timeout
+};
+inline bool countsAgainstAccount(const LoginResult &r) {
+  if (!r.tunnelOpened || r.keyExchange) return false;
+  // On an established link a lost beacon is no login result, but a rejected
+  // re-authentication is.
+  return r.rejected || !r.linkUp;
+}
+
 class Retry {
  public:
   static constexpr uint8_t kAuthLimit = 3;

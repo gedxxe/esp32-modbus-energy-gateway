@@ -20,6 +20,7 @@ namespace {
 Capture *slot = nullptr;
 std::atomic<bool> armed{false}, done{false};
 std::atomic<PinState> pin{PinState::Off};
+std::atomic<bool> tunnel{false};
 uint8_t pinHash[32]{};
 
 PinState checkPin(const mbedtls_x509_crt &leaf) {
@@ -81,6 +82,9 @@ void armPin(const uint8_t sha256[32]) {
 
 PinState pinState() { return pin.load(); }
 
+void resetTunnel() { tunnel.store(false); }
+bool tunnelOpened() { return tunnel.load(); }
+
 const char *pinLabel(PinState state) {
   switch (state) {
     case PinState::Ok: return "pin_ok";
@@ -110,6 +114,10 @@ extern "C" int __real_mbedtls_ssl_handshake_step(mbedtls_ssl_context *ssl);
 extern "C" int __wrap_mbedtls_ssl_handshake_step(mbedtls_ssl_context *ssl) {
   namespace eap = gw::adaptive::eap;
   const int result = __real_mbedtls_ssl_handshake_step(ssl);
+  const auto accepted = [&] {
+    if (!result && mbedtls_ssl_is_handshake_over(ssl)) eap::tunnel.store(true);
+    return result;
+  };
   const auto mode = eap::pin.load();
   if (mode != eap::PinState::Off) {
     // Check every step that carries a server certificate, including later
@@ -119,13 +127,13 @@ extern "C" int __wrap_mbedtls_ssl_handshake_step(mbedtls_ssl_context *ssl) {
     // online unless the state is Ok.
     if (mode == eap::PinState::Mismatch || mode == eap::PinState::Expired) return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
     const auto *session = ssl->session_negotiate;
-    if (!session || !session->peer_cert) return result;
+    if (!session || !session->peer_cert) return accepted();
     const auto verdict = eap::checkPin(*session->peer_cert);
     eap::pin.store(verdict);
     // Stop before the inner method: credentials go only to the pinned server.
-    return verdict == eap::PinState::Ok ? result : MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+    return verdict == eap::PinState::Ok ? accepted() : MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
   }
-  if (!eap::armed.load() || eap::done.load() || !eap::slot) return result;
+  if (!eap::armed.load() || eap::done.load() || !eap::slot) return accepted();
   const auto *session = ssl->session_negotiate;
   if (!session || !session->peer_cert) return result;
   eap::record(session->peer_cert);

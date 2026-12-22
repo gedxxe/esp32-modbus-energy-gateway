@@ -990,6 +990,34 @@ static void heapTraceTests() {
   CHECK(!trace.row(HeapOp::Logs).count && !trace.note(HeapOp::Count, before, after, 1));
 }
 
+static void loginFailureTests() {
+  using namespace enterprise;
+  // tunnel, link up, rejected, key exchange -> counts
+  const struct { LoginResult result; bool counts; const char *name; } cases[] = {
+      {{false, false, false, false}, false, "RADIUS silent, timeout"},
+      {{false, false, true, false}, false, "RADIUS down or TLS out of memory, reason 23"},
+      {{false, true, true, false}, false, "deauthentication without a new login"},
+      {{true, false, true, false}, true, "password rejected"},
+      {{true, false, false, false}, true, "rejected, but reported as another reason or a timeout"},
+      {{true, false, false, true}, false, "login accepted, key exchange lost"},
+      {{true, true, false, false}, false, "link up, no address or beacon lost"},
+      {{true, true, true, false}, true, "re-authentication rejected"},
+  };
+  for (const auto &c : cases) {
+    CHECK(countsAgainstAccount(c.result) == c.counts);
+    if (countsAgainstAccount(c.result) != c.counts) std::printf("  case: %s\n", c.name);
+  }
+  Retry retry;
+  uint64_t now = 0;
+  for (unsigned i = 0; i < 10; ++i) now += retry.fail(now, countsAgainstAccount({false, false, true, false}), i);
+  CHECK(!retry.locked() && !retry.authFailures() && retry.due(now));
+  for (unsigned i = 0; i < 3; ++i) {
+    CHECK(!retry.locked());
+    now += retry.fail(now, countsAgainstAccount({true, false, i != 1, false}), i);
+  }
+  CHECK(retry.locked() && !retry.due(now + 100000000));
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -1006,6 +1034,7 @@ int main() {
   heapAdmissionTests();
   chunkWriterTests();
   heapTraceTests();
+  loginFailureTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

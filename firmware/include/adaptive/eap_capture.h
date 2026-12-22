@@ -43,6 +43,11 @@ void armPin(const uint8_t sha256[32]);
 PinState pinState();
 const char *pinLabel(PinState state);
 
+// True once the TLS tunnel of the current login is finished. The supplicant
+// sends the account password only after that point.
+void resetTunnel();
+bool tunnelOpened();
+
 // Parses one PEM certificate: SHA-256 of its DER and whether it is a CA.
 bool fingerprintPem(const char *pem, uint8_t sha256[32], bool &isCa);
 }  // namespace gw::adaptive::eap

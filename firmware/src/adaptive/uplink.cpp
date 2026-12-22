@@ -77,6 +77,10 @@ esp_err_t stationConfig(const char *ssid, const char *psk, wifi_auth_mode_t mode
 }  // namespace
 
 bool Uplink::start() {
+  const auto onLink = [](void *context, esp_event_base_t, int32_t, void *) {
+    static_cast<Uplink *>(context)->linkUp_.store(true);
+  };
+  if (esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, onLink, this) != ESP_OK) return false;
   // Arduino's STA event handler retries its first failure even with
   // auto-reconnect disabled. Use IDF's netif and own all connection attempts.
   // The setup SoftAP brings Arduino WiFi up first, which already created the
@@ -152,6 +156,8 @@ bool Uplink::hasIp() const {
 
 bool Uplink::connectEnterprise() {
   const auto &p = *login_;
+  eap::resetTunnel();
+  linkUp_.store(false);
   const auto *identity = reinterpret_cast<const unsigned char *>(p.anonymous[0] ? p.anonymous : p.identity);
   const auto *username = reinterpret_cast<const unsigned char *>(p.username);
   const auto *password = reinterpret_cast<const unsigned char *>(p.password);
@@ -264,6 +270,15 @@ void Uplink::failed(uint64_t now, unsigned reason, const char *label, bool auth)
                 unsigned(status_.authFailures), static_cast<unsigned long>(wait), unsigned(retry_.locked()));
   finishHeap();
   phase_ = Phase::Cleanup;
+}
+
+bool Uplink::countsAgainstAccount(unsigned reason) const {
+  enterprise::LoginResult result;
+  result.tunnelOpened = eap::tunnelOpened();
+  result.linkUp = linkUp_.load();
+  result.rejected = reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_802_1X_AUTH_FAILED;
+  result.keyExchange = reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || reason == WIFI_REASON_HANDSHAKE_TIMEOUT;
+  return enterprise::countsAgainstAccount(result);
 }
 
 void Uplink::deferred(uint64_t now, const char *label) {
@@ -412,7 +427,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
       return false;
     }
     if (reason) {
-      failed(now, reason, reasonName(reason), reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_802_1X_AUTH_FAILED);
+      failed(now, reason, reasonName(reason), countsAgainstAccount(reason));
       return false;
     }
     if (hasIp()) {
@@ -429,6 +444,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
         Serial.printf("[EAP] connected, server verified by %s\n", leafPin_ ? "pinned certificate" : "CA chain");
         retry_.reset();
         status_ = {};
+        eap::resetTunnel();  // From here on only a re-authentication opens one.
       }
       status_.state = "connected";
       return true;
@@ -437,7 +453,10 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
       phase_ = Phase::Connecting;
       deadline_ = now + kConnectSeconds;
     }
-    if (now >= deadline_) failed(now, 0, "CONNECT_TIMEOUT", false);
+    if (now >= deadline_) {
+      failed(now, 0, "CONNECT_TIMEOUT", countsAgainstAccount(0));
+      return false;
+    }
     status_.state = "connecting";
     return false;
   }
