@@ -202,6 +202,20 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
     web["pinnedNode"] = site.pinnedNode;
     web["pinnedReason"] = site.pinnedReason;
   }
+  JsonObject backlog = web["backlog"].to<JsonObject>();
+  backlog["unsent"] = site.backlog.unsent;
+  backlog["used"] = site.backlog.used;
+  backlog["capacity"] = site.backlog.capacity;
+  backlog["ready"] = site.backlog.ready();
+  backlog["quarantined"] = site.backlog.quarantined;
+  backlog["unbound"] = site.backlog.unbound;
+  backlog["nodeHeld"] = site.backlog.nodeHeld;
+  backlog["delayed"] = site.backlog.delayed;
+  backlog["filling"] = site.backlog.filling();
+  if (const uint32_t age = site.backlog.oldestAge(adaptive::website::trustedUtc())) {
+    backlog["oldestNode"] = site.backlog.oldestNode;
+    backlog["oldestAgeS"] = age;
+  }
   web["candidatesUnavailable"] = site.candidatesUnavailable;
   web["candidatesTruncated"] = site.candidatesTruncated;
   web["settingsPending"] = site.settingsPending;
@@ -698,6 +712,13 @@ void adaptiveSerialStatus() {
   const auto measured = [](uint32_t bytes) {
     return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
   };
+  const auto &backlog = site.backlog;
+  Serial.printf("OUTPUT: outbox_unsent=%lu outbox_used=%lu/%lu ready=%lu quarantined=%lu unbound=%lu node_held=%lu "
+                "delayed=%lu oldest_node=%u oldest_age_s=%lu filling=%d\n",
+                (unsigned long)backlog.unsent, (unsigned long)backlog.used, (unsigned long)backlog.capacity,
+                (unsigned long)backlog.ready(), (unsigned long)backlog.quarantined, (unsigned long)backlog.unbound,
+                (unsigned long)backlog.nodeHeld, (unsigned long)backlog.delayed, unsigned(backlog.oldestNode),
+                (unsigned long)backlog.oldestAge(adaptive::website::trustedUtc()), int(backlog.filling()));
   Serial.printf("OUTPUT: clock_source=%s clock_refusals=%lu\n", site.clockSource, (unsigned long)site.clockRefusals);
   Serial.printf("OUTPUT: firmware=\"%s\" website_tls_free_before_bytes=%ld website_tls_largest_before_bytes=%ld "
                 "website_tls_exchange_min_bytes=%ld website_tls_open_alloc=%lu website_tls_open_connect_dns=%lu "

@@ -1151,6 +1151,23 @@ static void bindingRowsTests() {
   CHECK(lengths == (std::vector<size_t>{7, 0, 7}) && !unavailable && !tail);
 }
 
+static void backlogTests() {
+  website::Backlog b;
+  CHECK(!b.filling() && !b.oldestAge(1796145327u) && !b.ready());
+  b.capacity = kOutboxSlots;
+  b.unsent = b.used = 511;
+  CHECK(!b.filling());
+  // The warning comes long before the first refusal at half of the ring.
+  b.unsent = b.used = 512;
+  CHECK(b.filling() && b.unsent < kOutboxSlots / 2);
+  b.unsent = 10; b.used = 1792;  // finished records behind one that cannot leave
+  CHECK(b.filling());
+  b.quarantined = 1; b.unbound = 2; b.nodeHeld = 3; b.delayed = 1;
+  CHECK(b.ready() == 3);
+  b.waiting(4, 5000); b.waiting(5, 4000); b.waiting(6, 6000);
+  CHECK(b.oldestNode == 5 && b.oldestAge(4600) == 600 && b.oldestAge(3000) == 0 && b.oldestAge(0) == 0);
+}
+
 static void retryScopeTests() {
   using namespace website;
   // Contract section 10.1, plus the codes it does not name.
@@ -1626,6 +1643,7 @@ int main() {
   websiteTests();
   websiteDurableTests();
   bindingRowsTests();
+  backlogTests();
   retryScopeTests();
   refusalStreakTests();
   refusedFrontTests();

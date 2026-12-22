@@ -305,6 +305,24 @@ inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, Sl
   return box.updateState(record.sequence, state) ? Resolution::Applied : Resolution::StorageError;
 }
 
+// Why records wait on the Gateway, for the operator. Filled by each scan.
+struct Backlog {
+  uint32_t unsent = 0;                 // records that still have to be sent
+  uint32_t used = 0, capacity = 0;     // slots in use, including finished ones behind the first unsent
+  uint32_t quarantined = 0, unbound = 0, nodeHeld = 0, delayed = 0;
+  uint32_t oldestCaptured = 0;         // capture time of the oldest unsent record, UTC seconds
+  uint16_t oldestNode = 0;
+
+  uint32_t ready() const { return unsent - quarantined - unbound - nodeHeld - delayed; }
+  void waiting(uint16_t node, uint32_t captured) {
+    if (!oldestCaptured || captured < oldestCaptured) { oldestCaptured = captured; oldestNode = node; }
+  }
+  // 0 while the clock is not set.
+  uint32_t oldestAge(uint32_t utc) const { return oldestCaptured && utc > oldestCaptured ? utc - oldestCaptured : 0; }
+  // Early enough to act: a node is refused at half of the ring.
+  bool filling() const { return capacity && (unsent >= capacity / 4 || used >= capacity - capacity / 8); }
+};
+
 inline uint32_t retrySeconds(uint32_t previous) {
   return !previous ? 2 : previous >= 150 ? 300 : previous * 2;
 }

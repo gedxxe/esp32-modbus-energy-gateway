@@ -38,6 +38,7 @@ struct View {
   uint32_t clockRefusals = 0;        // network times outside the accepted range
   uint32_t stackMin = 0;  // gw-website task high-water mark, bytes
   uint32_t lostRecords = 0, quarantinedRecords = 0;
+  Backlog backlog;
   uint32_t pinnedSequence = 0;
   uint16_t pinnedNode = 0;
   const char *pinnedReason = nullptr;

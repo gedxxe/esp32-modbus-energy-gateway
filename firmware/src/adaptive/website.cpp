@@ -2283,6 +2283,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   uint32_t stuck[kWindow];
   uint8_t stuckCount = 0;
   bool leading = true, damagedState = false;
+  Backlog backlog;
   uint32_t awaitingMarker = 0, pinnedSequence = 0;
   uint16_t pinnedNode = 0, awaitingNode = 0;
   const char *pinnedReason = nullptr;
@@ -2344,6 +2345,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
           if (!outbox.updateState(uint32_t(seq), recordState)) continue;
         }
         const auto node = record.client;
+        fort::lora_app::Record content;
+        if (fort::lora_app::decode(record.bytes, record.length, content)) backlog.waiting(node, content.captured);
         const char *reason = quarantineReason(record, recordState, generation, tags[node]);
         if (leading) {
           Lock lock;
@@ -2357,20 +2360,24 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
               !eligible[node] ? "node_held" : "awaiting_delivery";
         }
         if (reason) {
+          ++backlog.quarantined;
           ++counts[node].count;
           counts[node].tag = recordState.attachment ? recordState.attachment : record.identityTag;
         } else if (eligible[node]) {
           Lock lock;
           const uint32_t deadline = holds.until(uint32_t(seq));
-          if (now < deadline) nextScan = std::min(nextScan, uint64_t(deadline));
-          else if (seq != completion.sequence) {
+          if (now < deadline) {
+            ++backlog.delayed;
+            nextScan = std::min(nextScan, uint64_t(deadline));
+          } else if (seq != completion.sequence) {
             if (recordState.attachment) {
               record.identityTag = recordState.attachment;
               record.generation = generation;
             }
             found.offer(record);
           }
-        }
+        } else if (!tags[node]) ++backlog.unbound;
+        else ++backlog.nodeHeld;
       }
     }
     if (recordState.retired == Retired::Lost && seq > savedDiagnostics.lostThrough) {
@@ -2422,7 +2429,20 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     quarantineBusy = false;
     windowDirty = moved > 0;
   }
+  backlog.unsent = outbox.unsent();
+  backlog.used = outbox.lastSequence() - outbox.consumed();
+  backlog.capacity = outbox.capacity();
+  static uint64_t nextWarning = 0;
+  if (backlog.filling() && now >= nextWarning) {
+    nextWarning = now + 3600;
+    char message[112];
+    snprintf(message, sizeof(message), "Outbox filling: unsent=%lu used=%lu/%lu oldest_node=%u oldest_age_s=%lu",
+             (unsigned long)backlog.unsent, (unsigned long)backlog.used, (unsigned long)backlog.capacity,
+             unsigned(backlog.oldestNode), (unsigned long)backlog.oldestAge(utc()));
+    logEvent(message);
+  }
   Lock lock;
+  published.backlog = backlog;
   published.lostRecords = lostTotal;
   published.pinnedSequence = pinnedSequence;
   published.pinnedNode = pinnedNode;
