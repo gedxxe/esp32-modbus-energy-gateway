@@ -157,6 +157,16 @@ jobs:
             python tools/check_stack.py "$target" || status=1
           done
           exit "$status"
+      - name: Keep the memory map of the Adaptive build
+        uses: actions/upload-artifact@v7
+        with:
+          name: adaptive-memory-map
+          include-hidden-files: true
+          path: |
+            firmware/.pio/build/heltec_v3_adaptive/firmware.elf
+            firmware/.pio/build/heltec_v3_adaptive/firmware.map
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify flash layout, reserved sequence ledger and archive offsets
         run: python tools/check_flash_layout.py
       - name: Create and verify a source + safe flash-image release
