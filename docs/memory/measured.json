@@ -29,9 +29,9 @@
   "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556
  },
  "staticByOwner": {
-  "Application": 62044,
+  "Application": 62048,
   "Wi-Fi": 18552,
-  "Other libraries": 15681,
+  "Other libraries": 15677,
   "Scheduler": 5324,
   "TCP/IP": 4441
  }
