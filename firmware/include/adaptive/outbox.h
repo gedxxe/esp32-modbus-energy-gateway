@@ -108,6 +108,9 @@ class OutboxFile {
   virtual FileStatus open(size_t &size) = 0;
   // Creates a zero-filled file of exactly `bytes`.
   virtual bool create(size_t bytes) = 0;
+  // Deletes a ring whose creation was interrupted. Must refuse while any
+  // metadata file exists. Backends without this step keep the size error.
+  virtual bool removeUnused() { return false; }
   virtual bool read(size_t offset, uint8_t *bytes, size_t length) = 0;
   virtual bool write(size_t offset, const uint8_t *bytes, size_t length) = 0;
   virtual FileStatus readCursor(uint32_t &value) = 0;
@@ -171,7 +174,13 @@ class Outbox {
       if (cursor != FileStatus::Missing || last != FileStatus::Missing) return "outbox_missing_with_sequence";
       if (!file.create(bytes) || file.open(size) != FileStatus::Present) return "outbox_create_failed";
     }
-    if (size != bytes) return "outbox_size_mismatch";
+    if (size != bytes) {
+      // Creation writes zeros and nothing is acknowledged before it has ended.
+      // A short, empty ring without metadata therefore never held a record.
+      if (size > bytes || cursor != FileStatus::Missing || last != FileStatus::Missing || !zeros(file, size) ||
+          !file.removeUnused()) return "outbox_size_mismatch";
+      if (!file.create(bytes) || file.open(size) != FileStatus::Present || size != bytes) return "outbox_create_failed";
+    }
     if (consumed_ > last_) last_ = consumed_;  // Sequence numbers never move backwards.
     uint8_t slot[kSlotBytes];
     for (size_t i = 0; i < slots_; ++i) {
@@ -202,6 +211,13 @@ class Outbox {
     return nullptr;
   }
 
+  // Errors of begin() that a later attempt can clear: failed file access or a
+  // creation that did not finish. Wrong sizes and ranges stay for the operator.
+  static bool retryable(const char *error) {
+    for (const char *e : {"outbox_open_failed", "outbox_cursor_unreadable", "outbox_read_failed", "outbox_create_failed"})
+      if (!strcmp(error, e)) return true;
+    return false;
+  }
   bool online() const { return online_; }
   // Optional mutual exclusion around index mutation, for a reader on another
   // task (the radio worker's lookup). The flash write and readback run
@@ -486,6 +502,14 @@ class Outbox {
       setFlag(verified_, index, false);
     }
     last_ = sequence;
+  }
+  static bool zeros(OutboxFile &file, size_t size) {
+    uint8_t part[kSlotBytes];
+    for (size_t at = 0; at < size; at += sizeof(part)) {
+      memset(part, 0, sizeof(part));
+      if (!file.read(at, part, size - at < sizeof(part) ? size - at : sizeof(part)) || !empty(part)) return false;
+    }
+    return true;
   }
   template <size_t N> static bool empty(const uint8_t (&s)[N]) {
     for (uint8_t b : s) if (b) return false;

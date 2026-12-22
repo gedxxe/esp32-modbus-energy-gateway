@@ -293,14 +293,15 @@ class FsOutboxFile final : public OutboxFile {
     file_.close();
     const FileStatus status = probe(kOutboxPath, size);
     if (status != FileStatus::Present) return status;
-    file_ = LittleFS.open(kOutboxPath, "r+");
+    file_ = openSmall(kOutboxPath);
     return file_ ? FileStatus::Present : FileStatus::Error;
   }
+  bool removeUnused() override {
+    file_.close();
+    return noMetadata() && LittleFS.remove(kOutboxPath);
+  }
   bool create(size_t bytes) override {
-    size_t ignored = 0;
-    if (probe(kCursorTemp, ignored) != FileStatus::Missing ||
-        probe("/alora/last.tmp", ignored) != FileStatus::Missing ||
-        probe(kStatePath, ignored) != FileStatus::Missing) return false;
+    if (!noMetadata()) return false;
     LittleFS.mkdir("/alora");
     const int fd = exclusiveCreate(kOutboxPath);
     if (fd < 0) return false;
@@ -340,7 +341,7 @@ class FsOutboxFile final : public OutboxFile {
       const FileStatus status = probe(kStatePath, size);
       if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
       if (status == FileStatus::Error) return false;
-      state_ = LittleFS.open(kStatePath, "r+");
+      state_ = openSmall(kStatePath);
       if (!state_) return false;
     }
     if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
@@ -355,7 +356,7 @@ class FsOutboxFile final : public OutboxFile {
         const int fd = exclusiveCreate(kStatePath);
         if (fd < 0 || ::close(fd) != 0) return false;
       }
-      state_ = LittleFS.open(kStatePath, "r+");
+      state_ = openSmall(kStatePath);
     }
     if (!state_ || !state_.seek(index * length) || state_.write(bytes, length) != length) return false;
     state_.flush();
@@ -363,6 +364,19 @@ class FsOutboxFile final : public OutboxFile {
   }
 
  private:
+  // Both files stay open. Every access is one slot or row, so they do not need
+  // the default stream buffer of one 4 KB flash block each.
+  static File openSmall(const char *path) {
+    File f = LittleFS.open(path, "r+");
+    if (f) f.setBufferSize(512);
+    return f;
+  }
+  static bool noMetadata() {
+    size_t ignored = 0;
+    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath})
+      if (probe(path, ignored) != FileStatus::Missing) return false;
+    return true;
+  }
   static bool absolutePath(const char *path, char (&absolute)[64]) {
     strlcpy(absolute, kLittleFsMount, sizeof(absolute));
     return strlcat(absolute, path, sizeof(absolute)) < sizeof(absolute);
@@ -769,6 +783,8 @@ const char *websiteFile(uint16_t node, uint32_t generation, PairingReply &reply)
   return pairingJob(job, reply);
 }
 
+constexpr uint64_t kOutboxRetryUs = 60 * 1000000ull;
+
 void storageTask(void *) {
   StorageStatus s;
   static FsOutboxFile file;
@@ -778,13 +794,17 @@ void storageTask(void *) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "archives");
     if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   }
-  if (!s.mounted) snprintf(s.error, sizeof(s.error), "littlefs_mount_failed");
-  else {
-    outbox.setGuard(lockIndex, unlockIndex, nullptr);
-    if (const char *error = outbox.begin(file)) snprintf(s.error, sizeof(s.error), "%s", error);
-  }
+  outbox.setGuard(lockIndex, unlockIndex, nullptr);
+  bool again = false;
+  const auto openOutbox = [&] {
+    const char *error = s.mounted ? outbox.begin(file) : "littlefs_mount_failed";
+    snprintf(s.error, sizeof(s.error), "%s", error ? error : "");
+    again = error && (!s.mounted || Outbox::retryable(error));
+    outboxReady.store(outbox.online());  // The radio task reads the index only from here on.
+  };
+  openOutbox();
   website::storageInit();
-  outboxReady.store(outbox.online());
+  uint64_t retryAt = nowUs() + kOutboxRetryUs;
   logEvent(outbox.online() ? "Durable outbox online" : "Durable outbox offline; durable records are refused");
   publishStorage(s);
   for (;;) {
@@ -895,6 +915,13 @@ void storageTask(void *) {
           break;
         }
       }
+    }
+    if (again && nowUs() >= retryAt) {
+      // One failed read or a short heap at boot is not final. Never formats.
+      if (!s.mounted) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
+      openOutbox();
+      retryAt = nowUs() + kOutboxRetryUs;
+      if (outbox.online()) logEvent("Durable outbox online after a repeated attempt");
     }
     website::storageTick(outbox, websiteFile);
     publishStorage(s);

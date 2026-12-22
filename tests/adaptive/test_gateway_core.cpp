@@ -324,7 +324,22 @@ struct PowerFile final : OutboxFile {
   bool torn = false;
   bool step() { if (!left) return false; --left; return true; }
   FileStatus open(size_t &size) override { return inner.open(size); }
-  bool create(size_t n) override { return step() && inner.create(n); }
+  // Creation in four writes; the file keeps what was written before the cut.
+  bool create(size_t n) override {
+    if (!step()) return false;
+    inner.create(0);
+    for (unsigned part = 1; part <= 4; ++part) {
+      if (!step()) return false;
+      inner.data.assign(n * part / 4, 0);
+    }
+    return true;
+  }
+  bool removeUnused() override {
+    if (inner.cursorExists || inner.last || !inner.metadata.empty() || !step()) return false;
+    inner.exists = false;
+    inner.data.clear();
+    return true;
+  }
   bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
   bool write(size_t o, const uint8_t *b, size_t n) override {
     if (step()) return inner.write(o, b, n);
@@ -450,6 +465,47 @@ static void stuckNodeTests() {
     CHECK(box.begin(p, 16) == nullptr && box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
     CHECK(box.readState(2, s) && !s.attachment);
   }
+}
+
+static void outboxStartTests() {
+  static Outbox box;
+  const auto record = stored(2, bytes(gasNumber(1)));
+  // Power loss at each step of the creation, also during the repair itself.
+  for (unsigned first = 0; first < 5; ++first) {
+    for (unsigned second = 0; second < 7; ++second) {
+      PowerFile p;
+      p.left = first;
+      const char *error = box.begin(p, 16);
+      CHECK(error && Outbox::retryable(error) && !box.online());
+      p.left = second;
+      error = box.begin(p, 16);
+      CHECK(!error || !box.online());
+      p.left = UINT32_MAX;
+      CHECK(box.begin(p, 16) == nullptr && box.admit(record) == Admit::STORED);
+    }
+  }
+  // Any sign of earlier use keeps the file and the error.
+  for (unsigned sign = 0; sign < 4; ++sign) {
+    PowerFile p;
+    p.inner.create(5 * kSlotBytes);
+    if (sign == 0) p.inner.cursorExists = true;
+    if (sign == 1) p.inner.last = 3;
+    if (sign == 2) p.inner.metadata.resize(16);
+    if (sign == 3) p.inner.data[4 * kSlotBytes] = 'G';
+    const auto before = p.inner.data;
+    CHECK(!strcmp(box.begin(p, 16), "outbox_size_mismatch") && p.inner.data == before && p.inner.exists);
+  }
+  PowerFile large;
+  large.inner.create(17 * kSlotBytes);
+  CHECK(!strcmp(box.begin(large, 16), "outbox_size_mismatch") && !Outbox::retryable("outbox_size_mismatch"));
+  CHECK(!Outbox::retryable("outbox_active_range_invalid") && !Outbox::retryable("outbox_missing_with_sequence"));
+  // One failed open, then a normal attempt in the same boot.
+  MemoryFile f;
+  CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::STORED);
+  f.failOpen = true;
+  CHECK(Outbox::retryable(box.begin(f, 16)) && box.admit(record) == Admit::OFFLINE);
+  f.failOpen = false;
+  CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::ALREADY);
 }
 
 static void sinkTests() {
@@ -1371,6 +1427,7 @@ int main() {
   outboxTests();
   outboxIndexTests();
   stuckNodeTests();
+  outboxStartTests();
   sinkTests();
   provisioningTests();
   accessTests();
