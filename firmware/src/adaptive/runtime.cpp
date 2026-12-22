@@ -464,6 +464,8 @@ ClientState *clientTable = nullptr;     // Radio worker only (StationSink storag
 ClientState *published = nullptr;       // Copies for HTTP, under viewMutex.
 uint16_t publishedCount = 0;            // Under viewMutex.
 GatewayStatus view;            // Under viewMutex.
+RecordPage recordPage;         // Written by the storage task, see PageTickets.
+PageTickets pageTickets;       // Web server task only.
 StorageStatus storageView;     // Under viewMutex.
 CommandResult result;          // Under viewMutex.
 char *provisionCsv = nullptr;  // Heap, only while a provisioning command is pending.
@@ -896,8 +898,8 @@ void storageTask(void *) {
           break;
         }
         case JobType::READ: {
-          static RecordPage page;
-          page = RecordPage{};
+          RecordPage &page = recordPage;
+          page.count = 0;
           page.ok = outbox.online();
           page.lastSequence = outbox.lastSequence(); page.consumed = outbox.consumed();
           page.oldest = outbox.oldestRetained();
@@ -911,7 +913,7 @@ void storageTask(void *) {
                                                                page.identityTags[pos]);
             ++page.count;
           }
-          xQueueOverwrite(pageQ, &page);
+          xQueueOverwrite(pageQ, &job.id);
           break;
         }
       }
@@ -1241,7 +1243,7 @@ bool start() {
   sessionMutex = xSemaphoreCreateMutex();
   storageQ = xQueueCreate(6, sizeof(StorageJob));
   completionQ = xQueueCreate(8, sizeof(Completion));
-  pageQ = xQueueCreate(1, sizeof(RecordPage));
+  pageQ = xQueueCreate(1, sizeof(uint32_t));
   pairingQ = xQueueCreate(1, sizeof(PairingReply *));
   if (!website::init() || !logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
       !storageQ || !completionQ || !pageQ || !pairingQ)
@@ -1427,14 +1429,19 @@ void wakeWebsiteStorage() {
   xQueueSend(storageQ, &job, 0);
 }
 
-bool records(uint32_t after, RecordPage &out) {
-  if (!storageQ || !pageQ) return false;
-  xQueueReset(pageQ);
+const RecordPage *records(uint32_t after) {
+  if (!storageQ || !pageQ) return nullptr;
   StorageJob job;
   job.type = JobType::READ;
+  job.id = pageTickets.issue();
   job.value = after;
-  if (xQueueSend(storageQ, &job, 0) != pdTRUE) return false;
-  return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
+  if (xQueueSend(storageQ, &job, 0) != pdTRUE) return nullptr;
+  const TickType_t start = xTaskGetTickCount(), limit = pdMS_TO_TICKS(5000);
+  const bool ready = pageTickets.answered([&](uint32_t &ticket) {
+    const TickType_t spent = xTaskGetTickCount() - start;
+    return spent < limit && xQueueReceive(pageQ, &ticket, limit - spent) == pdTRUE;
+  });
+  return ready ? &recordPage : nullptr;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
 const char *clientCommit() { return "8da957ce3559611b13aa9241a086476d99b5a55a"; }

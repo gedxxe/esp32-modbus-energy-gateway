@@ -17,6 +17,7 @@
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
+#include "adaptive/record_page.h"
 #include "adaptive/station_sink.h"
 #include "adaptive/uplink_policy.h"
 #include "adaptive/website_contract.h"
@@ -1192,6 +1193,75 @@ static void bindingRowsTests() {
   CHECK(lengths == (std::vector<size_t>{7, 0, 7}) && !unavailable && !tail);
 }
 
+// One shared page, a storage task that serves requests in order and may be
+// slow, and an answer box that holds the latest ticket.
+static void pageTicketTests() {
+  struct Job { uint32_t ticket, after; };
+  struct Storage {
+    std::vector<Job> jobs;
+    RecordPage page;
+    std::vector<uint32_t> box;
+    void serve() {  // one request
+      page.oldest = jobs.front().after;
+      box = {jobs.front().ticket};
+      jobs.erase(jobs.begin());
+    }
+  };
+  {
+    // Request A times out and B follows. The answer to A arrives first.
+    Storage s;
+    PageTickets tickets;
+    s.jobs.push_back({tickets.issue(), 100});
+    CHECK(!tickets.answered([](uint32_t &) { return false; }));  // the storage task does not answer
+    s.jobs.push_back({tickets.issue(), 200});
+    CHECK(tickets.answered([&](uint32_t &t) { s.serve(); t = s.box[0]; return true; }));
+    CHECK(s.page.oldest == 200 && s.jobs.empty());  // no request is left that could write the page
+    // The answer to A was already waiting when B was sent.
+    s.jobs.push_back({tickets.issue(), 300});
+    s.serve();
+    const uint32_t old = s.box[0];
+    s.jobs.push_back({tickets.issue(), 400});
+    bool first = true;
+    CHECK(tickets.answered([&](uint32_t &t) {
+      if (first) { first = false; t = old; return true; }
+      s.serve(); t = s.box[0]; return true;
+    }));
+    CHECK(s.page.oldest == 400 && s.jobs.empty());
+    // Only the late answer comes: the page must not be read.
+    s.jobs.push_back({tickets.issue(), 500});
+    s.serve();
+    s.jobs.push_back({tickets.issue(), 600});
+    first = true;
+    CHECK(!tickets.answered([&](uint32_t &t) { if (!first) return false; first = false; t = s.box[0]; return true; }));
+  }
+  {
+    // Any speed of the storage task: a page is read only when it belongs to
+    // the request and nothing is left to write it.
+    Storage s;
+    PageTickets tickets;
+    unsigned shown = 0, refused = 0;
+    uint32_t seed = 1;
+    for (uint32_t after = 1; after <= 5000; ++after) {
+      if (s.jobs.size() < 6) {
+        s.jobs.push_back({tickets.issue(), after});
+        seed = seed * 1103515245u + 12345u;
+        unsigned steps = (seed >> 16) % 5;
+        const bool ready = tickets.answered([&](uint32_t &t) {
+          if (!s.box.empty()) { t = s.box[0]; s.box.clear(); return true; }
+          if (!steps || s.jobs.empty()) return false;
+          --steps;
+          s.serve(); t = s.box[0]; s.box.clear();
+          return true;
+        });
+        if (ready) { ++shown; CHECK(s.page.oldest == after && s.jobs.empty()); }
+        else ++refused;
+      }
+      if (after % 3 == 0 && !s.jobs.empty()) s.serve();  // while no page is being read
+    }
+    CHECK(shown > 1000 && refused > 100);
+  }
+}
+
 static void backlogTests() {
   website::Backlog b;
   CHECK(!b.filling() && !b.oldestAge(1796145327u) && !b.ready());
@@ -1755,6 +1825,7 @@ int main() {
   websiteDurableTests();
   bindingRowsTests();
   backlogTests();
+  pageTicketTests();
   retryScopeTests();
   refusalStreakTests();
   refusedFrontTests();

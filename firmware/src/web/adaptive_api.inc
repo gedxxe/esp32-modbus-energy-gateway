@@ -314,8 +314,9 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
       httpd_query_key_value(query, "after", value, sizeof(value)) == ESP_OK)
     after = strtoul(value, nullptr, 10);
-  static adaptive::RecordPage page;
-  if (!adaptive::records(after, page)) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
+  const adaptive::RecordPage *found = adaptive::records(after);
+  if (!found) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
+  const adaptive::RecordPage &page = *found;
   streamHeaders(req);
   adaptive::HeapSpan span(adaptive::HeapOp::Records);
   char head[160];
