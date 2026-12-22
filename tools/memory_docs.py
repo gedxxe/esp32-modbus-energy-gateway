@@ -260,7 +260,7 @@ def address_map(m, b):
     brace(marks[names[0]][0], marks[names[1]][1], "SRAM0", 992)
     brace(marks[names[2]][0], marks[names[6]][1], "SRAM1: one memory on both buses, 416 KiB", 992)
     brace(marks[names[7]][0], marks[names[8]][1], "SRAM2", 992)
-    brace(marks[names[5]][0], marks[names[7]][1], "heap: areas are tried in the order 1, 2, 3, 4", 1050)
+    brace(marks[names[5]][0], marks[names[7]][1], "heap: tried in the order 1 to 4", 1050)
     # RTC memory, drawn apart because it is not part of the 512 KiB
     y = 70 + 512 * KIB * scale + 38
     f.text(x + w / 2, y - 10, "RTC memory, 2 × 8 KiB", 17, bold=True, anchor="middle")
@@ -455,13 +455,13 @@ def overlap(m, b):
 def tls(b):
     t = json.loads((DATA / "tls-session.json").read_text(encoding="utf-8"))
     f = Figure("tls", 1200, 540, "Heap use of one HTTPS session", b["captions"]["tls"])
-    left, right, y0, y1 = 110, 1150, 30, 480
+    left, right, y0, y1 = 90, 1150, 56, 480
     top = 25000
     py = lambda n: y1 - (y1 - y0) * n / top
     for n in range(0, top + 1, 5000):
         f.line([(left, py(n)), (right, py(n))], "#d9d9d9" if n else INK, 0.8 if n else 1.2)
         f.text(left - 12, py(n) + 5, f"{n // 1000}", 16, anchor="end")
-    f.text(44, (y0 + y1) / 2, "TLS heap in use (× 10^{3} B)", 17, anchor="middle", rotate=-90)
+    f.text(40, 28, "TLS heap in use (× 10^{3} B)", 17)
     series = t["series"]
     count = len(series[0]["high"])
     px = lambda i: left + (right - left) * i / count

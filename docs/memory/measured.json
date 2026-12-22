@@ -1,10 +1,10 @@
 {
  "code": 73984,
  "codeInDram": 57600,
- "data": 26610,
- "bss": 79272,
+ "data": 26034,
+ "bss": 79848,
  "dataStart": 1070162176,
- "bssStart": 1070188792,
+ "bssStart": 1070188216,
  "heapStart": 1070268064,
  "heap": [
   235632,
@@ -17,6 +17,7 @@
  "symbols": {
   "_ZN2gw12_GLOBAL__N_111chunkBufferE": 1024,
   "_ZN2gw12_GLOBAL__N_14logsE": 3584,
+  "_ZN2gw8adaptive12_GLOBAL__N_110recordPageE": 1108,
   "_ZN2gw8adaptive12_GLOBAL__N_14viewE": 568,
   "_ZN2gw8adaptive12_GLOBAL__N_15localE": 568,
   "_ZN2gw8adaptive12_GLOBAL__N_16outboxE": 33856,
@@ -25,8 +26,7 @@
   "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s": 568,
   "_ZZN2gw12_GLOBAL__N_114adaptiveStatusEP9httpd_reqE1s": 568,
   "_ZZN2gw12_GLOBAL__N_120adaptiveSerialStatusEvE1s": 568,
-  "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556,
-  "_ZN2gw8adaptive12_GLOBAL__N_110recordPageE": 1108
+  "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556
  },
  "staticByOwner": {
   "Application": 61884,
