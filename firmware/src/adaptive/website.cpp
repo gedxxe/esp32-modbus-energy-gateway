@@ -1171,75 +1171,65 @@ IngestReply ingest(const Credentials &config, const char *body, size_t size, con
 
 bool forwardDurable(const Credentials &config, const NetworkStatus &gateway, Backoff &retry) {
   if (!retry.ready(seconds())) return false;
-  static StoredRecord records[kWindow];  // Website task only.
-  uint8_t count;
+  static StoredRecord record;  // Website task only.
+  auto &card = scratch.card;
   {
     Lock lock;
     if (completion.sequence || quarantineBusy) return false;
-    count = windowCount;
-    for (uint8_t i = 0; i < count; ++i) records[i] = window[i];
+    const auto sendable = [&](const StoredRecord &r) {
+      return holds.ready(r, seconds()) && !pendingLocked(r.client, gateway.generationTag) &&
+          bindingLocked(gateway.generationTag, r.client, card) && r.generation == gateway.generationTag &&
+          r.identityTag && r.identityTag == card.fingerprint;
+    };
+    uint8_t order[kWindow], next = 0;
+    holds.order(window, windowCount, order);
+    while (next < windowCount && !sendable(window[order[next]])) ++next;
+    if (next == windowCount) return false;
+    record = window[order[next]];
+    inFlight = record.sequence;
   }
-  uint8_t order[kWindow];
-  {
+  auto &event = scratch.event;
+  auto &body = scratch.transfer;
+  const size_t n = buildDurableEvent(record, card.identity, event) ?
+      ingestRequest(record.client, event, body, sizeof(body)) : 0;
+  if (!n) {
     Lock lock;
-    holds.order(records, count, order);
-  }
-  for (uint8_t i = 0; i < count; ++i) {
-    const StoredRecord &record = records[order[i]];
-    auto &card = scratch.card;
-    {
-      Lock lock;
-      if (quarantineBusy || !holds.ready(record, seconds()) ||
-          pendingLocked(record.client, gateway.generationTag) ||
-          !bindingLocked(gateway.generationTag, record.client, card) ||
-          record.generation != gateway.generationTag || !record.identityTag || record.identityTag != card.fingerprint)
-        continue;
-      inFlight = record.sequence;
-    }
-    auto &event = scratch.event;
-    auto &body = scratch.transfer;
-    const size_t n = buildDurableEvent(record, card.identity, event) ?
-        ingestRequest(record.client, event, body, sizeof(body)) : 0;
-    if (!n) {
-      Lock lock;
-      inFlight = 0;
-      completion.sequence = record.sequence;
-      completion.node = record.client;
-      completion.profileMismatch = true;
-      windowDirty = true;
-      wakeWebsiteStorage();
-      return true;
-    }
-    const IngestReply reply = ingest(config, body, n, event);
-    if (reply.status == kNotStarted) {
-      Lock lock;
-      inFlight = 0;
-      return true;
-    }
-    if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
-    {
-      Lock lock;
-      inFlight = 0;
-      const Verdict verdict = judge(holds, refusals, record, reply.action, reply.status, reply.retryAfter, seconds());
-      if (verdict.retire != Retired::None) {
-        completion.sequence = record.sequence;
-        completion.node = record.client;
-        completion.kind = verdict.retire;
-        strlcpy(completion.event, event.id, sizeof(completion.event));
-        strlcpy(completion.code, reply.code, sizeof(completion.code));
-        retry.reset();
-      } else {
-        forwards[record.client].state = reply.action == Delivery::HoldRecord ? "event_too_early" :
-            reply.action == Delivery::HoldNode ? "held_by_website" : "retrying";
-        windowDirty = true;
-        if (verdict.wait) retry.retry(seconds(), verdict.minimum);
-        if (refusals.open())
-          strlcpy(published.error, "website_refuses_every_record", sizeof(published.error));
-      }
-    }
+    inFlight = 0;
+    completion.sequence = record.sequence;
+    completion.node = record.client;
+    completion.profileMismatch = true;
+    windowDirty = true;
+    wakeWebsiteStorage();
     return true;
   }
-  return false;
+  const IngestReply reply = ingest(config, body, n, event);
+  if (reply.status == kNotStarted) {
+    Lock lock;
+    inFlight = 0;
+    return true;
+  }
+  if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
+  {
+    Lock lock;
+    inFlight = 0;
+    const Verdict verdict = judge(holds, refusals, record, reply.action, reply.status, reply.retryAfter, seconds());
+    if (verdict.retire != Retired::None) {
+      completion.sequence = record.sequence;
+      completion.node = record.client;
+      completion.kind = verdict.retire;
+      strlcpy(completion.event, event.id, sizeof(completion.event));
+      strlcpy(completion.code, reply.code, sizeof(completion.code));
+      retry.reset();
+    } else {
+      forwards[record.client].state = reply.action == Delivery::HoldRecord ? "event_too_early" :
+          reply.action == Delivery::HoldNode ? "held_by_website" : "retrying";
+      windowDirty = true;
+      if (verdict.wait) retry.retry(seconds(), verdict.minimum);
+      if (refusals.open())
+        strlcpy(published.error, "website_refuses_every_record", sizeof(published.error));
+    }
+  }
+  return true;
 }
 
 bool forwardTelemetry(const Credentials &config, const NetworkStatus &gateway, uint16_t &next, Backoff &retry) {
