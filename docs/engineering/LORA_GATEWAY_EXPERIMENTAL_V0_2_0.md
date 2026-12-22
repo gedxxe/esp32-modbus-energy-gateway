@@ -39,29 +39,36 @@ When the dashboard is not reachable (for example a laptop whose security policy 
 
 ## Forwarding rules (audit fix, 2026-12-16)
 
-The forwarder uses a window of eight records. It skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
+The forwarder uses a window of eight records. A node does not fill it while a record of another node is waiting. After an answer that is not an acceptance, the next attempt starts behind that record and prefers another node. The forwarder skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
 
 | Ingest response | Gateway action |
 | --- | --- |
 | 200 or 201 with the submitted event ID | Mark accepted. |
-| 400 `INVALID_IOT_EVENT` or 409 `EVENT_CONFLICT` | Mark rejected and record the event ID and reason. |
-| 425 `IOT_EVENT_TOO_EARLY` | Hold the individual record for `Retry-After` seconds, defaulting to 60. |
+| 400 `INVALID_IOT_EVENT` or 409 `EVENT_CONFLICT` | Mark rejected and record the event ID and reason. After five different records in a row without an acceptance, keep the record and hold it instead. |
+| 425 `IOT_EVENT_TOO_EARLY` | Hold the individual record for at least `Retry-After` seconds. The delay starts at 60 seconds and doubles up to 900. |
 | 403, 404, or 503 `IOT_GAS_NOT_READY` | Hold the node until a successful sync re-evaluates it. |
-| Other responses, invalid receipts and transport failures | Retry across the Gateway with backoff and honor `Retry-After`. |
+| Any other 4xx except 401, 408 and 429 | Hold the individual record with the same growing delay. Never release it. |
+| 401, 408, 429, 5xx, other responses, invalid receipts and transport failures | Retry across the Gateway with backoff and honor `Retry-After`. |
 
-Durable records enter the ring with the last known Client fingerprint. The storage owner verifies the NVS copy of each reported fingerprint and retries storage errors. Version 1 slots read with tag zero. A zero tag, a tag that differs from the current binding, or an unconfirmed previous network generation puts the record in quarantine. An unbound record with a known tag can wait for its binding. A corrected fingerprint is evaluated when the Gateway processes the report or completes a sync, including an unchanged binding snapshot. Attach and discard run on the storage owner and appear in the engineering log.
+A 5xx can come from one record. A record with three server errors is held as soon as the website accepts another one. When five different records in a row were refused, further refusals also use the shared backoff. The count of five is kept in RAM.
 
-The radio acknowledges a durable sample only after verified outbox readback. The Gateway's local quota is half the ring per node. At quota, the Gateway reports `quota_not_admitted` and leaves the wire v7 ACK bit clear. The Client sees `MISSING` and retains the record.
+Durable records enter the ring with the last known Client fingerprint. The storage owner verifies the NVS copy of each reported fingerprint and retries storage errors. Version 1 slots read with tag zero. A zero tag, a tag that differs from the current binding, or an unconfirmed previous network generation puts the record in quarantine. When a node reports its first fingerprint under a credential, its unsent records with tag zero from the same credential get that fingerprint as their attachment. An unbound record with a known tag can wait for its binding. A corrected fingerprint is evaluated when the Gateway processes the report or completes a sync, including an unchanged binding snapshot. Attach and discard run on the storage owner and appear in the engineering log.
 
-The release cursor advances over a contiguous prefix of accepted, rejected, operator-discarded or confirmed lost records. A slot with invalid CRC or framing requires three failed validation reads across at least two boots before the Gateway counts it as lost. Transient I/O errors leave the record pending. Verified completion markers prevent repeated POSTs after the cursor stalls or the Gateway restarts. An ambiguous HTTP outcome or a reset before the local marker can cause a replay. The website deduplicates by device ID and event ID and returns a matching 200 receipt.
+The radio acknowledges a durable sample only after verified outbox readback. The Gateway's local quota is half the ring per node and counts only records that still have to be sent. When seven eighths of the ring are unsent, a node with more than 32 unsent records is refused earlier, so that the others keep their place. At quota, the Gateway reports `quota_not_admitted` and leaves the wire v7 ACK bit clear. The Client sees `MISSING` and retains the record.
+
+The release cursor advances over a contiguous prefix of accepted, rejected, operator-discarded or confirmed lost records. A slot with invalid CRC or framing requires three failed validation reads across at least two boots, or a full day of failed reads within one boot, before the Gateway counts it as lost. Transient I/O errors leave the record pending. Verified completion markers prevent repeated POSTs after the cursor stalls or the Gateway restarts. An ambiguous HTTP outcome or a reset before the local marker can cause a replay. The website deduplicates by device ID and event ID and returns a matching 200 receipt.
 
 ### Outbox recovery and memory pressure
 
-An open, metadata or legacy ring read error leaves the existing file in place. Initial creation requires a confirmed missing ring with no committed or staged cursor or last sequence. An interrupted creation that leaves a short file requires operator recovery. The Gateway gives an explicit size or open error and leaves the file available for inspection.
+An open, metadata or legacy ring read error leaves the existing file in place. Initial creation requires a confirmed missing ring with no committed or staged cursor or last sequence. An interrupted creation leaves a short file. It is deleted and created again only if it holds nothing but zeros and no cursor, last-sequence or state file exists. In all other cases the Gateway gives an explicit size or open error and leaves the file available for inspection. A failed read, open or creation is tried again every 60 seconds. The filesystem is not formatted by a retry.
 
 A record that cannot be converted for its bound card is held as `record_profile_mismatch`. The verified disposition records the reason and the payload remains byte-for-byte intact. A later compatible binding can be attached through the same quarantine command. Discard requires the operator command. Firmware from before this re-audit cannot interpret the new disposition flag. Resolve or export held records before rolling back. The Website panel identifies the sequence and node blocking contiguous release and shows the reason when known.
 
-A durable head can still pin completed capacity behind it until resolved. A half-full ring exposes that head even if no quarantine applies. A damaged disposition or payload can require offline recovery. Independently reclaiming completed capacity, redundant disposition storage, and splitting large scans across storage turns remain open. The current scan yields periodically, but flash latency can still delay admission and card lookup under load.
+A durable head that cannot be sent pins the completed capacity behind it. When the ring is three quarters full and at least 64 completed records wait behind such records, the storage task copies up to eight of them per pass to the end of the ring, verifies each copy and then discards the original. A power loss in between can leave the record twice; the website accepts the repeat. Eight slots stay free for these copies. A ring that was already completely full before this version cannot move a record: attach or discard the held records with the quarantine commands. A half-full ring exposes the head even if no quarantine applies.
+
+A state row with a wrong checksum is written again as empty after three scans, and its record is sent again. A failed file access never leads to a write. Redundant disposition storage and splitting large scans across storage turns remain open.
+
+`status` and `/api/status` show the backlog: unsent records, ring use, the oldest unsent record with its node and age, and the number of records that are ready, in quarantine, without a binding, held for their node or delayed. The event log gets a warning once per hour from a quarter of the ring on. The current scan yields periodically, but flash latency can still delay admission and card lookup under load.
 
 When heap falls below the TLS preflight threshold the firmware releases optional candidates and checks again, including just before opening the TLS connection. The verified bindings remain available. Sync includes both counters for each reported node, including zero to clear a counter. If the bounded request does not fit available heap, the next sync starts at the first unsent node. Nodes without an authenticated metrics snapshot are omitted. The website merges by node and retains the previous counters for omitted nodes. The current website sends `Retry-After` as delta-seconds.
 
@@ -99,6 +106,17 @@ Forwarding of power readings over LoRa needs a meter and was not repeated on thi
 - TLS opens share an exponential retry delay across sync, binding and forwarding, starting at 2 seconds and capping at 300 seconds. An open that succeeds resets this delay. Sync and forwarding retain their operation-specific retry and server `Retry-After` handling.
 
 The 12 KiB floor is an admission and allocation budget. A first v0.2.2 bench build used a 16 KiB floor (70,400 bytes). With AP+STA up the Gateway had 67.6 to 69.2 KB free and skipped every TLS open.
+
+### Heap admission and retry after the 2026-12-22 rework
+
+These rules replace the 66,304-byte limit and the shared retry above. The limits are derived from host and Client measurements. They have not been measured on a Gateway board.
+
+- One exchange needs 50,176 free bytes: 37 KiB for the peak of one HTTPS session and 12 KiB for the other tasks. A sync also needs a largest block of 17,396 bytes for one full TLS record, and an upload one of 12,276 bytes. In addition, 26 KiB must be free in blocks of at least 2,600 bytes, because many small pieces cannot hold a certificate check. All limits are in `website_heap.h`.
+- A refusal for low memory, or memory that runs out while a connection is opened, waits 10 seconds and leaves the network backoff unchanged. An 802.1X login follows the same rule.
+- When a sync or a login is refused only for the largest block for ten minutes, one attempt per minute runs with the block limit of an upload. `/api/status` counts the sync attempts as `syncRescues`.
+- Website exchanges, RADIUS logins, pairing jobs and provisioning take turns. A pairing request waits up to 4 seconds for its turn and then answers 503. A login can keep the turn for up to 40 seconds. A login that the access point or RADIUS server starts by itself cannot be delayed and can overlap with an exchange.
+- The status page and the log are sent in parts through one 1 KiB buffer.
+- A binding row that cannot be read is skipped and counted as `skippedBindings`. Its node keeps the previous binding.
 
 ### v0.2.2 bench (2026-12-17)
 

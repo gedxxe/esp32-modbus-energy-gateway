@@ -117,18 +117,34 @@ Until SNTP or `wifi-time` provides a trusted time, the system clock is raised
 to one day before the build date. Only the supplicant's certificate date
 check uses this floor. Records, website exchanges and pairing downloads wait
 for SNTP, which runs once PEAP is up, or for `wifi-time <unix-seconds>`.
+
+SNTP uses a saved host first, then the time server that the site's DHCP server
+offers, then the public pool. If the site blocks the public pool and its DHCP
+offers no time server, enter `wifi-ntp <host>`; `wifi-ntp clear` removes it. A
+time before the build date is refused, and so is a time more than a day behind
+one that a website answer has confirmed. The next source is then tried.
+`status` shows `clock_source` and `clock_refusals`.
 No profile field or certificate is forwarded to the website. Stored station
 credentials are protected by the same on-device access assumptions as existing
 gateway provisioning data.
 
 The gateway retries failed PEAP connections after a jittered exponential delay,
-starting at 30 seconds and capped at 15 minutes. `AUTH_FAIL` and
-`802_1X_AUTH_FAILED` count toward the three-failure limit. AP, association and
-handshake timeouts have separate reason codes. After three authentication
+starting at 30 seconds and capped at 15 minutes. A failure counts toward the
+three-failure limit only if the outer TLS tunnel was open in that attempt,
+because no password is sent before that. A RADIUS outage, a certificate problem
+or short memory therefore does not lock the login. AP, association and
+handshake timeouts have separate reason codes. The count is kept in RAM: every
+restart allows three more attempts with the same password. After three authentication
 failures the gateway keeps using the PSK fallback until reboot or a change of
 enterprise login. Stop a bench session at the limit before attempting new
 credentials. The gateway logs heap samples for the PEAP exchange and exposes the
 HTTPS minimum and task stack high-water marks through `status`.
+
+A login or certificate probe starts only with enough free heap. The check comes
+before the Gateway leaves the PSK fallback, so a refusal does not interrupt it.
+Enter `heap` to print the free heap before and after the last request of each
+class (sync, upload, binding, RADIUS login, pairing and pages) and the lowest
+value seen.
 
 Upload the downloaded `gateway_credentials.json` under **Website**. The Gateway
 connects to the `endpoint` in that file. A compatible deployment serves the
