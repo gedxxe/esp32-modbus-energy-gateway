@@ -48,11 +48,6 @@ constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-// 12 KiB is left for the other tasks. Bench (v0.2.2, Heltec V3.4, AP+STA):
-// 67.6-69.2 KB free before TLS, so a 16 KiB reserve (70,400 B) never admitted.
-constexpr TlsHeapBudget kTlsBudget{
-    tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 12 * 1024};
-constexpr size_t kHeapReserve = kTlsBudget.reserve;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
@@ -545,19 +540,19 @@ struct Http {
 HeapBlocks tlsHeap() {
   multi_heap_info_t info{};
   heap_caps_get_info(&info, kHeapCaps);
-  HeapBlocks heap{info.total_free_bytes, info.largest_free_block, 0};
-  if (kTlsBudget.admits(heap) || heap.free < kTlsBudget.minimumFree() || heap.largest < kTlsBudget.in) return heap;
-  // Account for separate allocations when IN and OUT cannot share the
-  // largest block. Most exchanges use the fast path above.
+  HeapBlocks heap;
+  heap.free = info.total_free_bytes;
+  heap.largest = info.largest_free_block;
+  return heap;
+}
+// Walks all blocks inside the allocator's lock: once per exchange, not in a loop.
+size_t usableHeap() {
   HeapBlocks blocks;
   heap_caps_walk(kHeapCaps, [](walker_heap_into_t, walker_block_info_t block, void *context) {
     if (!block.used) static_cast<HeapBlocks *>(context)->add(block.size);
     return true;
   }, &blocks);
-  heap.free = std::min(heap.free, blocks.free);
-  heap.largest = std::min(heap.largest, blocks.largest);
-  heap.second = blocks.second;
-  return heap;
+  return blocks.usable;
 }
 
 void dropCandidateCache() {
@@ -567,13 +562,13 @@ void dropCandidateCache() {
   published.candidatesTruncated = false;
 }
 
-bool ensureTlsHeap(HeapBlocks &heap) {
-  return tlsHeadroom([&] { heap = tlsHeap(); return kTlsBudget.admits(heap); }, dropCandidateCache);
+bool ensureTlsHeap(HeapBlocks &heap, const TlsHeapBudget &budget) {
+  return tlsHeadroom([&] { heap = tlsHeap(); return budget.admits(heap); }, dropCandidateCache);
 }
 
 void noteHeapSkip(const HeapBlocks &heap) {
-  Serial.printf("[Website] TLS skipped: internal free=%u largest=%u second=%u\n",
-                unsigned(heap.free), unsigned(heap.largest), unsigned(heap.second));
+  Serial.printf("[Website] TLS skipped: internal free=%u largest=%u usable=%u\n",
+                unsigned(heap.free), unsigned(heap.largest), unsigned(heap.usable));
   Lock lock;
   ++published.heapSkips;
 }
@@ -617,7 +612,7 @@ struct ResponseHeaders {
 // memory was short. The server and the path were not contacted.
 constexpr int kNotStarted = -2;
 
-int openPost(Http &http, const Credentials &config, const char *body, size_t length,
+int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
   const auto refuse = [] { pacing.refused(seconds()); return kNotStarted; };
   if (!length || length > kSyncRequestMax) return 0;
@@ -657,7 +652,13 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   if (!headers) return refuse();
   http.lowWater.start();
   HeapBlocks heap;
-  if (!ensureTlsHeap(heap)) {
+  if (!ensureTlsHeap(heap, budget)) {
+    noteHeapSkip(heap);
+    // Uploads need a smaller block than a sync and may still run.
+    return kUploadBudget.admits(heap) ? kNotStarted : refuse();
+  }
+  heap.usable = usableHeap();
+  if (!layoutAdmits(heap)) {
     noteHeapSkip(heap);
     return refuse();
   }
@@ -704,7 +705,7 @@ int post(const Credentials &config, const char *body, size_t length, size_t *res
   Http http;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int64_t declared = 0;
-  const int code = openPost(http, config, body, length, deadline, declared, headers);
+  const int code = openPost(http, config, kUploadBudget, body, length, deadline, declared, headers);
   if (retryAfter) *retryAfter = headers.retryAfter;
   if (code <= 0 || !responseSize) return code;
   // Status-only node holds remain node holds even if their error body is large.
@@ -847,7 +848,7 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_
     setState("sync_error", false, "sync_request_capacity");
     return SyncResult::Failed;
   }
-  const int code = openPost(http, config, scratch.transfer, length, deadline, declared, headers);
+  const int code = openPost(http, config, kSyncBudget, scratch.transfer, length, deadline, declared, headers);
   if (code == kNotStarted) return SyncResult::NotStarted;
   if (code != 200) {
     httpError("sync", code);
@@ -1182,7 +1183,7 @@ void task(void *) {
   uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
-  uint64_t nextSync = 0, nextBindAt = 0;
+  uint64_t nextSync = 0, nextBindAt = 0, syncHeapAt = 0;
   Backoff syncRetry, durableRetry;
   bool wasConnected = false, invalidCa = false;
   bool liveTurn = false;
@@ -1225,7 +1226,7 @@ void task(void *) {
     applyClockFloor();
     const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
       HeapBlocks heap;
-      return ensureTlsHeap(heap);
+      return ensureTlsHeap(heap, kSyncBudget);
     });
     if (staUp && !wasConnected) {
       configTime(0, 0, "pool.ntp.org", "time.google.com");
@@ -1260,7 +1261,7 @@ void task(void *) {
     HeapTurn turn(heapAdmission(), HeapUser::Website);
     if (!turn.enter()) continue;
     HeapBlocks heap;
-    if (!ensureTlsHeap(heap)) {
+    if (!ensureTlsHeap(heap, kUploadBudget)) {
       noteHeapSkip(heap);
       pacing.refused(seconds());
       setState("heap_wait", running, "website_low_heap");
@@ -1271,14 +1272,18 @@ void task(void *) {
       cacheFailed = false;
       syncRetry.retry(seconds());
     }
-    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds())) {
+    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds()) &&
+        seconds() >= syncHeapAt) {
       switch (sync(remote, gateway, currentRevision, poll)) {
         case SyncResult::Done:
           nextSync = seconds() + poll;
           syncRetry.reset();
           break;
         case SyncResult::Failed: syncRetry.retry(seconds()); break;
-        case SyncResult::NotStarted: setState("heap_wait", running, "website_low_heap"); break;
+        case SyncResult::NotStarted:
+          syncHeapAt = seconds() + ExchangePacing::kHeapWait;
+          setState("heap_wait", running, "website_low_heap");
+          break;
       }
       continue;
     }

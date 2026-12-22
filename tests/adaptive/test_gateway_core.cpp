@@ -771,10 +771,22 @@ static void websiteSyncTests() {
   CHECK(tls.admits({67648, 34804, 0}));  // v0.2.2 bench, AP+STA, before TLS.
   CHECK(!tls.admits({66303, 34804, 0}));
   CHECK(tls.admits({tls.minimumFree(), benchLargest, benchSecond}));
+  // Limits of the firmware. The idle range after 802.1X (57.6 KB) must pass.
+  CHECK(kSyncBudget.minimumFree() == 50176 && kUploadBudget.minimumFree() == 50176);
+  CHECK(kSyncBudget.admits({50176, 17396, 0}) && !kSyncBudget.admits({50175, 34804, 34804}));
+  CHECK(!kSyncBudget.admits({65536, 17395, 17395}) && kUploadBudget.admits({65536, 12276, 0}));
+  CHECK(!kUploadBudget.admits({65536, 12275, 12275}) && kSyncBudget.admits({57600, 17396, 0}));
   HeapBlocks blocks;
   for (size_t bytes : {benchSecond, benchLargest, size_t(1024), benchLargest}) blocks.add(bytes);
   CHECK(blocks.largest == benchLargest && blocks.second == benchLargest &&
         blocks.free == 2 * benchLargest + benchSecond + 1024);
+  CHECK(blocks.usable == 2 * benchLargest + benchSecond && layoutAdmits(blocks));
+  HeapBlocks pieces;  // 50 KB free in small pieces next to one 20 KB block
+  for (unsigned i = 0; i < 30; ++i) pieces.add(1024);
+  pieces.add(20 * 1024);
+  CHECK(kSyncBudget.admits({pieces.free + 4096, pieces.largest, 0}) && !layoutAdmits(pieces));
+  pieces.add(6 * 1024);
+  CHECK(layoutAdmits(pieces));
   char counters[80];
   CHECK(syncCounters(counters, 0, 0));
   CHECK(!strcmp(counters, ",\"quota_not_admitted\":0,\"quarantined_records\":0"));
