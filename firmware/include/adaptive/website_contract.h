@@ -139,10 +139,6 @@ class ForwardingHolds {
     for (const auto &h : records_) if (seq && h.sequence == seq) return h.deadline;
     return 0;
   }
-  void holdRecord(uint32_t seq, uint64_t now, uint32_t delay) {
-    if (!seq) return;
-    setDeadline(entry(seq), now + (delay == UINT32_MAX ? kFirstHold : delay));
-  }
   // The record was refused for a reason the contract does not name. It is kept
   // and tried again after a delay that doubles with every refusal.
   void deferRecord(uint32_t seq, uint16_t client, uint64_t now, uint32_t minimum = 0) {

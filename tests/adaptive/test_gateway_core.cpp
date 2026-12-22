@@ -956,9 +956,9 @@ static void websiteTests() {
   StoredRecord first{}, next{}, other{};
   first.client = next.client = 2; first.sequence = 1; next.sequence = 2;
   other.client = 3; other.sequence = 3;
-  holds.holdRecord(first.sequence, 100, 68);
+  holds.deferRecord(first.sequence, 2, 100, 68);
   CHECK(!holds.ready(first, 167) && holds.ready(first, 168) && holds.ready(next, 100));
-  holds.holdRecord(next.sequence, 100, UINT32_MAX);
+  holds.deferRecord(next.sequence, 2, 100);
   CHECK(!holds.ready(next, 159) && holds.ready(next, 160));
   holds.holdNode(2);
   CHECK(!holds.ready(first, 200) && !holds.ready(next, 200) && holds.ready(other, 100));
@@ -971,17 +971,17 @@ static void websiteTests() {
   // and a cursor advance clears every hold at or below it.
   ForwardingHolds bounded;
   const uint32_t cap = uint32_t(ForwardingHolds::kRecordHolds);
-  for (uint32_t seq = 1; seq <= cap; ++seq) bounded.holdRecord(seq, 1000, 100 + seq);
+  for (uint32_t seq = 1; seq <= cap; ++seq) bounded.deferRecord(seq, 2, 1000, 100 + seq);
   CHECK(bounded.until(1) == 1101 && bounded.until(cap) == 1100 + cap);
-  bounded.holdRecord(cap + 1, 1000, 500);
+  bounded.deferRecord(cap + 1, 2, 1000, 500);
   CHECK(bounded.until(1) == 0 && bounded.until(2) == 1102 && bounded.until(cap + 1) == 1500);
-  bounded.holdRecord(2, 1000, 50);
-  CHECK(bounded.until(2) == 1050);
+  bounded.deferRecord(2, 2, 1000);  // second refusal: the delay doubles
+  CHECK(bounded.until(2) == 1120);
   bounded.releasedThrough(1, 10);
   CHECK(bounded.until(2) == 0 && bounded.until(10) == 0 && bounded.until(11) == 1111);
   bounded.released(11);
   CHECK(bounded.until(11) == 0 && bounded.until(cap + 1) == 1500);
-  bounded.holdRecord(0, 1000, 10);
+  bounded.deferRecord(0, 2, 1000, 10);
   CHECK(bounded.until(0) == 0);
   uint32_t delay = 0;
   Backoff backoff;
