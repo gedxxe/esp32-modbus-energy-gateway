@@ -1077,7 +1077,7 @@ void enterpriseProfileAndRetry() {
   strcpy(v1.login.username, "public-fixture");
   strcpy(v1.login.password, "fixture-only");
   Profile stored;
-  memcpy(&stored, &v1, kV1Bytes);
+  memcpy(static_cast<void *>(&stored), &v1, kV1Bytes);  // a v1 record is read as raw bytes
   CHECK(stored.version == 1 && !stored.valid());
   CHECK(stored.upgradeV1() && stored.version == 2 && !strcmp(stored.ssid, kV1Ssid));
   CHECK(!strcmp(stored.login.username, "public-fixture"));
