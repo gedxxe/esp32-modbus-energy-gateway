@@ -467,6 +467,108 @@ static void stuckNodeTests() {
   }
 }
 
+static void damagedStateTests() {
+  static Outbox box;
+  PowerFile p;
+  CHECK(box.begin(p, 16) == nullptr);
+  for (uint32_t n = 0; n < 3; ++n) CHECK(box.admit(stored(uint16_t(2 + n), bytes(gasNumber(n)))) == Admit::STORED);
+  SlotState s;
+  s.retired = Retired::Accepted;
+  CHECK(box.updateState(1, s) && box.updateState(3, s));
+  p.inner.metadata[4] ^= 1;  // row of record 1
+  CHECK(box.begin(p, 16) == nullptr);
+  CHECK(box.inspectState(1, s) == SlotRead::Damaged && box.inspectState(3, s) == SlotRead::Valid);
+  CHECK(!box.noteDamagedState(1) && !box.noteDamagedState(1) && box.inspectState(1, s) == SlotRead::Damaged);
+  CHECK(box.noteDamagedState(1) && box.inspectState(1, s) == SlotRead::Valid && s.retired == Retired::None);
+  StoredRecord r;
+  CHECK(box.read(1, r) && box.readState(3, s) && s.retired == Retired::Accepted);
+  // A failed file access is reported as such and nothing is written.
+  struct Unreadable final : OutboxFile {
+    PowerFile &f; bool fail = false;
+    explicit Unreadable(PowerFile &file) : f(file) {}
+    FileStatus open(size_t &n) override { return f.open(n); }
+    bool create(size_t n) override { return f.create(n); }
+    bool read(size_t o, uint8_t *b, size_t n) override { return f.read(o, b, n); }
+    bool write(size_t o, const uint8_t *b, size_t n) override { return f.write(o, b, n); }
+    FileStatus readCursor(uint32_t &v) override { return f.readCursor(v); }
+    bool writeCursor(uint32_t v) override { return f.writeCursor(v); }
+    bool readState(size_t i, uint8_t *b, size_t n) override { return !fail && f.readState(i, b, n); }
+    bool writeState(size_t i, const uint8_t *b, size_t n) override { return f.writeState(i, b, n); }
+    FileStatus readLast(uint32_t &v) override { return f.readLast(v); }
+    bool writeLast(uint32_t v) override { return f.writeLast(v); }
+  } unreadable(p);
+  CHECK(box.begin(unreadable, 16) == nullptr);
+  unreadable.fail = true;
+  CHECK(box.inspectState(1, s) == SlotRead::IoError);
+
+  // A slot that stays unreadable is given up after a day without a restart.
+  PowerFile d;
+  CHECK(box.begin(d, 16) == nullptr);
+  for (uint32_t n = 0; n < 3; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+  d.inner.data[30] ^= 1;
+  SlotState first, second;
+  constexpr uint64_t day = Outbox::kDamagedSeconds;
+  for (uint64_t now = 1000; now < 1000 + day; now += 600)
+    CHECK(box.inspect(1, r) == SlotRead::Damaged && box.noteDamaged(1, first, now) && first.retired == Retired::None);
+  // A slot that starts to fail later gets its own full day.
+  d.inner.data[kSlotBytes + 30] ^= 1;
+  CHECK(box.noteDamaged(2, second, 1000 + day - 10) && box.noteDamaged(2, second, 1000 + day) &&
+        box.noteDamaged(2, second, 1000 + day) && second.failedReads == 3 && second.retired == Retired::None);
+  CHECK(box.noteDamaged(2, second, 1000 + 2 * day - 10) && second.retired == Retired::Lost);
+  CHECK(box.noteDamaged(1, first, 1000 + 2 * day) && first.retired == Retired::Lost);
+  CHECK(box.readState(1, s) && s.retired == Retired::Lost && !s.failedOnTwoBoots);
+  // One good read in between starts again.
+  SlotState third;
+  CHECK(box.noteDamaged(3, third, 5000));
+  third = {};
+  CHECK(box.updateState(3, third));
+  for (unsigned i = 0; i < 3; ++i) CHECK(box.noteDamaged(3, third, 5000 + 2 * day));
+  CHECK(third.failedReads == 3 && third.retired == Retired::None);
+}
+
+// Power loss at every write between the radio ACK and the website receipt. A
+// record reported as stored is still there, or its delivery was recorded.
+static void powerLossTests() {
+  static Outbox box;
+  for (unsigned torn = 0; torn < 2; ++torn) {
+    for (unsigned cut = 0; cut < 160; ++cut) {
+      PowerFile p;
+      CHECK(box.begin(p, 8) == nullptr);
+      p.left = cut;
+      p.torn = torn;
+      std::map<uint32_t, bool> acknowledged;  // gas number -> website receipt was given
+      const auto pass = [&] {
+        for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+          SlotState s;
+          StoredRecord r;
+          if (!box.readState(seq, s) || s.retired != Retired::None || !box.read(seq, r)) continue;
+          app::Record a;
+          CHECK(app::decode(r.bytes, r.length, a));
+          acknowledged[uint32_t(a.gas.total)] = true;
+          s.retired = Retired::Accepted;
+          box.updateState(seq, s);
+        }
+        uint32_t release = box.consumed();
+        for (uint32_t seq = release + 1; seq <= box.lastSequence(); ++seq) {
+          SlotState s;
+          if (box.readState(seq, s)) release = Outbox::contiguousRelease(release, seq, s.retired);
+        }
+        box.consume(release);
+      };
+      for (uint32_t n = 0; n < 30; ++n) {
+        if (box.admit(stored(uint16_t(2 + n % 3), bytes(gasNumber(n)))) == Admit::STORED) acknowledged[n];
+        if (n % 3 == 2) pass();
+        if (!p.left) break;
+      }
+      p.left = UINT32_MAX;
+      CHECK(box.begin(p, 8) == nullptr);
+      pass();
+      for (const auto &a : acknowledged) CHECK(a.second);
+      CHECK(box.unsent() == 0 && box.admit(stored(2, bytes(gasNumber(99)))) == Admit::STORED);
+    }
+  }
+}
+
 static void outboxStartTests() {
   static Outbox box;
   const auto record = stored(2, bytes(gasNumber(1)));
@@ -1454,6 +1556,8 @@ int main() {
   outboxIndexTests();
   stuckNodeTests();
   outboxStartTests();
+  damagedStateTests();
+  powerLossTests();
   sinkTests();
   provisioningTests();
   accessTests();

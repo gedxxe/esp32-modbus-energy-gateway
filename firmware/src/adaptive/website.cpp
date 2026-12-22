@@ -2242,7 +2242,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   // Records that cannot be sent now, with only finished ones before them.
   uint32_t stuck[kWindow];
   uint8_t stuckCount = 0;
-  bool leading = true;
+  bool leading = true, damagedState = false;
   uint32_t awaitingMarker = 0, pinnedSequence = 0;
   uint16_t pinnedNode = 0, awaitingNode = 0;
   const char *pinnedReason = nullptr;
@@ -2271,7 +2271,13 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       continue;
     }
     SlotState recordState;
-    if (!outbox.readState(uint32_t(seq), recordState)) {
+    const SlotRead disposition = outbox.inspectState(uint32_t(seq), recordState);
+    if (disposition != SlotRead::Valid) {
+      if (disposition == SlotRead::Damaged && !damagedState) {
+        damagedState = true;
+        if (outbox.noteDamagedState(uint32_t(seq)))
+          Serial.printf("[Outbox] state row of record %lu was damaged and is written again\n", (unsigned long)seq);
+      }
       leading = false;
       if (head) {
         pinnedSequence = uint32_t(seq);
@@ -2290,8 +2296,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
       }
       if (result == SlotRead::Damaged) {
-        if (recordState.failedReads < 3 || !recordState.failedOnTwoBoots)
-          outbox.noteDamaged(uint32_t(seq), recordState);
+        outbox.noteDamaged(uint32_t(seq), recordState, now);
       } else if (result == SlotRead::Valid && nodeId(record.client)) {
         if (recordState.failedReads) {
           recordState.failedReads = 0;

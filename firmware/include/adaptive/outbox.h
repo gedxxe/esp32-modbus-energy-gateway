@@ -377,22 +377,33 @@ class Outbox {
 
   bool read(uint32_t sequence, StoredRecord &out) { return inspect(sequence, out) == SlotRead::Valid; }
 
-  bool readState(uint32_t sequence, SlotState &out) {
+  bool readState(uint32_t sequence, SlotState &out) { return inspectState(sequence, out) == SlotRead::Valid; }
+  SlotRead inspectState(uint32_t sequence, SlotState &out) {
     out = {};
-    if (!online_ || sequence <= consumed_ || sequence > last_) return false;
+    if (!online_ || sequence <= consumed_ || sequence > last_) return SlotRead::IoError;
     uint8_t row[kOutboxStateBytes];
-    if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) return false;
-    if (empty(row)) return true;
+    if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) return SlotRead::IoError;
+    if (empty(row)) return SlotRead::Valid;
     if (get32(row + 12) != crc32(row, 12) || row[8] > uint8_t(Retired::Lost) ||
-        row[9] > 3 || row[10] > 1 || row[11] > 1) return false;
+        row[9] > 3 || row[10] > 1 || row[11] > 1) return SlotRead::Damaged;
     if (get32(row) == sequence) out = {get32(row + 4), Retired(row[8]), row[9], bool(row[10]), bool(row[11])};
     setFlag(retired_, (sequence - 1) % slots_, out.retired != Retired::None);
-    return true;
+    return SlotRead::Valid;
+  }
+  // Call once per scan with the first damaged state row. The third report in a
+  // row for the same record writes an empty row. The record is then sent again,
+  // which the website accepts. A failed file access must not come here.
+  bool noteDamagedState(uint32_t sequence) {
+    if (badState_ != sequence) { badState_ = sequence; badStateReads_ = 0; }
+    if (++badStateReads_ < 3) return false;
+    badStateReads_ = 0;
+    return updateState(sequence, {});
   }
 
   bool updateState(uint32_t sequence, const SlotState &state) {
     if (!online_ || sequence <= consumed_ || sequence > last_ || !writeRow(sequence, state)) return false;
     setFlag(retired_, (sequence - 1) % slots_, state.retired != Retired::None);
+    if (!state.failedReads) setFlag(failedThisBoot_, (sequence - 1) % slots_, false);  // readable again
     return true;
   }
 
@@ -415,15 +426,20 @@ class Outbox {
 
  public:
 
-  bool noteDamaged(uint32_t sequence, SlotState &state) {
+  // A slot is lost after three failed reads on two boots, or within one boot
+  // when it is still unreadable a day after the latest slot started to fail.
+  static constexpr uint64_t kDamagedSeconds = 24 * 3600;
+  bool noteDamaged(uint32_t sequence, SlotState &state, uint64_t now = 0) {
     const size_t index = (sequence - 1) % slots_;
     SlotState next = state;
     if (next.failedReads && !flag(failedThisBoot_, index)) next.failedOnTwoBoots = true;
     if (next.failedReads < 3) ++next.failedReads;
-    if (next.failedReads == 3 && next.failedOnTwoBoots) next.retired = Retired::Lost;
+    const bool longFailed = flag(failedThisBoot_, index) && now >= damagedSince_ + kDamagedSeconds;
+    if (next.failedReads == 3 && (next.failedOnTwoBoots || longFailed)) next.retired = Retired::Lost;
     if (next.failedReads == state.failedReads && next.failedOnTwoBoots == state.failedOnTwoBoots &&
         next.retired == state.retired) return true;
     if (!updateState(sequence, next)) return false;
+    if (!flag(failedThisBoot_, index)) damagedSince_ = now;
     setFlag(failedThisBoot_, index, true);
     state = next;
     return true;
@@ -525,6 +541,9 @@ class Outbox {
   bool online_ = false;
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
+  uint32_t badState_ = 0;
+  uint8_t badStateReads_ = 0;
+  uint64_t damagedSince_ = 0;
   Entry entries_[kOutboxSlots] = {};
   Bits present_{}, verified_{}, failedThisBoot_{};
   Bits retired_{};  // storage owner only; follows the state rows
