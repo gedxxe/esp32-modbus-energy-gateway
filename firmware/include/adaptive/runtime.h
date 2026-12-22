@@ -78,6 +78,14 @@ struct GatewayStatus {
   bool psram = false;       // Always false on the Heltec V3.4 (ESP32-S3FN8 has no PSRAM).
 };
 
+// The part of GatewayStatus that the website and storage tasks need.
+struct NetworkStatus {
+  bool configured = false;
+  uint16_t network = 0, gateway = 0, population = 0;
+  uint32_t generationTag = 0, frequencyKhz = 0;
+  char region[sizeof(GatewayStatus::region)] = {};
+};
+
 struct CommandResult {
   uint32_t id = 0;
   bool done = false, ok = false;
@@ -89,6 +97,7 @@ struct CommandResult {
 bool start();
 void wakeWebsiteStorage();
 bool status(GatewayStatus &out);
+bool status(NetworkStatus &out);
 // Copies one registry position under the snapshot lock.
 bool client(uint16_t position, ClientState &out);
 // Copies the CSV (bounded) and queues verification + NVS write. Returns the id.

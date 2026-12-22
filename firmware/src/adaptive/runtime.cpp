@@ -903,7 +903,7 @@ void storageTask(void *) {
           page.ok = outbox.online();
           page.lastSequence = outbox.lastSequence(); page.consumed = outbox.consumed();
           page.oldest = outbox.oldestRetained();
-          GatewayStatus gateway;
+          NetworkStatus gateway;
           const uint32_t generation = status(gateway) ? gateway.generationTag : 0;
           for (uint32_t seq = std::max(job.value + 1, page.oldest ? page.oldest : 1);
                page.ok && seq && seq <= page.lastSequence && page.count < kRecordPage; ++seq) {
@@ -1277,6 +1277,18 @@ bool status(GatewayStatus &out) {
   if (!viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
   out = view;
   out.storage = storageView;
+  xSemaphoreGive(viewMutex);
+  return true;
+}
+bool status(NetworkStatus &out) {
+  if (!viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+  out.configured = view.configured;
+  out.network = view.network;
+  out.gateway = view.gateway;
+  out.population = view.population;
+  out.generationTag = view.generationTag;
+  out.frequencyKhz = view.frequencyKhz;
+  memcpy(out.region, view.region, sizeof(out.region));
   xSemaphoreGive(viewMutex);
   return true;
 }

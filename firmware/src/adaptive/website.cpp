@@ -896,7 +896,7 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool makeSync(const GatewayStatus &gateway, size_t &length) {
+bool makeSync(const NetworkStatus &gateway, size_t &length) {
   auto &body = scratch.transfer;
   {
     View diagnostics;
@@ -968,7 +968,7 @@ void syncedLocked(uint32_t requestRevision);
 
 enum class SyncResult { Done, Failed, NotStarted, BlockTooSmall };
 
-SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const TlsHeapBudget &budget,
+SyncResult sync(const Credentials &config, const NetworkStatus &gateway, const TlsHeapBudget &budget,
                 uint32_t requestRevision, uint32_t &poll) {
   ResponseHeaders headers;
   Http http(HeapOp::Sync);
@@ -1120,7 +1120,7 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
   return SyncResult::Done;
 }
 
-bool radioClient(const GatewayStatus &gateway, uint16_t id, ClientState &out) {
+bool radioClient(const NetworkStatus &gateway, uint16_t id, ClientState &out) {
   if (!nodeId(id) || id == gateway.gateway) return false;
   const uint16_t pos = uint16_t(id - 1 - (id > gateway.gateway));
   return client(pos, out) && out.id == id;
@@ -1131,7 +1131,7 @@ const char *fingerprint(const Card &card, const ClientState &c) {
   return card.fingerprint == c.deviceFingerprint ? "match" : "mismatch";
 }
 
-bool usableBinding(const GatewayStatus &gateway, uint16_t id, Card &card, ClientState &c) {
+bool usableBinding(const NetworkStatus &gateway, uint16_t id, Card &card, ClientState &c) {
   if (!radioClient(gateway, id, c)) return false;
   Lock lock;
   return !pendingLocked(id, gateway.generationTag) && bindingLocked(gateway.generationTag, id, card);
@@ -1172,7 +1172,7 @@ IngestReply ingest(const Credentials &config, const char *body, size_t size, con
   return reply;
 }
 
-bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
+bool forwardDurable(const Credentials &config, const NetworkStatus &gateway, Backoff &retry) {
   if (!retry.ready(seconds())) return false;
   static StoredRecord records[kWindow];  // Website task only.
   uint8_t count;
@@ -1245,7 +1245,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
   return false;
 }
 
-bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next, Backoff &retry) {
+bool forwardTelemetry(const Credentials &config, const NetworkStatus &gateway, uint16_t &next, Backoff &retry) {
   if (!gateway.population || !retry.ready(seconds())) return false;
   for (uint16_t examined = 0; examined < gateway.population; ++examined) {
     const uint16_t pos = next++ % gateway.population;
@@ -1352,7 +1352,7 @@ void task(void *) {
   Backoff syncRetry, durableRetry;
   bool wasConnected = false, invalidCa = false;
   bool liveTurn = false;
-  static GatewayStatus gateway;
+  static NetworkStatus gateway;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(250));
     uint32_t currentRevision, syncRevision;
@@ -2148,7 +2148,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       prefs.end();
       bool eligible = false;
       BindIntent action = BindIntent::NodeOccupied;
-      GatewayStatus gateway;
+      NetworkStatus gateway;
       if (status(gateway)) {
         Lock lock;
         eligible = pendingLocked(bindNode, gateway.generationTag) && published.online &&
@@ -2174,7 +2174,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   }
   fileTurn.leave();
   uint32_t generation = 0;
-  GatewayStatus gateway;
+  NetworkStatus gateway;
   if (status(gateway) && gateway.configured) generation = gateway.generationTag;
 
   // A live report is eventually persisted even if that node has no durables.
