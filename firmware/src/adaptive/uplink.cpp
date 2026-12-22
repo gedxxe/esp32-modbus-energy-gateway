@@ -242,7 +242,6 @@ bool Uplink::cleanup(uint64_t now) {
   const auto error = esp_wifi_sta_enterprise_disable();
   if (error != ESP_OK) {
     status_.state = "cleanup_failed";
-    turn_.leave();  // The login is over; a failing teardown must not block other requests.
     Serial.printf("[EAP] teardown failed: %s\n", esp_err_to_name(error));
     cleanupAt_ = now + enterprise::Retry::kFirstDelay;
     return false;
@@ -282,13 +281,23 @@ bool Uplink::countsAgainstAccount(unsigned reason) const {
   return enterprise::countsAgainstAccount(result);
 }
 
-void Uplink::deferred(uint64_t now, const char *label) {
-  turn_.leave();
-  const auto wait = retry_.defer(now);
-  status_.reason = 0;
-  status_.reasonLabel = label;
-  Serial.printf("[EAP] login not started: %s retry_s=%lu\n", label, static_cast<unsigned long>(wait));
-  phase_ = Phase::Cleanup;
+// The login cannot start now. The fallback network stays connected; if the
+// station has left it already, the teardown returns to it.
+bool Uplink::stay(uint64_t now, unsigned reason, bool turn) {
+  if (turn) {
+    turn_.leave();
+    logHeap("admission", heap_caps_get_minimum_free_size(kHeapCaps));
+    status_.reason = 0;
+    status_.reasonLabel = "LOW_HEAP";
+    Serial.printf("[EAP] login not started: LOW_HEAP retry_s=%lu\n", static_cast<unsigned long>(retry_.defer(now)));
+  }
+  if (phase_ == Phase::Prepare) {
+    if (turn) phase_ = Phase::Cleanup;
+    return false;
+  }
+  phase_ = Phase::Fallback;
+  status_.state = "backoff";
+  return fallback(now, reason);
 }
 
 bool Uplink::fallback(uint64_t now, unsigned reason) {
@@ -309,12 +318,16 @@ bool Uplink::fallback(uint64_t now, unsigned reason) {
   return up;
 }
 
-bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
+bool Uplink::tick(uint64_t now, bool clockReady, HeapVerdict (*heap)()) {
   if (!station_) { status_.state = "station_unavailable"; return false; }
   if (replace_) {
-    // A probe holds the heap turn and the capture as well, so it is ended the same way.
-    if (phase_ == Phase::Connecting || phase_ == Phase::Online || phase_ == Phase::Learning) phase_ = Phase::Cleanup;
-    if (phase_ == Phase::Cleanup && !cleanup(now)) return false;
+    if (needsTeardown(phase_)) {
+      // The turn ends here even if the teardown has to be repeated. The pin
+      // stays armed until the supplicant has stopped.
+      finishHeap();
+      phase_ = Phase::Cleanup;
+      if (!cleanup(now)) return false;
+    }
     phase_ = Phase::Fallback;
     // The failure count follows one account on one SSID: re-saving the same
     // login cannot clear it, a different network or login starts fresh.
@@ -349,7 +362,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     }
     pending_.reset();
     replace_ = false;
-    if (!sameLogin) retry_.reset();
+    if (!sameLogin) { retry_.reset(); blockWait_.completed(); }
     status_ = {};
     status_.authFailures = retry_.authFailures();
   }
@@ -373,22 +386,25 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     if (phase_ == Phase::Connecting || phase_ == Phase::Online) {
       learnRequested_ = false;
       Serial.println("[EAP-LEARN] refused: enterprise login active; run wifi-enterprise-clear first");
+    } else if (!turn_.enter()) {
+      // Another operation is using the memory; try on the next tick.
+      return phase_ == Phase::Prepare ? false : fallback(now, disconnectReason_.exchange(0));
+    } else if (heap() == HeapVerdict::Short) {
+      learnRequested_ = false;
+      logHeap("learn-admission", heap_caps_get_minimum_free_size(kHeapCaps));
+      Serial.println("[EAP-LEARN] refused: LOW_HEAP");
+      turn_.leave();
+      phase_ = Phase::Fallback;
+      pskAt_ = 0;
+      return false;
     } else if (phase_ != Phase::Prepare) {
       // Leave any fallback network first; connect on the next tick.
+      turn_.leave();
       esp_wifi_disconnect();
       phase_ = Phase::Prepare;
       return false;
-    } else if (!turn_.enter()) {
-      return false;  // Another operation is using the memory; try on the next tick.
     } else {
       learnRequested_ = false;
-      if (!heapReady()) {
-        logHeap("learn-admission", heap_caps_get_minimum_free_size(kHeapCaps));
-        Serial.println("[EAP-LEARN] refused: LOW_HEAP");
-        turn_.leave();
-        phase_ = Phase::Fallback;
-        return false;
-      }
       if (!eap::arm()) {
         Serial.println("[EAP-LEARN] refused: no memory for the capture");
         turn_.leave();
@@ -445,6 +461,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
         logHeap("associated", heap_caps_get_minimum_free_size(kHeapCaps));
         Serial.printf("[EAP] connected, server verified by %s\n", leafPin_ ? "pinned certificate" : "CA chain");
         retry_.reset();
+        blockWait_.completed();
         status_ = {};
         eap::resetTunnel();  // From here on only a re-authentication opens one.
       }
@@ -468,17 +485,21 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
                     !clockReady ? "needs_time" : retry_.locked() ? "locked" : "backoff";
     return fallback(now, reason);
   }
-  if (phase_ != Phase::Prepare) {
-    esp_wifi_disconnect();
-    phase_ = Phase::Prepare;
-    status_.state = "preparing";
-    return false;
+  const bool turn = turn_.enter();
+  const HeapVerdict verdict = turn ? heap() : HeapVerdict::Short;
+  switch (loginStep(phase_ != Phase::Prepare, turn, blockWait_.admits(verdict, now))) {
+    case LoginStep::Stay: return stay(now, reason, turn);
+    case LoginStep::Prepare:
+      turn_.leave();
+      esp_wifi_disconnect();
+      phase_ = Phase::Prepare;
+      status_.state = "preparing";
+      return false;
+    case LoginStep::Start: break;
   }
-  if (!turn_.enter()) return false;  // Another operation is using the memory; try on the next tick.
-  if (!heapReady()) {
-    logHeap("admission", heap_caps_get_minimum_free_size(kHeapCaps));
-    deferred(now, "LOW_HEAP");
-    return false;
+  if (verdict == HeapVerdict::BlockTooSmall) {
+    Serial.println("[EAP] login with a small largest block");
+    blockWait_.started(now);
   }
   logHeap("before", heap_caps_get_minimum_free_size(kHeapCaps));
   heapBefore_ = sampleHeap();

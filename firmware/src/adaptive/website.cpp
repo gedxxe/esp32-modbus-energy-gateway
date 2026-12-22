@@ -716,8 +716,8 @@ struct ResponseHeaders {
   }
 };
 
-// Returned instead of an HTTP status when the exchange was not started because
-// memory was short. The server and the path were not contacted.
+// Returned instead of an HTTP status when the exchange was not started, or the
+// connection was not opened, because memory was short. No request was sent.
 constexpr int kNotStarted = -2;
 // The same, but an upload would have been admitted: only the block for a full
 // record is missing.
@@ -782,6 +782,7 @@ int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget,
     return refuse();
   }
   http.attempted = true;
+  const uint32_t failuresBefore = failedAllocations.load();
   const esp_err_t err = esp_http_client_open(http.handle, int(length));
   {
     Lock lock;
@@ -793,11 +794,15 @@ int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget,
     const int socketError = esp_http_client_get_errno(http.handle);
     const esp_err_t detail = esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
     noteOpenFailure(detail ? detail : err, tlsCode, tlsFlags, socketError);
-    pacing.failed(seconds());
+    // Memory that ran out here says nothing about the server or the path.
+    const bool memory = failedAllocations.load() != failuresBefore;
+    if (memory) pacing.refused(seconds());
+    else pacing.failed(seconds());
     if (std::exchange(certificateDate, false)) networkClock.distrust();
     Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
                   esp_err_to_name(err), socketError, unsigned(-tlsCode), unsigned(tlsFlags),
                   unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
+    if (memory) return kNotStarted;
     return 0;
   }
   pacing.opened();
@@ -1305,7 +1310,7 @@ void task(void *) {
   websiteTask = xTaskGetCurrentTaskHandle();
   if (heap_caps_register_failed_alloc_callback(onFailedAllocation) != ESP_OK)
     Serial.println("[Website] allocation failures are not counted");
-  SyncRescue rescue;
+  BlockWait blockWait;
   uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, ntpSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
@@ -1356,7 +1361,8 @@ void task(void *) {
     applyClockFloor();
     const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
       HeapBlocks heap;
-      return ensureTlsHeap(heap, kSyncBudget);
+      if (ensureTlsHeap(heap, kSyncBudget)) return HeapVerdict::Ready;
+      return kUploadBudget.admits(heap) ? HeapVerdict::BlockTooSmall : HeapVerdict::Short;
     });
     if (staUp && !wasConnected) {
       networkClock.connected();
@@ -1405,11 +1411,11 @@ void task(void *) {
     }
     if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds()) &&
         seconds() >= syncHeapAt) {
-      const bool lastResort = !kSyncBudget.admits(heap) && rescue.due(seconds());
+      const bool lastResort = !kSyncBudget.admits(heap) && blockWait.due(seconds());
       const ExchangePacing pacingBefore = pacing;
       const uint32_t failuresBefore = failedAllocations.load();
       if (lastResort) {
-        rescue.started(seconds());
+        blockWait.started(seconds());
         Serial.printf("[Website] sync with a small block: internal free=%u largest=%u\n", unsigned(heap.free),
                       unsigned(heap.largest));
         Lock lock;
@@ -1422,14 +1428,14 @@ void task(void *) {
         pacing.refused(seconds());
         result = SyncResult::NotStarted;
       }
-      if (result == SyncResult::Done || (result == SyncResult::Failed && !lastResort)) rescue.cleared();
       switch (result) {
         case SyncResult::Done:
+          blockWait.completed();
           nextSync = seconds() + poll;
           syncRetry.reset();
           break;
         case SyncResult::Failed: syncRetry.retry(seconds()); break;
-        case SyncResult::BlockTooSmall: rescue.blocked(seconds()); [[fallthrough]];
+        case SyncResult::BlockTooSmall: blockWait.blocked(seconds()); [[fallthrough]];
         case SyncResult::NotStarted:
           syncHeapAt = seconds() + ExchangePacing::kHeapWait;
           setState("heap_wait", running, "website_low_heap");

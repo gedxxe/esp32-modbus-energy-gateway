@@ -3,6 +3,7 @@
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/heap_admission.h"
 #include "adaptive/heap_trace.h"
+#include "adaptive/uplink_policy.h"
 #include "adaptive/website.h"
 #include <esp_netif.h>
 #include <atomic>
@@ -15,21 +16,21 @@ class Uplink {
   bool start();
   void setEnterprise(std::unique_ptr<enterprise::Profile> profile);
   void setPsk(const WifiSettings &profile);
-  bool tick(uint64_t now, bool clockReady, bool (*heapReady)());
+  bool tick(uint64_t now, bool clockReady, HeapVerdict (*heap)());
   const EnterpriseStatus &status() const { return status_; }
   // Learn the RADIUS chain with a throwaway identity (see eap_capture.h).
   // An empty SSID uses the saved enterprise profile's SSID.
   void requestLearn(const char *ssid);
 
  private:
-  enum class Phase { Fallback, Prepare, Connecting, Online, Cleanup, Learning };
+  using Phase = UplinkPhase;
   bool connectEnterprise();
   bool connectLearn();
   void reportLearn(unsigned reason);
   bool cleanup(uint64_t now);
   void failed(uint64_t now, unsigned reason, const char *label, bool auth);
   bool countsAgainstAccount(unsigned reason) const;
-  void deferred(uint64_t now, const char *label);
+  bool stay(uint64_t now, unsigned reason, bool turn);
   bool fallback(uint64_t now, unsigned reason);
   bool hasIp() const;
   void finishHeap();
@@ -42,6 +43,7 @@ class Uplink {
   std::unique_ptr<char[]> radiusCa_;  // CA chain mode only; a pinned certificate needs just pin_
   WifiSettings psk_;
   enterprise::Retry retry_;
+  BlockWait blockWait_;
   EnterpriseStatus status_;
   HeapLowWater heap_;
   HeapTurn turn_{heapAdmission(), HeapUser::RadiusLogin};  // held from admission to the end of a login

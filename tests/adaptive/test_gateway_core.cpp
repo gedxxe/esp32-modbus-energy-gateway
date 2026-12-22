@@ -18,6 +18,7 @@
 #include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
 #include "adaptive/station_sink.h"
+#include "adaptive/uplink_policy.h"
 #include "adaptive/website_contract.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
@@ -1170,28 +1171,55 @@ static void heapRefusalTests() {
   CHECK(login.fail(now, false, 0) == enterprise::Retry::kFirstDelay);
 }
 
-static void syncRescueTests() {
+static void uplinkPolicyTests() {
+  using namespace website;
+  using P = UplinkPhase;
+  // A profile change in any phase: a held turn always ends in the teardown.
+  for (P phase : {P::Fallback, P::Prepare, P::Connecting, P::Online, P::Cleanup, P::Learning}) {
+    CHECK(!holdsTurn(phase) || needsTeardown(phase));
+    CHECK(needsTeardown(phase) == (phase != P::Fallback && phase != P::Prepare));
+  }
+  CHECK(holdsTurn(P::Learning) && holdsTurn(P::Connecting) && !holdsTurn(P::Online));
+  // A refusal never leaves the fallback network.
+  for (unsigned i = 0; i < 8; ++i) {
+    const bool inUse = i & 1, turn = i & 2, heap = i & 4;
+    const LoginStep step = loginStep(inUse, turn, heap);
+    CHECK((step == LoginStep::Stay) == (!turn || !heap));
+    CHECK((step == LoginStep::Prepare) == (inUse && turn && heap));
+  }
+  // The login follows the same rule as a sync, and only for the block size.
+  BlockWait login;
+  CHECK(login.admits(HeapVerdict::Ready, 0) && !login.admits(HeapVerdict::Short, 0));
+  CHECK(!login.due(10000));
+  CHECK(!login.admits(HeapVerdict::BlockTooSmall, 100) && !login.admits(HeapVerdict::BlockTooSmall, 699));
+  CHECK(login.admits(HeapVerdict::BlockTooSmall, 700) && !login.admits(HeapVerdict::Short, 700));
+  CHECK(login.admits(HeapVerdict::BlockTooSmall, 701));  // checked again after leaving the fallback network
+  login.started(701);
+  CHECK(!login.admits(HeapVerdict::BlockTooSmall, 760) && login.admits(HeapVerdict::BlockTooSmall, 761));
+}
+
+static void blockWaitTests() {
   using namespace website;
   // A Gateway whose largest block stays at 16,372 bytes after a boot: the usual
   // limit never lets a sync start, although an upload would be admitted.
   const HeapBlocks heap{60000, 16372, 9000, 40000};
   CHECK(!kSyncBudget.admits(heap) && kUploadBudget.admits(heap) && layoutAdmits(heap));
-  SyncRescue rescue;
+  BlockWait rescue;
   std::vector<uint64_t> starts;
   for (uint64_t now = 100; now < 100 + 900; now += ExchangePacing::kHeapWait) {
     if (!kSyncBudget.admits(heap) && rescue.due(now)) { rescue.started(now); starts.push_back(now); }
     else if (!kSyncBudget.admits(heap)) rescue.blocked(now);
   }
   CHECK(starts.size() == 5 && starts.front() == 700);
-  for (size_t i = 1; i < starts.size(); ++i) CHECK(starts[i] - starts[i - 1] == SyncRescue::kEvery);
-  // A sync that ran ends the period; a new one takes the full time again.
-  rescue.cleared();
+  for (size_t i = 1; i < starts.size(); ++i) CHECK(starts[i] - starts[i - 1] == BlockWait::kEvery);
+  // A completed sync ends the period; a new one takes the full time again.
+  rescue.completed();
   CHECK(!rescue.due(5000));
   rescue.blocked(5000);
   rescue.blocked(5300);
   CHECK(!rescue.due(5599) && rescue.due(5600));
   // Blocked since the very first second.
-  SyncRescue early;
+  BlockWait early;
   early.blocked(0);
   CHECK(!early.due(599) && early.due(600));
 }
@@ -1354,7 +1382,8 @@ int main() {
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
-  syncRescueTests();
+  uplinkPolicyTests();
+  blockWaitTests();
   heapAdmissionTests();
   chunkWriterTests();
   heapTraceTests();
