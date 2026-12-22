@@ -178,6 +178,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["lastError"] = site.error;
   web["heapSkips"] = site.heapSkips;
   web["syncRescues"] = site.syncRescues;
+  web["skippedBindings"] = site.skippedBindings;
   web["stackMin"] = site.stackMin;
   JsonObject tls = web["tls"].to<JsonObject>();
   if (site.tls.freeBefore != adaptive::website::kHeapUnmeasured) {

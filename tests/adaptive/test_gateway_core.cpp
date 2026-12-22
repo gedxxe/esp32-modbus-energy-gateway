@@ -1124,6 +1124,33 @@ struct ForwardingRun {
   }
 };
 
+static void bindingRowsTests() {
+  using namespace website;
+  using Action = BindingRows::Action;
+  {
+    BindingRows rows;  // bad row of a known node: only that node keeps its old binding
+    CHECK(rows.row(2, true) == Action::Store && rows.row(3, false) == Action::KeepPrevious);
+    CHECK(rows.row(4, true) == Action::Store && rows.row(4, true) == Action::Skip && rows.skipped() == 2);
+    CHECK(!rows.keepsMissing(3) && !rows.keepsMissing(5));  // 5 was unbound on the website
+  }
+  for (uint16_t node : {uint16_t(0), uint16_t(1), uint16_t(kLastNode + 1)}) {
+    BindingRows rows;  // the row could belong to any node that is missing
+    CHECK(rows.row(2, true) == Action::Store && rows.row(node, false) == Action::Skip);
+    CHECK(!rows.keepsMissing(2) && rows.keepsMissing(5) && !rows.keepsMissing(0) && !rows.keepsMissing(1));
+  }
+  // The parser reports a row that is too long and continues with the next one.
+  struct Reader { const std::string &s; size_t at; int read() { return at < s.size() ? uint8_t(s[at++]) : -1; } };
+  const std::string wire = "{\"bindings\":[{\"a\":1},{\"b\":\"" + std::string(kSyncRowMax, 'Z') +
+                           "\"},{\"c\":3}],\"candidates\":[]}";
+  Reader reader{wire, 0};
+  static char row[kSyncRowMax];
+  bool unavailable = false, tail = false;
+  std::vector<size_t> lengths;
+  CHECK(readSync(reader, row, [&](bool bound, const char *, size_t n) { CHECK(bound); lengths.push_back(n); return true; },
+                 [](const char *, const char *, size_t) {}, unavailable, tail));
+  CHECK(lengths == (std::vector<size_t>{7, 0, 7}) && !unavailable && !tail);
+}
+
 static void retryScopeTests() {
   using namespace website;
   // Contract section 10.1, plus the codes it does not name.
@@ -1598,6 +1625,7 @@ int main() {
   europeTests();
   websiteTests();
   websiteDurableTests();
+  bindingRowsTests();
   retryScopeTests();
   refusalStreakTests();
   refusedFrontTests();

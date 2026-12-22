@@ -996,6 +996,23 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
   Buffer available;
   bool unavailable = false, discardedTail = false, truncated = false, sawPoll = false;
   SyncInput input{http, deadline, {}, 0, 0, false};
+  static BindingRows rows;  // Website task only.
+  rows = {};
+  const auto storeBinding = [&](const Card &card) {
+    const size_t size = encodeCard(card, scratch.packed, sizeof(scratch.packed));
+    if (!size || !stage.append(scratch.packed, size)) return false;
+    checksum = crc32(scratch.packed, size, checksum);
+    return true;
+  };
+  // true also when there is no earlier binding to keep.
+  const auto keepPrevious = [&](uint16_t node) {
+    {
+      Lock lock;
+      if (activeScope != scope || bindings.generation != gateway.generationTag || !bindings.rows[node].length) return true;
+      if (!bindingLocked(gateway.generationTag, node, scratch.card)) return false;
+    }
+    return storeBinding(scratch.card);
+  };
   const bool parsed = readSync(input, scratch.transfer, [&](bool bound, const char *row, size_t length) {
     // Contract 10.2: a candidate problem never fails the sync. Drop the
     // list, report candidates_unavailable and keep parsing the bindings.
@@ -1003,12 +1020,14 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
     if (!bound && unavailable) return true;
     auto &card = scratch.card;
     card = {};
+    uint16_t rowNode = 0;
     const auto decode = [&] {
       // The parser owns only the occupied prefix of transfer during this call.
       GuardedJson allocator(scratch.transfer + length, sizeof(scratch.transfer) - length);
       JsonDocument doc(&allocator);
       const auto error = deserializeJson(doc, row, length, DeserializationOption::NestingLimit(2));
       if (error) return error;
+      rowNode = doc["lora_node_id"] | uint16_t(0);
       return DeserializationError(readCard(doc.as<JsonObjectConst>(), bound, card)
           ? DeserializationError::Ok : DeserializationError::InvalidInput);
     };
@@ -1019,11 +1038,19 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
       dropCandidateCache();
       error = decode();
     }
-    if (error) return bound ? false : dropCandidates();
     auto &packed = scratch.packed;
-    const size_t size = encodeCard(card, packed, sizeof(packed));
-    if (!size) return bound ? false : dropCandidates();
-    if (!bound) {
+    const size_t size = error ? 0 : encodeCard(card, packed, sizeof(packed));
+    if (bound) {
+      // Short memory is no fault of the row: the sync is repeated.
+      if (error == DeserializationError::NoMemory) return false;
+      const auto action = rows.row(rowNode, size != 0);
+      if (action != BindingRows::Action::Store)
+        Serial.printf("[Website] binding row skipped: node=%u\n", unsigned(rowNode));
+      return action == BindingRows::Action::Store ? storeBinding(card) :
+             action == BindingRows::Action::Skip || keepPrevious(rowNode);
+    }
+    if (!size) return dropCandidates();
+    {
       const size_t budget = std::min(kMaxCandidates * kPackedCardMax,
           std::max(available.size + size, available.capacity * 2));
       // Leave additional space for mandatory binding parsing and file I/O.
@@ -1032,9 +1059,6 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
           !available.add(packed, size, kMaxCandidates * kPackedCardMax)) return dropCandidates();
       return true;
     }
-    if (!stage.append(packed, size)) return false;
-    checksum = crc32(packed, size, checksum);
-    return true;
   }, [&](const char *key, const char *value, size_t length) {
     if (!strcmp(key, "\"poll_interval_s\"")) {
       GuardedJson allocator;
@@ -1061,11 +1085,15 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
       return SyncResult::Done;  // Preserve the previous verified bindings and node holds.
     }
   }
+  bool kept = true;
+  for (uint16_t node = 2; parsed && kept && node <= kLastNode; ++node)
+    if (rows.keepsMissing(node)) kept = keepPrevious(node);
   uint8_t footer[kCacheFooter];
   put32(footer, checksum);
   const char *failure = !parsed ? "sync_response_invalid"
       : (!input.complete && !discardedTail) ? "sync_response_incomplete"
       : !sawPoll ? "sync_poll_interval_missing"
+      : !kept ? "binding_cache_read_failed"
       : !stage.append(footer, sizeof(footer)) || !stage.finish() ? "binding_cache_write_failed" : nullptr;
   if (failure) {
     Serial.printf("[Website] sync rejected: %s complete=%d discarded=%d poll=%d free=%u\n", failure,
@@ -1074,6 +1102,8 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const T
     return SyncResult::Failed;
   }
   Lock lock;
+  published.skippedBindings = rows.skipped();
+  if (rows.skipped()) strlcpy(published.error, "binding_row_skipped", sizeof(published.error));
   if (revision != requestRevision || cachePending) return SyncResult::Failed;
   pendingCache.scope = scope;
   pendingCache.changed = stage.changed;

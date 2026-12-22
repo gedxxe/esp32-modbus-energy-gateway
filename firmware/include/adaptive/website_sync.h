@@ -11,9 +11,38 @@ constexpr size_t kSyncBodyMax = (kLastNode - 1 + kMaxCandidates) * (kSyncRowMax 
 constexpr size_t kPackedCardMax = 6 + 4 * 65 + 2 * 321;
 constexpr size_t kBindingCacheMax = kCacheHeader + (kLastNode - 1) * kPackedCardMax + kCacheFooter;
 
+// Decides what happens to each binding row of a sync answer. One bad row must
+// not stop the other nodes, and it must not remove a binding that works.
+class BindingRows {
+ public:
+  enum class Action : uint8_t { Store, KeepPrevious, Skip };
+  // node 0: the row does not say which node it belongs to.
+  Action row(uint16_t node, bool valid) {
+    if (nodeId(node) && !seen_[node]) {
+      seen_[node] = true;
+      if (valid) return Action::Store;
+      ++skipped_;
+      return Action::KeepPrevious;
+    }
+    ++skipped_;
+    if (!nodeId(node)) unknown_ = true;
+    return Action::Skip;
+  }
+  // After the last row: a row of an unknown node may stand for any node that
+  // is missing in the answer, so the missing nodes keep their binding.
+  bool keepsMissing(uint16_t node) const { return unknown_ && nodeId(node) && !seen_[node]; }
+  uint16_t skipped() const { return skipped_; }
+
+ private:
+  bool seen_[kLastNode + 1]{};
+  bool unknown_ = false;
+  uint16_t skipped_ = 0;
+};
+
 // Walk the envelope and deliver each row separately so JSON allocation for
 // candidates cannot exhaust the memory needed to validate the bindings.
 // Reader supplies read() and returns -1 at end. Consumers validate each row.
+// A binding row that is longer than the buffer is reported with length 0.
 template <typename Reader, typename CardConsumer, typename FieldConsumer>
 bool readSync(Reader &reader, char (&row)[kSyncRowMax], CardConsumer card, FieldConsumer field,
               bool &candidatesUnavailable,
@@ -92,7 +121,7 @@ bool readSync(Reader &reader, char (&row)[kSyncRowMax], CardConsumer card, Field
           ++rows;
           const bool fit = length <= sizeof(row) && rows <= (bound ? kLastNode - 1 : kMaxCandidates);
           if (bound) {
-            if (!fit || !card(true, row, length)) return false;
+            if (rows > kLastNode - 1 || !card(true, row, fit ? length : 0)) return false;
           } else if (!candidatesUnavailable && (!fit || !card(false, row, length))) {
             candidatesUnavailable = true;
           }
