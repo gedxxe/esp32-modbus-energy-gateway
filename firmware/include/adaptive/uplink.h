@@ -32,7 +32,7 @@ class Uplink {
   bool countsAgainstAccount(unsigned reason) const;
   bool stay(uint64_t now, unsigned reason, bool turn);
   bool fallback(uint64_t now, unsigned reason);
-  bool hasIp() const;
+  bool hasIp(uint64_t now);
   void finishHeap();
 
   std::atomic<unsigned> disconnectReason_{0};
@@ -50,6 +50,8 @@ class Uplink {
   Phase phase_ = Phase::Fallback;
   uint64_t deadline_ = 0, pskAt_ = 0, cleanupAt_ = 0;
   uint32_t pskDelay_ = 0;
+  uint64_t askedAt_ = 0;  // time of driverAnswer_
+  DriverAnswer driverAnswer_ = DriverAnswer::None;
   HeapSample heapBefore_;
   size_t lowestFree_ = 0, smallestBlock_ = 0;
   bool replace_ = false, configured_ = false, profileMemoryError_ = false;

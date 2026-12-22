@@ -18,6 +18,18 @@ constexpr bool needsTeardown(UplinkPhase phase) {
   return holdsTurn(phase) || phase == UplinkPhase::Online || phase == UplinkPhase::Cleanup;
 }
 
+// The event of a lost connection can itself be lost when memory is short. The
+// interface then keeps its address for good, so the driver is asked as well.
+// Any driver error other than "not connected" says nothing about the link.
+enum class DriverAnswer : uint8_t { None, Unknown, Connected, NotConnected };
+enum class StationLink : uint8_t { Down, Ask, Up };
+constexpr uint32_t kDriverAnswerSeconds = 3;
+constexpr StationLink stationLink(bool interfaceUp, bool address, DriverAnswer answer, uint64_t age) {
+  return !interfaceUp || !address ? StationLink::Down
+         : answer == DriverAnswer::None || age >= kDriverAnswerSeconds ? StationLink::Ask
+         : answer == DriverAnswer::NotConnected ? StationLink::Down : StationLink::Up;
+}
+
 enum class LoginStep : uint8_t { Stay, Prepare, Start };
 // The station leaves the fallback network only when a login could start now.
 // Both conditions are checked again after that, because the heap can change.

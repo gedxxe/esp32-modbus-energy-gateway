@@ -1526,6 +1526,25 @@ static void uplinkPolicyTests() {
     CHECK(needsTeardown(phase) == (phase != P::Fallback && phase != P::Prepare));
   }
   CHECK(holdsTurn(P::Learning) && holdsTurn(P::Connecting) && !holdsTurn(P::Online));
+  // The interface keeps its address, but the event of the lost connection never
+  // came: the next answer of the driver ends the connection.
+  using D = DriverAnswer;
+  using L = StationLink;
+  for (D answer : {D::None, D::Unknown, D::Connected, D::NotConnected})
+    for (uint64_t age : {uint64_t(0), uint64_t(kDriverAnswerSeconds), uint64_t(UINT32_MAX) + 1}) {
+      CHECK(stationLink(false, true, answer, age) == L::Down && stationLink(true, false, answer, age) == L::Down);
+      CHECK((stationLink(true, true, answer, age) == L::Ask) == (answer == D::None || age != 0));
+    }
+  CHECK(stationLink(true, true, D::Connected, kDriverAnswerSeconds - 1) == L::Up);
+  CHECK(stationLink(true, true, D::NotConnected, kDriverAnswerSeconds - 1) == L::Down);
+  CHECK(stationLink(true, true, D::Unknown, 0) == L::Up);  // no connection is dropped for a driver error
+  {
+    // The timeout after it is no login failure: the tunnel record was cleared
+    // when the connection went online, and the station had been associated.
+    enterprise::LoginResult lost;
+    lost.linkUp = true;
+    CHECK(!enterprise::countsAgainstAccount(lost));
+  }
   // A refusal never leaves the fallback network.
   for (unsigned i = 0; i < 8; ++i) {
     const bool inUse = i & 1, turn = i & 2, heap = i & 4;

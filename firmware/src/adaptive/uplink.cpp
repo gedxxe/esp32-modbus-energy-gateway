@@ -149,9 +149,21 @@ void Uplink::setPsk(const WifiSettings &profile) {
   pskAt_ = 0;
 }
 
-bool Uplink::hasIp() const {
+bool Uplink::hasIp(uint64_t now) {
   esp_netif_ip_info_t info{};
-  return esp_netif_is_netif_up(station_) && esp_netif_get_ip_info(station_, &info) == ESP_OK && info.ip.addr;
+  const bool up = esp_netif_is_netif_up(station_);
+  const bool address = up && esp_netif_get_ip_info(station_, &info) == ESP_OK && info.ip.addr;
+  if (stationLink(up, address, driverAnswer_, now - askedAt_) == StationLink::Ask) {
+    wifi_ap_record_t ap{};
+    const esp_err_t result = esp_wifi_sta_get_ap_info(&ap);
+    const DriverAnswer answer = result == ESP_OK ? DriverAnswer::Connected
+        : result == ESP_ERR_WIFI_NOT_CONNECT ? DriverAnswer::NotConnected : DriverAnswer::Unknown;
+    if (answer == DriverAnswer::NotConnected && driverAnswer_ != answer)
+      Serial.println("[WLAN] station has an address but no access point");
+    driverAnswer_ = answer;
+    askedAt_ = now;
+  }
+  return stationLink(up, address, driverAnswer_, now - askedAt_) == StationLink::Up;
 }
 
 bool Uplink::connectEnterprise() {
@@ -307,7 +319,7 @@ bool Uplink::fallback(uint64_t now, unsigned reason) {
     return false;
   }
   if (!psk_.ssid[0]) return false;
-  const bool up = !reason && hasIp();
+  const bool up = !reason && hasIp(now);
   if (up) pskDelay_ = 0;
   else if (now >= pskAt_) {
     if (stationConfig(psk_.ssid, psk_.password, psk_.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN) == ESP_OK)
@@ -448,7 +460,9 @@ bool Uplink::tick(uint64_t now, bool clockReady, HeapVerdict (*heap)()) {
       failed(now, reason, reasonName(reason), countsAgainstAccount(reason));
       return false;
     }
-    if (hasIp()) {
+    // An address can remain from the previous network. It counts only after the
+    // station has associated for this login.
+    if (linkUp_.load() && hasIp(now)) {
       // Fail closed: with a pinned server certificate the link counts only
       // after the handshake hook has actually matched the pin.
       if (leafPin_ && verdict != eap::PinState::Ok) {
