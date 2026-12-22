@@ -2,12 +2,12 @@
  "code": 73984,
  "codeInDram": 57600,
  "data": 26034,
- "bss": 79848,
+ "bss": 80008,
  "dataStart": 1070162176,
  "bssStart": 1070188216,
- "heapStart": 1070268064,
+ "heapStart": 1070268224,
  "heap": [
-  235632,
+  235472,
   26864,
   32768,
   756
@@ -29,7 +29,7 @@
   "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556
  },
  "staticByOwner": {
-  "Application": 61884,
+  "Application": 62044,
   "Wi-Fi": 18552,
   "Other libraries": 15681,
   "Scheduler": 5324,

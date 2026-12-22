@@ -16,8 +16,8 @@
   "id": "tabel kartu dan node, supaya tidak memakai RAM utama"
  },
  "idle": {
-  "low": 77200,
-  "high": 87200,
+  "low": 77000,
+  "high": 87000,
   "class": "calculated"
  },
  "fieldPeak": {

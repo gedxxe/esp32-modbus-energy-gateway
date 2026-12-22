@@ -383,7 +383,7 @@ def cores(m, b):
             y += row
         return y
     used = any("used" in t for t in b["tasks"])
-    f.text(40, 32, "Each row: priority, task, stack to scale." + " Hatched: highest use measured on a board." * used, 17, SOFT)
+    f.text(40, 32, "Each row: priority, task, stack to scale." + " Hatched: highest use on a board with the previous firmware." * used, 17, SOFT)
     panel(40, b["core0"], left, top)
     y = panel(812, b["core1"], right, top)
     if either:
