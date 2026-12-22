@@ -217,7 +217,7 @@ struct Lock {
   ~Lock() { xSemaphoreGive(mutex); }
 };
 View published;
-Backoff tlsRetry;  // Website task only. Shared by every HTTPS operation.
+ExchangePacing pacing;  // Website task only. Shared by every HTTPS operation.
 Credentials credentials;
 WifiSettings wifi;
 std::unique_ptr<enterprise::Profile> nextEnterprise;
@@ -612,8 +612,13 @@ struct ResponseHeaders {
   }
 };
 
+// Returned instead of an HTTP status when the exchange was not started because
+// memory was short. The server and the path were not contacted.
+constexpr int kNotStarted = -2;
+
 int openPost(Http &http, const Credentials &config, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
+  const auto refuse = [] { pacing.refused(seconds()); return kNotStarted; };
   if (!length || length > kSyncRequestMax) return 0;
   esp_http_client_config_t options{};
   options.url = config.endpoint;
@@ -631,7 +636,7 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   options.event_handler = ResponseHeaders::event;
   options.user_data = &responseHeaders;
   http.handle = esp_http_client_init(&options);
-  if (!http.handle) { tlsRetry.retry(seconds()); return 0; }
+  if (!http.handle) return refuse();
   // ESP-IDF parses the TCP port separately from the TLS host. Preserve the
   // explicit port in HTTP Host, including :80 which ESP-IDF omits by default.
   size_t authorityLength;
@@ -640,7 +645,7 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
     char hostHeader[sizeof(config.endpoint)];
     memcpy(hostHeader, authority, authorityLength);
     hostHeader[authorityLength] = '\0';
-    if (esp_http_client_set_header(http.handle, "Host", hostHeader) != ESP_OK) return 0;
+    if (esp_http_client_set_header(http.handle, "Host", hostHeader) != ESP_OK) return refuse();
   }
   char authorization[sizeof(config.bearer) + 7];
   snprintf(authorization, sizeof(authorization), "Bearer %s", config.bearer);
@@ -648,18 +653,12 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
       esp_http_client_set_header(http.handle, "X-Gateway-Id", config.gateway) == ESP_OK &&
       esp_http_client_set_header(http.handle, "Content-Type", "application/json") == ESP_OK;
   gw::wipe(authorization, sizeof(authorization));
-  if (!headers) { tlsRetry.retry(seconds()); return 0; }
+  if (!headers) return refuse();
+  http.lowWater.start();
   HeapBlocks heap;
   if (!ensureTlsHeap(heap)) {
     noteHeapSkip(heap);
-    tlsRetry.retry(seconds());
-    return 0;
-  }
-  http.lowWater.start();
-  if (!ensureTlsHeap(heap)) {
-    noteHeapSkip(heap);
-    tlsRetry.retry(seconds());
-    return 0;
+    return refuse();
   }
   http.attempted = true;
   const esp_err_t err = esp_http_client_open(http.handle, int(length));
@@ -673,13 +672,13 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
     const int socketError = esp_http_client_get_errno(http.handle);
     const esp_err_t detail = esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
     noteOpenFailure(detail ? detail : err, tlsCode, tlsFlags, socketError);
-    tlsRetry.retry(seconds());
+    pacing.failed(seconds());
     Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
                   esp_err_to_name(err), socketError, unsigned(-tlsCode), unsigned(tlsFlags),
                   unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
     return 0;
   }
-  tlsRetry.reset();
+  pacing.opened();
   for (size_t pos = 0; pos < length;) {
     if (esp_timer_get_time() >= deadline) return 0;
     const int n = esp_http_client_write(http.handle, body + pos, int(length - pos));
@@ -706,7 +705,7 @@ int post(const Credentials &config, const char *body, size_t length, size_t *res
   int64_t declared = 0;
   const int code = openPost(http, config, body, length, deadline, declared, headers);
   if (retryAfter) *retryAfter = headers.retryAfter;
-  if (!code || !responseSize) return code;
+  if (code <= 0 || !responseSize) return code;
   // Status-only node holds remain node holds even if their error body is large.
   if (code == 403 || code == 404) return code;
   if (declared > int64_t(kIngestResponseMax)) return -1;
@@ -835,7 +834,9 @@ bool makeSync(const GatewayStatus &gateway, size_t &length) {
 
 void syncedLocked(uint32_t requestRevision);
 
-bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
+enum class SyncResult { Done, Failed, NotStarted };
+
+SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
   ResponseHeaders headers;
   Http http;
   int64_t declared = 0;
@@ -843,13 +844,14 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   size_t length;
   if (!makeSync(gateway, length)) {
     setState("sync_error", false, "sync_request_capacity");
-    return false;
+    return SyncResult::Failed;
   }
   const int code = openPost(http, config, scratch.transfer, length, deadline, declared, headers);
+  if (code == kNotStarted) return SyncResult::NotStarted;
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
-    return false;
+    return SyncResult::Failed;
   }
   const uint32_t scope = credentialScope(config);
   BindingStage stage;
@@ -858,7 +860,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   put32(header + 8, gateway.generationTag);
   if (!stage.append(header, sizeof(header))) {
     setState("sync_error", false, "binding_cache_stage_failed");
-    return false;
+    return SyncResult::Failed;
   }
   uint32_t checksum = crc32(header, sizeof(header));
   Buffer available;
@@ -925,7 +927,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       published.online = true;
       completedSyncRevision = requestRevision;
       strlcpy(published.state, "online", sizeof(published.state));
-      return true;  // Preserve the previous verified bindings and node holds.
+      return SyncResult::Done;  // Preserve the previous verified bindings and node holds.
     }
   }
   uint8_t footer[kCacheFooter];
@@ -938,10 +940,10 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
     Serial.printf("[Website] sync rejected: %s complete=%d discarded=%d poll=%d free=%u\n", failure,
                   int(input.complete), int(discardedTail), int(sawPoll), unsigned(heap_caps_get_free_size(kHeapCaps)));
     setState("sync_error", false, failure);
-    return false;
+    return SyncResult::Failed;
   }
   Lock lock;
-  if (revision != requestRevision || cachePending) return false;
+  if (revision != requestRevision || cachePending) return SyncResult::Failed;
   pendingCache.scope = scope;
   pendingCache.changed = stage.changed;
   pendingCache.candidatesUnavailable = unavailable;
@@ -950,7 +952,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   pendingRevision = requestRevision;
   cachePending = true;
   wakeWebsiteStorage();
-  return true;
+  return SyncResult::Done;
 }
 
 bool radioClient(const GatewayStatus &gateway, uint16_t id, ClientState &out) {
@@ -1042,6 +1044,11 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
       return true;
     }
     const IngestReply reply = ingest(config, body, n, event);
+    if (reply.status == kNotStarted) {
+      Lock lock;
+      inFlight = 0;
+      return true;
+    }
     if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
     {
       Lock lock;
@@ -1108,6 +1115,11 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     }
     if (!n) continue;
     const IngestReply reply = ingest(config, body, n, event);
+    if (reply.status == kNotStarted) {
+      Lock lock;
+      forwards[c.id].telemetryUs = 0;  // Offer the same sample again.
+      return true;
+    }
     if (reply.action == Delivery::Consume) forwarded(c.id);
     else {
       httpError("telemetry", reply.status);
@@ -1129,7 +1141,7 @@ bool bind(const Credentials &config, BindingJob &job) {
     const int length = snprintf(body, sizeof(body), "{\"action\":\"unbind\",\"lora_node_id\":%u}", unsigned(job.node));
     const int code = post(config, body, size_t(length));
     if (code == 200) return true;
-    httpError("unbind", code);
+    if (code != kNotStarted) httpError("unbind", code);
     return false;
   }
   if (!job.file || job.error) { setState("online", true, job.error ? job.error : "bind_file_unavailable"); return false; }
@@ -1156,7 +1168,7 @@ bool bind(const Credentials &config, BindingJob &job) {
   const int code = post(config, body, length);
   gw::wipe(body, length);
   if (code == 201) return true;
-  httpError("bind", code);
+  if (code != kNotStarted) httpError("bind", code);
   return false;
 }
 
@@ -1182,7 +1194,7 @@ void task(void *) {
       Lock lock;
       if (configSeen != configRevision) {
         configSeen = configRevision; remote = credentials;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset();
       }
       if (wifiSeen != wifiRevision) {
         wifiSeen = wifiRevision;
@@ -1196,7 +1208,7 @@ void task(void *) {
         caSeen = websiteCaRevision;
         websiteCa = std::move(nextWebsiteCa);
         invalidCa = nextWebsiteCaInvalid;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset();
       }
       currentRevision = revision;
       syncRevision = completedSyncRevision;
@@ -1217,7 +1229,7 @@ void task(void *) {
       configTime(0, 0, "pool.ntp.org", "time.google.com");
       nextSync = 0;
       syncRetry.reset();
-      tlsRetry.reset();
+      pacing.reset();
     }
     wasConnected = staUp;
     const bool timeSet = utc() != 0;
@@ -1241,11 +1253,11 @@ void task(void *) {
       refreshSeen = currentRevision; nextSync = 0; syncRetry.reset();
       nextBindAt = 0;
     }
-    if (pending || !tlsRetry.ready(seconds())) continue;
+    if (pending || !pacing.ready(seconds())) continue;
     HeapBlocks heap;
     if (!ensureTlsHeap(heap)) {
       noteHeapSkip(heap);
-      tlsRetry.retry(seconds());
+      pacing.refused(seconds());
       setState("heap_wait", running, "website_low_heap");
       continue;
     }
@@ -1255,10 +1267,14 @@ void task(void *) {
       syncRetry.retry(seconds());
     }
     if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds())) {
-      if (sync(remote, gateway, currentRevision, poll)) {
-        nextSync = seconds() + poll;
-        syncRetry.reset();
-      } else syncRetry.retry(seconds());
+      switch (sync(remote, gateway, currentRevision, poll)) {
+        case SyncResult::Done:
+          nextSync = seconds() + poll;
+          syncRetry.reset();
+          break;
+        case SyncResult::Failed: syncRetry.retry(seconds()); break;
+        case SyncResult::NotStarted: setState("heap_wait", running, "website_low_heap"); break;
+      }
       continue;
     }
     if (!running || syncRevision != currentRevision) continue;

@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "adaptive/enterprise_profile.h"
 #include "adaptive/gateway_provisioning.h"
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
@@ -863,6 +864,37 @@ static void serialLineTests() {
   for (unsigned i = 0; i < 8; ++i) CHECK(!input.data()[i]);
 }
 
+// A login or an exchange that did not start for lack of memory must not
+// lengthen the delay that network and account failures build up.
+static void heapRefusalTests() {
+  using namespace website;
+  ExchangePacing pacing, untouched;
+  uint64_t now = 100;
+  for (unsigned i = 0; i < 20; ++i) {
+    pacing.refused(now);
+    CHECK(!pacing.ready(now + ExchangePacing::kHeapWait - 1) && pacing.ready(now + ExchangePacing::kHeapWait));
+    now += ExchangePacing::kHeapWait;
+  }
+  pacing.failed(now);
+  untouched.failed(now);
+  CHECK(!pacing.ready(now + 1) && pacing.ready(now + 2) && untouched.ready(now + 2));  // first backoff step
+  for (unsigned i = 0; i < 4; ++i) pacing.failed(now);  // 4, 8, 16, 32 s
+  pacing.refused(now);
+  CHECK(!pacing.ready(now + 31) && pacing.ready(now + 32));  // a refusal does not shorten it either
+  pacing.opened();
+  CHECK(pacing.ready(now + ExchangePacing::kHeapWait));
+  pacing.failed(now);
+  CHECK(pacing.ready(now + ExchangePacing::kHeapWait));
+
+  enterprise::Retry login;
+  for (unsigned i = 0; i < 20; ++i) {
+    CHECK(login.defer(now) == enterprise::Retry::kHeapWait);
+    CHECK(!login.due(now + enterprise::Retry::kHeapWait - 1) && login.due(now + enterprise::Retry::kHeapWait));
+  }
+  CHECK(!login.locked() && !login.authFailures());
+  CHECK(login.fail(now, false, 0) == enterprise::Retry::kFirstDelay);
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -875,6 +907,7 @@ int main() {
   websiteDurableTests();
   websiteSyncTests();
   serialLineTests();
+  heapRefusalTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

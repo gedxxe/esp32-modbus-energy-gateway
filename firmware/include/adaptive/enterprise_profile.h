@@ -92,12 +92,19 @@ static_assert(kV1Bytes == 1 + 4 * 129 + 254 + kPemCapacity, "v1 enterprise recor
 class Retry {
  public:
   static constexpr uint8_t kAuthLimit = 3;
-  static constexpr uint32_t kFirstDelay = 30, kMaxDelay = 900;
+  static constexpr uint32_t kFirstDelay = 30, kMaxDelay = 900, kHeapWait = 10;
 
   bool locked() const { return authFailures_ >= kAuthLimit; }
   bool due(uint64_t now) const { return !locked() && now >= retryAt_; }
   uint8_t authFailures() const { return authFailures_; }
   void reset() { *this = {}; }
+
+  // The login did not start because memory was short. Nothing was sent, so
+  // neither the failure count nor the growing delay changes.
+  uint32_t defer(uint64_t now) {
+    retryAt_ = now + kHeapWait;
+    return kHeapWait;
+  }
 
   uint32_t fail(uint64_t now, bool authFailure, uint32_t entropy) {
     if (authFailure && !locked()) ++authFailures_;

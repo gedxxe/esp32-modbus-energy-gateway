@@ -26,6 +26,7 @@ class Uplink {
   void reportLearn(unsigned reason);
   bool cleanup(uint64_t now);
   void failed(uint64_t now, unsigned reason, const char *label, bool auth);
+  void deferred(uint64_t now, const char *label);
   bool fallback(uint64_t now, unsigned reason);
   bool hasIp() const;
   void finishHeap();

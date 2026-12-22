@@ -186,6 +186,23 @@ class Backoff {
   uint32_t delay_ = 0;
 };
 
+// Decides when the next HTTPS exchange may start. A refusal for low memory
+// happens before any network contact and says nothing about the server or the
+// path, so it waits a constant time and leaves the network backoff alone.
+class ExchangePacing {
+ public:
+  static constexpr uint32_t kHeapWait = 10;
+  void refused(uint64_t now) { heapUntil_ = now + kHeapWait; }
+  void failed(uint64_t now) { network_.retry(now); }
+  void opened() { network_.reset(); }
+  void reset() { *this = {}; }
+  bool ready(uint64_t now) const { return now >= heapUntil_ && network_.ready(now); }
+
+ private:
+  Backoff network_;
+  uint64_t heapUntil_ = 0;
+};
+
 inline size_t ingestRequest(uint16_t node, const fort::iot::Event &event, char *out, size_t capacity) {
   if (!nodeId(node) || !event.size || event.size >= sizeof(event.json)) return 0;
   const int n = snprintf(out, capacity, "{\"action\":\"ingest\",\"lora_node_id\":%u,\"event\":%.*s}",

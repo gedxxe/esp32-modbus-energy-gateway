@@ -264,6 +264,14 @@ void Uplink::failed(uint64_t now, unsigned reason, const char *label, bool auth)
   phase_ = Phase::Cleanup;
 }
 
+void Uplink::deferred(uint64_t now, const char *label) {
+  const auto wait = retry_.defer(now);
+  status_.reason = 0;
+  status_.reasonLabel = label;
+  Serial.printf("[EAP] login not started: %s retry_s=%lu\n", label, static_cast<unsigned long>(wait));
+  phase_ = Phase::Cleanup;
+}
+
 bool Uplink::fallback(uint64_t now, unsigned reason) {
   if (pskChanged_) {
     esp_wifi_disconnect();
@@ -433,7 +441,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
   }
   if (!heapReady()) {
     logHeap("admission", heap_caps_get_minimum_free_size(kHeapCaps));
-    failed(now, 0, "LOW_HEAP", false);
+    deferred(now, "LOW_HEAP");
     return false;
   }
   logHeap("before", heap_caps_get_minimum_free_size(kHeapCaps));
