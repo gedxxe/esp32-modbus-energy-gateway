@@ -242,6 +242,7 @@ bool Uplink::cleanup(uint64_t now) {
   const auto error = esp_wifi_sta_enterprise_disable();
   if (error != ESP_OK) {
     status_.state = "cleanup_failed";
+    turn_.leave();  // The login is over; a failing teardown must not block other requests.
     Serial.printf("[EAP] teardown failed: %s\n", esp_err_to_name(error));
     cleanupAt_ = now + enterprise::Retry::kFirstDelay;
     return false;
@@ -311,7 +312,8 @@ bool Uplink::fallback(uint64_t now, unsigned reason) {
 bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
   if (!station_) { status_.state = "station_unavailable"; return false; }
   if (replace_) {
-    if (phase_ == Phase::Connecting || phase_ == Phase::Online) phase_ = Phase::Cleanup;
+    // A probe holds the heap turn and the capture as well, so it is ended the same way.
+    if (phase_ == Phase::Connecting || phase_ == Phase::Online || phase_ == Phase::Learning) phase_ = Phase::Cleanup;
     if (phase_ == Phase::Cleanup && !cleanup(now)) return false;
     phase_ = Phase::Fallback;
     // The failure count follows one account on one SSID: re-saving the same
