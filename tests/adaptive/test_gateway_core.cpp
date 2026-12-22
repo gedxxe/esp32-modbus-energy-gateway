@@ -1497,6 +1497,87 @@ static void refusalPauseTests() {
   CHECK(holds.ready(record(20, 2), 2000));
 }
 
+// Three nodes with 100 records each that are always refused. Node 100 gets one
+// record per hour. After six hours either all its records are too early for ten
+// minutes, or one record is refused for good. How long do its good ones wait?
+struct GoodRecords { uint64_t longest = 0; size_t left = 0; unsigned sent = 0; };
+static GoodRecords besideRefusedNodes(bool oneForGood, uint32_t healthy) {
+  constexpr uint64_t hour = 3600, at = 6 * hour, disturbed = at + 600, end = 48 * hour;
+  ForwardingRun run;
+  uint32_t sequence = 0, poison = 0;
+  std::map<uint32_t, uint64_t> added;
+  for (uint32_t i = 0; i < 300; ++i) run.add(++sequence, uint16_t(2 + i % 3));
+  GoodRecords result;
+  uint64_t nextLive = 0;
+  for (uint64_t now = 0; now < end; now += 6) {
+    if (now && now % hour == 0 && now < end - 2 * hour) {
+      for (uint32_t n = 0; n < healthy; ++n) {
+        run.add(++sequence, uint16_t(100 + n));
+        added[sequence] = now;
+        if (oneForGood && !poison && now >= at) poison = sequence;
+      }
+    }
+    if (now >= nextLive && run.retry.ready(run.uptime + now)) { run.retry.reset(); nextLive = now + 60; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.client < 100 || r.sequence == poison) return std::make_pair(400, "INVALID_IOT_EVENT");
+      if (!oneForGood && r.client == 100 && now >= at && now < disturbed) return std::make_pair(425, "IOT_EVENT_TOO_EARLY");
+      // Time during which the website itself refused the record does not count.
+      const uint64_t from = !oneForGood && now >= disturbed ? std::max(added[r.sequence], disturbed) : added[r.sequence];
+      if (now > from) result.longest = std::max(result.longest, now - from);
+      ++result.sent;
+      return std::make_pair(201, "");
+    });
+  }
+  for (const auto &r : run.waiting) result.left += r.client >= 100 && r.sequence != poison;
+  return result;
+}
+
+// Node 2 has 40 records that are always refused and 40 good ones behind them,
+// `spacing` numbers apart, as when other nodes store records in between.
+static size_t goodBehindRefused(uint32_t spacing) {
+  constexpr uint32_t bad = 40, good = 40;
+  ForwardingRun run;
+  for (uint32_t i = 0; i < bad + good; ++i) run.add(1 + i * spacing, 2);
+  for (uint64_t now = 0; now < 2 * 24 * 3600 && run.accepted.size() < good; now += 6)
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      return r.sequence <= bad * spacing ? std::make_pair(422, "") : std::make_pair(201, "");
+    });
+  return run.accepted.size();
+}
+
+static void turnByNodeTests() {
+  using namespace website;
+  for (bool oneForGood : {false, true}) {
+    for (uint32_t healthy : {1, 5}) {
+      const GoodRecords r = besideRefusedNodes(oneForGood, healthy);
+      CHECK(!r.left && r.longest <= 1800 && r.sent == 45 * healthy - oneForGood);
+    }
+  }
+  for (uint32_t spacing : {1, 10, 16, 32}) CHECK(goodBehindRefused(spacing) == 40);
+
+  // The place in the round for every record that can wait at the same time. The
+  // last refused record can be long gone; the numbers can pass 16 bits.
+  for (uint32_t consumed : {0u, 64000u, 200000u}) {
+    for (uint32_t tried : {consumed + 1, consumed + 700, consumed + uint32_t(kOutboxSlots), consumed + 70000}) {
+      Round round;
+      ForwardingHolds holds;
+      StoredRecord r;
+      r.client = 2;
+      r.sequence = tried;
+      holds.notAccepted(r, true);
+      round = holds.round();
+      std::map<uint64_t, uint32_t> places;
+      for (uint32_t i = 1; i <= kOutboxSlots; ++i) { r.sequence = consumed + i; places[round.turn(r)] = r.sequence; }
+      CHECK(places.size() == kOutboxSlots);  // no two records share a place
+      unsigned jumps = 0;
+      uint32_t previous = places.begin()->second;
+      for (const auto &p : places) { jumps += p.second < previous; previous = p.second; }
+      CHECK(jumps <= 1);  // in the order of their numbers, starting anywhere
+      if (tried < consumed + kOutboxSlots) CHECK(places.begin()->second == tried + 1 && previous == tried);
+    }
+  }
+}
+
 // The website wrongly refuses every record of node 2 and takes those of node 3.
 static void refusedNodeTests() {
   using namespace website;
@@ -1965,6 +2046,7 @@ int main() {
   refusedNodeTests();
   refusalPauseTests();
   restartLoopTests();
+  turnByNodeTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
