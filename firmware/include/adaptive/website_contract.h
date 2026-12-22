@@ -143,7 +143,10 @@ class ForwardingHolds {
   // The server accepted `accepted`, so it works: records it keeps failing on
   // are the problem and wait.
   void accepted(const StoredRecord &r, uint64_t now) {
-    if (nodeId(r.client)) round_.refusing[r.client] = false;
+    if (nodeId(r.client)) {
+      round_.refusing[r.client] = false;
+      retired_[r.client] = 0;
+    }
     for (auto &h : records_)
       if (h.sequence && h.sequence != r.sequence && h.strikes >= kStrikes) deferRecord(h.sequence, h.client, now);
   }
@@ -155,6 +158,16 @@ class ForwardingHolds {
     if (nodeId(r.client)) round_.refusing[r.client] = true;
   }
   const Round &round() const { return round_; }
+  // The website can refuse one node wrongly while it accepts others. After this
+  // many records of a node were given up in a row, its next ones are kept until
+  // the website accepts one of them.
+  static constexpr uint8_t kRetiredInRow = 5;
+  bool mayRetire(uint16_t node) {
+    if (!nodeId(node)) return true;
+    if (retired_[node] >= kRetiredInRow) return false;
+    ++retired_[node];
+    return true;
+  }
   // Order in which to try the window.
   void order(const StoredRecord *records, uint8_t count, uint8_t (&out)[kWindow]) const {
     for (uint8_t i = 0; i < count; ++i) {
@@ -195,6 +208,7 @@ class ForwardingHolds {
   bool nodes_[kLastNode + 1]{};
   Hold records_[kRecordHolds]{};
   Round round_;
+  uint8_t retired_[kLastNode + 1]{};
 };
 
 // The next records to send, in the order of the round. No node fills the window
@@ -253,10 +267,12 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
       holds.accepted(record, now);
       streak.accepted();
       return {Retired::Accepted, false, 0};
-    case Delivery::Reject:
-      if (streak.refused(record.sequence)) return {Retired::Rejected, false, 0};
+    case Delivery::Reject: {
+      const bool answers = streak.refused(record.sequence);  // not everything is refused
+      if (answers && holds.mayRetire(record.client)) return {Retired::Rejected, false, 0};
       holds.deferRecord(record.sequence, record.client, now, minimum);
-      return {Retired::None, true, minimum};
+      return {Retired::None, !answers, minimum};
+    }
     case Delivery::HoldNode: holds.holdNode(record.client); return {};
     case Delivery::HoldRecord:  // a Client clock that is ahead can affect all its records
     case Delivery::Retry: break;

@@ -1249,8 +1249,18 @@ static void refusedFrontTests() {
         if (open) longest = std::max(longest, now - added);
       }
       CHECK(run.accepted.size() == 43 && longest <= 300 && run.requests <= 650);
-      // The server accepts other records, so its 400 INVALID_IOT_EVENT is final.
-      CHECK(run.rejected.size() == (answer.first == 400 ? bad : 0) && run.waiting.size() + run.rejected.size() == bad);
+      // 400 INVALID_IOT_EVENT is final for five records of the node in a row;
+      // the others wait until one of its records is accepted.
+      CHECK(run.waiting.size() + run.rejected.size() == bad);
+      if (answer.first != 400) { CHECK(run.rejected.empty()); continue; }
+      CHECK(run.rejected.size() >= std::min(bad, 5u) && (bad > 5 || run.rejected.size() == bad));
+      // The node goes on with one good record per hour: all bad ones leave.
+      for (uint32_t hour = 24; hour < 4 * 24 && run.rejected.size() < bad; ++hour) {
+        run.add(1000 + hour, 2);
+        run.run(hour * 3600, (hour + 1) * 3600,
+                [&](const StoredRecord &r) { return r.sequence <= bad ? answer : std::make_pair(201, ""); });
+      }
+      CHECK(run.rejected.size() == bad && run.waiting.empty());
     }
   }
 }
@@ -1275,6 +1285,25 @@ static void refusingNodesTests() {
       }
     }
   }
+}
+
+// The website wrongly refuses every record of node 2 and takes those of node 3.
+static void refusedNodeTests() {
+  using namespace website;
+  ForwardingRun run;
+  for (uint32_t i = 1; i <= 100; ++i) run.add(i, 2);
+  bool wrong = true;
+  const auto server = [&](const StoredRecord &r) {
+    return wrong && r.client == 2 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  };
+  for (uint32_t hour = 0; hour < 24; ++hour) {
+    run.add(101 + hour, 3);
+    run.run(hour * 3600, (hour + 1) * 3600, server);
+  }
+  CHECK(run.rejected.size() == 5 && run.accepted.size() == 24 && run.waiting.size() == 95);
+  wrong = false;  // repaired: all that was kept is delivered
+  run.run(24 * 3600, 26 * 3600, server);
+  CHECK(run.waiting.empty() && run.accepted.size() == 119);
 }
 
 static void refusalStreakTests() {
@@ -1670,6 +1699,7 @@ int main() {
   refusalStreakTests();
   refusedFrontTests();
   refusingNodesTests();
+  refusedNodeTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
