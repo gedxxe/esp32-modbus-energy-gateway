@@ -244,6 +244,73 @@ struct Harness {
   }
 };
 
+// The RAM index keeps no sequence number per slot; it derives the number from
+// the high-water mark. Compare it with a reference that stores the numbers.
+static void outboxIndexTests() {
+  CHECK(sizeof(Outbox) <= 34 * 1024);
+  constexpr size_t slots = 16;
+  static Outbox box;
+  uint32_t random = 0x2545F491;
+  const auto next = [&](uint32_t limit) {
+    random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+    return random % limit;
+  };
+  for (unsigned round = 0; round < 40; ++round) {
+    MemoryFile f;
+    CHECK(box.begin(f, slots) == nullptr);
+    std::map<uint32_t, StoredRecord> kept;  // sequence -> record still in its slot
+    uint32_t hour = 0;
+    for (unsigned step = 0; step < 200; ++step) {
+      const unsigned action = next(10);
+      if (action < 6) {
+        const auto r = stored(uint16_t(2 + next(3)), bytes(gas(DAY + hour / 24, uint8_t(hour % 24), hour)));
+        ++hour;
+        f.failWrite = next(12) == 0;
+        const Admit result = box.admit(r);
+        if (f.failWrite && result == Admit::IO_ERROR) { f.failWrite = false; continue; }
+        f.failWrite = false;
+        CHECK(result == Admit::STORED || result == Admit::FULL || result == Admit::NOT_ADMITTED);
+        if (result != Admit::STORED) continue;
+        const uint32_t seq = box.lastSequence();
+        kept[seq] = r;
+        if (seq > slots) kept.erase(seq - uint32_t(slots));
+      } else if (action < 9) {
+        const uint32_t span = box.lastSequence() - box.consumed();
+        CHECK(box.consume(box.consumed() + (span ? next(span + 1) : 0)));
+      } else CHECK(box.begin(f, slots) == nullptr);  // reboot
+      size_t open = 0;
+      for (const auto &k : kept) {
+        open += k.first > box.consumed();
+        app::Record decoded;
+        CHECK(app::decode(k.second.bytes, k.second.length, decoded));
+        CHECK(box.lookup(recordKey(k.second.client, k.second.generation, decoded),
+                         crc32(k.second.bytes, k.second.length)) == Lookup::SAME);
+      }
+      CHECK(box.unconsumed() == open && box.stored() == kept.size());
+      CHECK(box.oldestRetained() == (kept.empty() ? 0 : kept.begin()->first));
+    }
+  }
+  // A damaged slot of the active range is not indexed, and a slot that still
+  // holds the previous lap is not mistaken for the current number.
+  MemoryFile f;
+  CHECK(box.begin(f, slots) == nullptr);
+  for (uint32_t i = 0; i < 20; ++i) {
+    CHECK(box.admit(stored(2, bytes(gas(DAY, uint8_t(i), i)))) == Admit::STORED);
+    if (i < 12) CHECK(box.consume(i + 1));
+  }
+  uint8_t old[kSlotBytes];
+  encodeSlot([&] { auto r = stored(2, bytes(gas(DAY, 2, 2))); r.sequence = 3; return r; }(), old);
+  memcpy(f.data.data() + 2 * kSlotBytes, old, sizeof(old));  // slot 2 should hold 19
+  f.data[5 * kSlotBytes + 30] ^= 1;                          // slot 5 holds 6, consumed
+  CHECK(box.begin(f, slots) == nullptr && box.lastSequence() == 20 && box.consumed() == 12);
+  StoredRecord r;
+  CHECK(box.inspect(19, r) == SlotRead::Damaged && box.inspect(20, r) == SlotRead::Valid && r.sequence == 20);
+  CHECK(box.unconsumed() == 7 && box.oldestRetained() == 5);
+  // Without the high-water file the mark grows while the scan runs.
+  f.last = 0;
+  CHECK(box.begin(f, slots) == nullptr && box.lastSequence() == 20 && box.unconsumed() == 7 && box.oldestRetained() == 5);
+}
+
 static void sinkTests() {
   static Harness h;
   h.begin();
@@ -799,6 +866,7 @@ static void serialLineTests() {
 int main() {
   codecContract();
   outboxTests();
+  outboxIndexTests();
   sinkTests();
   provisioningTests();
   accessTests();

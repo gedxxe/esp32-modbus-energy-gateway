@@ -156,7 +156,7 @@ class Outbox {
     slots_ = slots > kOutboxSlots ? kOutboxSlots : slots;
     if (!slots_) return "outbox_capacity";
     memset(entries_, 0, sizeof(entries_));
-    memset(tags_, 0, sizeof(tags_));
+    memset(present_, 0, sizeof(present_));
     memset(verified_, 0, sizeof(verified_));
     memset(failedThisBoot_, 0, sizeof(failedThisBoot_));
     const size_t bytes = slots_ * kSlotBytes;
@@ -171,6 +171,7 @@ class Outbox {
       if (!file.create(bytes) || file.open(size) != FileStatus::Present) return "outbox_create_failed";
     }
     if (size != bytes) return "outbox_size_mismatch";
+    if (consumed_ > last_) last_ = consumed_;  // Sequence numbers never move backwards.
     uint8_t slot[kSlotBytes];
     for (size_t i = 0; i < slots_; ++i) {
       if (!file.read(i * kSlotBytes, slot, sizeof(slot))) {
@@ -188,13 +189,10 @@ class Outbox {
         ++corrupt_;
         continue;
       }
-      entries_[i] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), r.sequence};
-      tags_[i] = r.identityTag;
-      setVerified(i, true);
-      ++stored_;
-      if (r.sequence > last_) last_ = r.sequence;
+      raiseLast(r.sequence);
+      // A slot that still holds an earlier lap lost its newer record.
+      if (sequenceAt(i) == r.sequence) remember(i, r, app);
     }
-    if (consumed_ > last_) last_ = consumed_;  // Sequence numbers never move backwards.
     if (last_ - consumed_ > slots_) return "outbox_active_range_invalid";
     file_ = &file;
     online_ = true;
@@ -209,7 +207,7 @@ class Outbox {
   void setGuard(LockFn lock, LockFn unlock, void *context) { lock_ = lock; unlock_ = unlock; guard_ = context; }
   Lookup lookup(uint64_t key, uint32_t crc, uint32_t identityTag = 0) const {
     for (size_t i = 0; i < slots_; ++i)
-      if (verified(i) && entries_[i].sequence && entries_[i].key == key && tags_[i] == identityTag)
+      if (flag(verified_, i) && entries_[i].key == key && entries_[i].tag == identityTag)
         return entries_[i].crc == crc ? Lookup::SAME : Lookup::CONFLICT;
     return Lookup::NONE;
   }
@@ -229,11 +227,10 @@ class Outbox {
     r.sequence = last_ + 1;
     size_t nodeRecords = 0;
     for (size_t i = 0; i < slots_; ++i)
-      nodeRecords += entries_[i].sequence > consumed_ && uint16_t(entries_[i].key >> 48) == r.client;
+      nodeRecords += active(i) && uint16_t(entries_[i].key >> 48) == r.client;
     if (nodeRecords >= slots_ / 2) return Admit::NOT_ADMITTED;
     if (last_ - consumed_ >= slots_) return Admit::FULL;
     const size_t index = (r.sequence - 1) % slots_;
-    if (entries_[index].sequence && entries_[index].sequence > consumed_) return Admit::FULL;
     uint8_t slot[kSlotBytes], check[kSlotBytes];
     encodeSlot(r, slot);
     // The old index entry stays valid until the new slot is verified; an
@@ -248,13 +245,10 @@ class Outbox {
       ++ioErrors_;
       return Admit::IO_ERROR;
     }
-    failedThisBoot_[index / 8] &= uint8_t(~(1u << (index % 8)));
+    setFlag(failedThisBoot_, index, false);
     if (lock_) lock_(guard_);
-    if (!entries_[index].sequence) ++stored_;
-    entries_[index] = {key, crc, r.sequence};
-    tags_[index] = r.identityTag;
-    setVerified(index, true);
     last_ = r.sequence;
+    remember(index, r, app);
     if (unlock_) unlock_(guard_);
     return Admit::STORED;
   }
@@ -267,27 +261,25 @@ class Outbox {
   SlotRead inspect(uint32_t sequence, StoredRecord &out) {
     if (!online_ || !sequence || sequence > last_) return SlotRead::IoError;
     const size_t index = (sequence - 1) % slots_;
+    const bool current = sequenceAt(index) == sequence;
     uint8_t slot[kSlotBytes];
     StoredRecord r;
     if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) return SlotRead::IoError;
     fort::lora_app::Record app;
     if (!decodeSlot(slot, r) || r.sequence != sequence ||
         !fort::lora_app::decode(r.bytes, r.length, app) || !durableKind(app.kind)) {
-      if (entries_[index].sequence == sequence && verified(index)) {
+      if (current && flag(verified_, index)) {
         if (lock_) lock_(guard_);
-        setVerified(index, false);
+        setFlag(verified_, index, false);
         if (unlock_) unlock_(guard_);
       }
       return SlotRead::Damaged;
     }
     // A slot missed by a transient read error during boot can recover without
     // a restart. The radio sees it only after this byte/CRC validation.
-    if (entries_[index].sequence != sequence || !verified(index)) {
+    if (current && !flag(verified_, index)) {
       if (lock_) lock_(guard_);
-      if (!entries_[index].sequence) ++stored_;
-      entries_[index] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), sequence};
-      tags_[index] = r.identityTag;
-      setVerified(index, true);
+      remember(index, r, app);
       if (unlock_) unlock_(guard_);
     }
     out = r;
@@ -327,15 +319,14 @@ class Outbox {
 
   bool noteDamaged(uint32_t sequence, SlotState &state) {
     const size_t index = (sequence - 1) % slots_;
-    const uint8_t mask = 1u << (index % 8);
     SlotState next = state;
-    if (next.failedReads && !(failedThisBoot_[index / 8] & mask)) next.failedOnTwoBoots = true;
+    if (next.failedReads && !flag(failedThisBoot_, index)) next.failedOnTwoBoots = true;
     if (next.failedReads < 3) ++next.failedReads;
     if (next.failedReads == 3 && next.failedOnTwoBoots) next.retired = Retired::Lost;
     if (next.failedReads == state.failedReads && next.failedOnTwoBoots == state.failedOnTwoBoots &&
         next.retired == state.retired) return true;
     if (!updateState(sequence, next)) return false;
-    failedThisBoot_[index / 8] |= mask;
+    setFlag(failedThisBoot_, index, true);
     state = next;
     return true;
   }
@@ -361,28 +352,60 @@ class Outbox {
   // Records not yet exported by the local consumer.
   size_t unconsumed() const {
     size_t n = 0;
-    for (size_t i = 0; i < slots_; ++i) n += entries_[i].sequence > consumed_;
+    for (size_t i = 0; i < slots_; ++i) n += active(i);
     return n;
   }
   uint32_t oldestRetained() const {
     uint32_t oldest = 0;
     for (size_t i = 0; i < slots_; ++i)
-      if (entries_[i].sequence && (!oldest || entries_[i].sequence < oldest)) oldest = entries_[i].sequence;
+      if (flag(present_, i) && (!oldest || sequenceAt(i) < oldest)) oldest = sequenceAt(i);
     return oldest;
   }
 
  private:
-  bool verified(size_t index) const { return verified_[index / 8] & (1u << (index % 8)); }
-  void setVerified(size_t index, bool value) {
-    const uint8_t mask = 1u << (index % 8);
-    if (value) verified_[index / 8] |= mask;
-    else verified_[index / 8] &= uint8_t(~mask);
+  using Bits = uint8_t[kOutboxSlots / 8];
+  static bool flag(const Bits &bits, size_t index) { return bits[index / 8] & (1u << (index % 8)); }
+  static void setFlag(Bits &bits, size_t index, bool value) {
+    const uint8_t mask = uint8_t(1u << (index % 8));
+    if (value) bits[index / 8] |= mask;
+    else bits[index / 8] &= uint8_t(~mask);
+  }
+  // Appends are consecutive, so the newest number that maps to a slot follows
+  // from last_. An entry is present only while its slot holds that number.
+  // 0: the slot was never reached.
+  uint32_t sequenceAt(size_t index) const {
+    if (!last_) return 0;
+    const uint32_t behind = uint32_t((size_t(last_ - 1) % slots_ + slots_ - index) % slots_);
+    return last_ > behind ? last_ - behind : 0;
+  }
+  bool active(size_t index) const { return flag(present_, index) && sequenceAt(index) > consumed_; }
+  void remember(size_t index, const StoredRecord &r, const fort::lora_app::Record &app) {
+    if (!flag(present_, index)) ++stored_;
+    entries_[index] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), r.identityTag};
+    setFlag(present_, index, true);
+    setFlag(verified_, index, true);
+  }
+  // Boot scan only: when a slot is newer than the known mark, the slots
+  // between the two marks belong to a lap that was not read there.
+  void raiseLast(uint32_t sequence) {
+    if (sequence <= last_) return;
+    const uint32_t steps = sequence - last_ < slots_ ? sequence - last_ : uint32_t(slots_);
+    for (uint32_t i = 0; i < steps; ++i) {
+      const size_t index = (sequence - 1 - i) % slots_;
+      if (flag(present_, index)) --stored_;
+      setFlag(present_, index, false);
+      setFlag(verified_, index, false);
+    }
+    last_ = sequence;
   }
   template <size_t N> static bool empty(const uint8_t (&s)[N]) {
     for (uint8_t b : s) if (b) return false;
     return true;
   }
-  struct Entry { uint64_t key; uint32_t crc; uint32_t sequence; };
+  // 16 bytes per slot: this table is the largest static object of the image
+  // and shares internal RAM with the TLS record buffers.
+  struct Entry { uint64_t key; uint32_t crc, tag; };
+  static_assert(sizeof(Entry) == 16, "outbox index entry");
   OutboxFile *file_ = nullptr;
   LockFn lock_ = nullptr, unlock_ = nullptr;
   void *guard_ = nullptr;
@@ -390,9 +413,7 @@ class Outbox {
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
   Entry entries_[kOutboxSlots] = {};
-  uint32_t tags_[kOutboxSlots]{};
-  uint8_t verified_[kOutboxSlots / 8]{};
-  uint8_t failedThisBoot_[kOutboxSlots / 8]{};
+  Bits present_{}, verified_{}, failedThisBoot_{};
 };
 
 }} // namespace gw::adaptive
