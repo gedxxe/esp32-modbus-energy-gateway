@@ -159,6 +159,7 @@ class Outbox {
     memset(present_, 0, sizeof(present_));
     memset(verified_, 0, sizeof(verified_));
     memset(failedThisBoot_, 0, sizeof(failedThisBoot_));
+    memset(retired_, 0, sizeof(retired_));
     const size_t bytes = slots_ * kSlotBytes;
     size_t size = 0;
     const FileStatus opened = file.open(size);
@@ -196,6 +197,8 @@ class Outbox {
     if (last_ - consumed_ > slots_) return "outbox_active_range_invalid";
     file_ = &file;
     online_ = true;
+    SlotState state;
+    for (uint32_t i = 1; i <= last_ - consumed_; ++i) readState(consumed_ + i, state);  // fills retired_
     return nullptr;
   }
 
@@ -224,13 +227,81 @@ class Outbox {
     if (found == Lookup::SAME) return Admit::ALREADY;
     if (found == Lookup::CONFLICT) return Admit::CONFLICT;
     if (last_ == UINT32_MAX) return Admit::FULL;
+    // Only records that still have to be sent count: finished ones behind a
+    // record that cannot leave are not the node's fault. When most of the ring
+    // is unsent, the rest is kept for nodes with few unsent records, so nodes
+    // that cannot deliver do not shut out the others.
+    size_t unsentNode = 0, unsentAll = 0;
+    for (size_t i = 0; i < slots_; ++i) {
+      if (!unsentAt(i)) continue;
+      ++unsentAll;
+      unsentNode += uint16_t(entries_[i].key >> 48) == r.client;
+    }
+    if (unsentNode >= slots_ / 2 || (unsentAll >= slots_ - slots_ / 8 && unsentNode >= slots_ / 64 + 1))
+      return Admit::NOT_ADMITTED;
+    // The last free slots serve relocate(): a full ring could not move the
+    // record that keeps it full.
+    if (last_ - consumed_ >= slots_ - slots_ / 256) return Admit::FULL;
+    return append(r, app, SlotState{});
+  }
+
+  // Moves an unsent record of the active range to the end, so the finished
+  // records behind it can be released. The copy keeps every field and the
+  // state; only the append number is new. Each step is verified before the
+  // next one, and the original is retired last: after a power loss at any
+  // point the record is still there, at worst twice, and the website accepts
+  // a repeated event. A copy left by such an interruption is used again.
+  Admit relocate(uint32_t sequence) {
+    if (!online_) return Admit::OFFLINE;
+    if (sequence <= consumed_ || sequence > last_) return Admit::INVALID;
+    SlotState state;
+    StoredRecord r;
+    fort::lora_app::Record app;
+    if (!readState(sequence, state)) return Admit::IO_ERROR;
+    if (state.retired != Retired::None || inspect(sequence, r) != SlotRead::Valid ||
+        !fort::lora_app::decode(r.bytes, r.length, app)) return Admit::INVALID;
+    if (!copied(sequence, state)) {
+      SlotState fresh;
+      fresh.attachment = state.attachment;
+      fresh.profileMismatch = state.profileMismatch;
+      const Admit result = append(r, app, fresh);
+      if (result != Admit::STORED) return result;
+    }
+    state.retired = Retired::Discarded;
+    return updateState(sequence, state) ? Admit::STORED : Admit::IO_ERROR;
+  }
+  // Worth moving only if the ring is running out and finished records wait
+  // behind a record that cannot leave.
+  bool crowdedByFinished() const {
+    const size_t range = last_ - consumed_;
+    return range >= slots_ - slots_ / 4 && range - unsent() >= slots_ / 32;
+  }
+
+ private:
+  bool copied(uint32_t sequence, const SlotState &state) {
+    const Entry &from = entries_[(sequence - 1) % slots_];
+    for (size_t i = 0; i < slots_; ++i) {
+      const Entry &e = entries_[i];
+      const uint32_t other = sequenceAt(i);
+      StoredRecord r;
+      SlotState s;
+      if (other > sequence && unsentAt(i) && flag(verified_, i) && e.key == from.key && e.crc == from.crc &&
+          e.tag == from.tag && inspect(other, r) == SlotRead::Valid && readState(other, s) &&
+          s.retired == Retired::None && s.attachment == state.attachment &&
+          s.profileMismatch == state.profileMismatch) return true;
+    }
+    return false;
+  }
+  Admit append(StoredRecord r, const fort::lora_app::Record &app, const SlotState &state) {
+    if (last_ == UINT32_MAX || last_ - consumed_ >= slots_) return Admit::FULL;
     r.sequence = last_ + 1;
-    size_t nodeRecords = 0;
-    for (size_t i = 0; i < slots_; ++i)
-      nodeRecords += active(i) && uint16_t(entries_[i].key >> 48) == r.client;
-    if (nodeRecords >= slots_ / 2) return Admit::NOT_ADMITTED;
-    if (last_ - consumed_ >= slots_) return Admit::FULL;
     const size_t index = (r.sequence - 1) % slots_;
+    // The state goes first, so the record never exists without it. A row that
+    // an interrupted move left for this number is replaced.
+    uint8_t row[kOutboxStateBytes];
+    const bool plain = !state.attachment && !state.profileMismatch;
+    if (!file_->readState(index, row, sizeof(row))) { ++ioErrors_; return Admit::IO_ERROR; }
+    if ((!plain || get32(row) == r.sequence) && !writeRow(r.sequence, state)) return Admit::IO_ERROR;
     uint8_t slot[kSlotBytes], check[kSlotBytes];
     encodeSlot(r, slot);
     // The old index entry stays valid until the new slot is verified; an
@@ -246,6 +317,7 @@ class Outbox {
       return Admit::IO_ERROR;
     }
     setFlag(failedThisBoot_, index, false);
+    setFlag(retired_, index, false);
     if (lock_) lock_(guard_);
     last_ = r.sequence;
     remember(index, r, app);
@@ -253,6 +325,7 @@ class Outbox {
     return Admit::STORED;
   }
 
+ public:
   static uint32_t contiguousRelease(uint32_t current, uint32_t sequence, Retired retired) {
     return retired != Retired::None && uint64_t(sequence) == uint64_t(current) + 1 ? sequence : current;
   }
@@ -297,11 +370,18 @@ class Outbox {
     if (get32(row + 12) != crc32(row, 12) || row[8] > uint8_t(Retired::Lost) ||
         row[9] > 3 || row[10] > 1 || row[11] > 1) return false;
     if (get32(row) == sequence) out = {get32(row + 4), Retired(row[8]), row[9], bool(row[10]), bool(row[11])};
+    setFlag(retired_, (sequence - 1) % slots_, out.retired != Retired::None);
     return true;
   }
 
   bool updateState(uint32_t sequence, const SlotState &state) {
-    if (!online_ || sequence <= consumed_ || sequence > last_) return false;
+    if (!online_ || sequence <= consumed_ || sequence > last_ || !writeRow(sequence, state)) return false;
+    setFlag(retired_, (sequence - 1) % slots_, state.retired != Retired::None);
+    return true;
+  }
+
+ private:
+  bool writeRow(uint32_t sequence, const SlotState &state) {
     const size_t index = (sequence - 1) % slots_;
     uint8_t row[kOutboxStateBytes]{}, back[kOutboxStateBytes];
     put32(row, sequence);
@@ -316,6 +396,8 @@ class Outbox {
     if (!ok) ++ioErrors_;
     return ok;
   }
+
+ public:
 
   bool noteDamaged(uint32_t sequence, SlotState &state) {
     const size_t index = (sequence - 1) % slots_;
@@ -355,6 +437,12 @@ class Outbox {
     for (size_t i = 0; i < slots_; ++i) n += active(i);
     return n;
   }
+  // Records of the active range that still have to be sent.
+  size_t unsent() const {
+    size_t n = 0;
+    for (size_t i = 0; i < slots_; ++i) n += unsentAt(i);
+    return n;
+  }
   uint32_t oldestRetained() const {
     uint32_t oldest = 0;
     for (size_t i = 0; i < slots_; ++i)
@@ -379,6 +467,7 @@ class Outbox {
     return last_ > behind ? last_ - behind : 0;
   }
   bool active(size_t index) const { return flag(present_, index) && sequenceAt(index) > consumed_; }
+  bool unsentAt(size_t index) const { return active(index) && !flag(retired_, index); }
   void remember(size_t index, const StoredRecord &r, const fort::lora_app::Record &app) {
     if (!flag(present_, index)) ++stored_;
     entries_[index] = {recordKey(r.client, r.generation, app), crc32(r.bytes, r.length), r.identityTag};
@@ -414,6 +503,7 @@ class Outbox {
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
   Entry entries_[kOutboxSlots] = {};
   Bits present_{}, verified_{}, failedThisBoot_{};
+  Bits retired_{};  // storage owner only; follows the state rows
 };
 
 }} // namespace gw::adaptive

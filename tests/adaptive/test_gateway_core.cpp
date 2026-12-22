@@ -316,6 +316,141 @@ static void outboxIndexTests() {
   CHECK(box.begin(f, slots) == nullptr && box.lastSequence() == 20 && box.unconsumed() == 7 && box.oldestRetained() == 5);
 }
 
+// Every write is one step; after `left` steps the power is gone.
+struct PowerFile final : OutboxFile {
+  MemoryFile inner;
+  unsigned left = UINT32_MAX;
+  bool torn = false;
+  bool step() { if (!left) return false; --left; return true; }
+  FileStatus open(size_t &size) override { return inner.open(size); }
+  bool create(size_t n) override { return step() && inner.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override {
+    if (step()) return inner.write(o, b, n);
+    if (torn) { torn = false; inner.write(o, b, n / 2); }
+    return false;
+  }
+  FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return step() && inner.writeCursor(v); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return inner.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return step() && inner.writeState(i, b, n); }
+  FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
+  bool writeLast(uint32_t v) override { return step() && inner.writeLast(v); }
+};
+static app::Record gasNumber(uint32_t n) { return gas(DAY + n / 24, uint8_t(n % 24), n); }
+
+// Storage pass of the firmware, reduced to one node that cannot deliver.
+static uint32_t storagePass(Outbox &box, uint16_t stuckNode) {
+  uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
+  bool leading = true;
+  for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence() && (leading || seq == release + 1); ++seq) {
+    SlotState state;
+    CHECK(box.readState(seq, state));
+    release = Outbox::contiguousRelease(release, seq, state.retired);
+    StoredRecord r;
+    if (state.retired != Retired::None || !leading) continue;
+    CHECK(box.read(seq, r));
+    leading = r.client == stuckNode && count < website::kWindow;
+    if (leading) stuck[count++] = seq;
+  }
+  CHECK(box.consume(release));
+  if (!box.crowdedByFinished()) return 0;
+  for (uint32_t i = 0; i < count; ++i) CHECK(box.relocate(stuck[i]) == Admit::STORED);
+  return count;
+}
+
+static void stuckNodeTests() {
+  static Outbox box;
+  static MemoryFile f;
+  CHECK(box.begin(f) == nullptr);
+  // Node 2 has no binding; node 3 delivers at once.
+  uint32_t kept = 0, refused = 0, moves = 0;
+  for (uint32_t n = 0; n < 5000; ++n) {
+    if (n % 3 == 0) {
+      auto r = stored(2, bytes(gasNumber(n)));
+      r.session = n; r.identityTag = 0xCAFE0000 + n;
+      const Admit a = box.admit(r);
+      CHECK(a == (kept < kOutboxSlots / 2 ? Admit::STORED : Admit::NOT_ADMITTED));
+      if (a == Admit::STORED) {
+        ++kept;
+        if (n == 0) { SlotState s; s.attachment = 0x1234; CHECK(box.updateState(box.lastSequence(), s)); }
+      }
+    } else {
+      const Admit a = box.admit(stored(3, bytes(gasNumber(n))));
+      if (a != Admit::STORED) { ++refused; continue; }
+      SlotState s; s.retired = Retired::Accepted;
+      CHECK(box.updateState(box.lastSequence(), s));
+    }
+    while (const uint32_t count = storagePass(box, 2)) moves += count;
+    if (n % 1000 == 999) CHECK(box.begin(f) == nullptr);  // reboot
+  }
+  CHECK(refused == 0 && kept == kOutboxSlots / 2 && box.unsent() == kept && moves > 0);
+  std::map<uint32_t, StoredRecord> found;
+  for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+    SlotState s; StoredRecord r;
+    CHECK(box.readState(seq, s) && box.read(seq, r));
+    if (s.retired != Retired::None) continue;
+    CHECK(r.client == 2 && r.identityTag == 0xCAFE0000 + r.session && s.attachment == (r.session ? 0u : 0x1234u));
+    const auto expected = bytes(gasNumber(r.session));
+    CHECK(r.length == expected.size() && !memcmp(r.bytes, expected.data(), r.length));
+    found[r.session] = r;
+  }
+  CHECK(found.size() == kept);
+
+  // Several nodes that cannot deliver do not shut out a healthy one.
+  static MemoryFile many;
+  CHECK(box.begin(many) == nullptr);
+  for (uint32_t n = 0; n < 3000; ++n) box.admit(stored(uint16_t(10 + n % 3), bytes(gasNumber(n / 3))));
+  CHECK(box.admit(stored(10, bytes(gasNumber(2000)))) == Admit::NOT_ADMITTED);
+  CHECK(box.admit(stored(3, bytes(gasNumber(0)))) == Admit::STORED);
+
+  // Power loss before each write, and halfway through a slot write.
+  for (unsigned torn = 0; torn < 2; ++torn) {
+    for (unsigned at = 0; at < 6; ++at) {
+      PowerFile p;
+      CHECK(box.begin(p, 16) == nullptr);
+      auto r = stored(2, bytes(gasNumber(7)));
+      r.identityTag = 77;
+      CHECK(box.admit(r) == Admit::STORED);
+      SlotState s; s.attachment = 99;
+      CHECK(box.updateState(1, s));
+      CHECK(box.admit(stored(3, bytes(gasNumber(8)))) == Admit::STORED);
+      p.left = at; p.torn = torn;
+      const Admit moved = box.relocate(1);
+      CHECK((moved == Admit::STORED) == (at >= 4));
+      p.left = UINT32_MAX;
+      for (unsigned again = 0; again < 2; ++again) {
+        CHECK(box.begin(p, 16) == nullptr);
+        unsigned copies = 0;
+        for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+          StoredRecord c; SlotState cs;
+          CHECK(box.readState(seq, cs));
+          if (cs.retired != Retired::None || !box.read(seq, c) || c.client != 2) continue;
+          ++copies;
+          CHECK(cs.attachment == 99 && c.identityTag == 77 && c.session == r.session && c.uptimeS == r.uptimeS &&
+                c.generation == r.generation && !memcmp(c.bytes, r.bytes, sizeof(r.bytes)));
+        }
+        CHECK(copies >= 1 && copies <= 2 && (!again || copies == 1));
+        // The next pass finishes the move without a further copy.
+        SlotState first;
+        if (box.readState(1, first) && first.retired == Retired::None) CHECK(box.relocate(1) == Admit::STORED);
+      }
+      CHECK(box.lastSequence() == 3);
+      CHECK(box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
+      CHECK(box.readState(box.lastSequence(), s) && !s.attachment);
+    }
+    PowerFile p;  // interrupted before the slot: the next record takes the number
+    CHECK(box.begin(p, 16) == nullptr && box.admit(stored(2, bytes(gasNumber(7)))) == Admit::STORED);
+    SlotState s; s.attachment = 99;
+    CHECK(box.updateState(1, s));
+    p.left = 1; p.torn = torn;
+    CHECK(box.relocate(1) == Admit::IO_ERROR);
+    p.left = UINT32_MAX;
+    CHECK(box.begin(p, 16) == nullptr && box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
+    CHECK(box.readState(2, s) && !s.attachment);
+  }
+}
+
 static void sinkTests() {
   static Harness h;
   h.begin();
@@ -1057,6 +1192,7 @@ int main() {
   codecContract();
   outboxTests();
   outboxIndexTests();
+  stuckNodeTests();
   sinkTests();
   provisioningTests();
   accessTests();

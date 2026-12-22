@@ -108,6 +108,10 @@ class ForwardingHolds {
     }
     *slot = {seq, deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline)};
   }
+  // The record got a new append number; its hold continues.
+  void moved(uint32_t from, uint32_t to) {
+    for (auto &h : records_) if (from && h.sequence == from) h.sequence = to;
+  }
   void released(uint32_t seq) {
     for (auto &h : records_) if (seq && h.sequence == seq) h = {};
   }

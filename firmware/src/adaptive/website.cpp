@@ -2128,6 +2128,13 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (operation.action != QuarantineAction::List) windowCount = 0;
   }
 
+  // The record was moved or released in the meantime; its copy is sent again.
+  if (finished.sequence && finished.sequence <= outbox.consumed()) {
+    Lock lock;
+    completion = {};
+    finished = {};
+    windowDirty = true;
+  }
   static uint64_t nextWriteTry = 0, nextScan = 0;
   const uint64_t now = seconds();
   if (finished.sequence && now >= nextWriteTry) {
@@ -2191,6 +2198,10 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   memset(tags, 0, sizeof(tags));
   memset(eligible, 0, sizeof(eligible));
   uint8_t count = 0;
+  // Records that cannot be sent now, with only finished ones before them.
+  uint32_t stuck[kWindow];
+  uint8_t stuckCount = 0;
+  bool leading = true;
   uint32_t awaitingMarker = 0, pinnedSequence = 0;
   uint16_t pinnedNode = 0, awaitingNode = 0;
   const char *pinnedReason = nullptr;
@@ -2209,6 +2220,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if ((seq - cursor) % 64 == 0) vTaskDelay(1);
     const bool head = seq == uint64_t(release) + 1;
     if (seq == awaitingMarker) {
+      leading = false;
       if (head && crowded) {
         pinnedSequence = uint32_t(seq);
         pinnedNode = awaitingNode;
@@ -2218,6 +2230,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     }
     SlotState recordState;
     if (!outbox.readState(uint32_t(seq), recordState)) {
+      leading = false;
       if (head) {
         pinnedSequence = uint32_t(seq);
         pinnedReason = "disposition_unreadable";
@@ -2229,6 +2242,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (recordState.retired == Retired::None) {
       StoredRecord record;
       const SlotRead result = outbox.inspect(uint32_t(seq), record);
+      if (result != SlotRead::Valid) leading = false;
       if (head && result != SlotRead::Valid) {
         pinnedSequence = uint32_t(seq);
         pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
@@ -2244,6 +2258,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         }
         const auto node = record.client;
         const char *reason = quarantineReason(record, recordState, generation, tags[node]);
+        if (leading) {
+          Lock lock;
+          leading = stuckCount < kWindow && (reason || !eligible[node] || now < holds.until(uint32_t(seq)));
+          if (leading) stuck[stuckCount++] = uint32_t(seq);
+        }
         if (head && (reason || crowded)) {
           pinnedSequence = uint32_t(seq);
           pinnedNode = node;
@@ -2288,6 +2307,29 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (counted) savedDiagnostics = next;
   }
   const bool released = release > cursor && counted && outbox.consume(release);
+  // Make room behind records that cannot leave. A few per pass keep the
+  // storage task responsive; the next pass follows at once.
+  bool moving = false;
+  if (stuckCount && outbox.crowdedByFinished()) {
+    Lock lock;
+    moving = !inFlight && !completion.sequence && !quarantineBusy;
+    if (moving) quarantineBusy = true;  // The website task starts no upload meanwhile.
+  }
+  if (moving) {
+    uint8_t moved = 0;
+    Admit result = Admit::STORED;
+    for (; moved < stuckCount; ++moved) {
+      result = outbox.relocate(stuck[moved]);
+      if (result != Admit::STORED) break;
+      Lock lock;
+      holds.moved(stuck[moved], outbox.lastSequence());
+    }
+    Serial.printf("[Outbox] %u unsent record(s) from %lu moved to the end: %s\n", unsigned(moved),
+                  (unsigned long)stuck[0], admitName(result));
+    Lock lock;
+    quarantineBusy = false;
+    windowDirty = moved > 0;
+  }
   Lock lock;
   published.lostRecords = lostTotal;
   published.pinnedSequence = pinnedSequence;
