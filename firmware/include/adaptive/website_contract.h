@@ -50,6 +50,14 @@ inline Delivery delivery(int status, const char *code, const char *receipt, cons
   return Delivery::Retry;
 }
 
+// What a Retry answer says something about. No answer, a login or load problem
+// and a server error concern the path; any other refusal concerns this record.
+enum class RetryScope { Path, Record };
+inline RetryScope retryScope(int status) {
+  return status >= 400 && status < 500 && status != 401 && status != 408 && status != 429
+      ? RetryScope::Record : RetryScope::Path;
+}
+
 constexpr size_t kWindow = 8, kMaxCandidates = 16;
 inline uint32_t retryAfterSeconds(const char *value) {
   uint32_t seconds = 0;
@@ -81,13 +89,15 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
   return true;
 }
 
-// Record holds (425 IOT_EVENT_TOO_EARLY) only arise inside the forwarding
+// Holds and failure counts of single records only arise inside the forwarding
 // window, so a small table replaces one deadline per outbox slot (8 KiB of
 // DRAM that TLS needs). When full, the hold expiring first is dropped; that
-// record is only retried early and is held again by the next 425.
+// record is only retried early and is held again by the next answer.
 class ForwardingHolds {
  public:
   static constexpr size_t kRecordHolds = 4 * kWindow;
+  static constexpr uint8_t kStrikes = 3;  // server errors for one record before others go first
+  static constexpr uint32_t kFirstHold = 60, kLongestHold = 900;
   void holdNode(uint16_t node) { if (nodeId(node)) nodes_[node] = true; }
   void retryNode(uint16_t node) { if (nodeId(node)) nodes_[node] = false; }
   void synced() { memset(nodes_, 0, sizeof(nodes_)); }
@@ -98,15 +108,41 @@ class ForwardingHolds {
   }
   void holdRecord(uint32_t seq, uint64_t now, uint32_t delay) {
     if (!seq) return;
-    const uint64_t deadline = now + (delay == UINT32_MAX ? 60 : delay);
-    Hold *slot = nullptr;
-    for (auto &h : records_) if (h.sequence == seq) slot = &h;
-    if (!slot) for (auto &h : records_) if (!h.sequence) { slot = &h; break; }
-    if (!slot) {
-      slot = &records_[0];
-      for (auto &h : records_) if (h.deadline < slot->deadline) slot = &h;
+    setDeadline(entry(seq), now + (delay == UINT32_MAX ? kFirstHold : delay));
+  }
+  // The record was refused for a reason the contract does not name. It is kept
+  // and tried again after a delay that doubles with every refusal.
+  void deferRecord(uint32_t seq, uint64_t now, uint32_t minimum = 0) {
+    if (!seq) return;
+    Hold &h = entry(seq);
+    const uint32_t delay = h.refusals >= 4 ? kLongestHold : kFirstHold << h.refusals;
+    if (h.refusals < 4) ++h.refusals;
+    h.strikes = 0;
+    setDeadline(h, now + (delay < minimum ? minimum : delay));
+  }
+  void strike(uint32_t seq) {
+    if (!seq) return;
+    Hold &h = entry(seq);
+    if (h.strikes < UINT8_MAX) ++h.strikes;
+  }
+  // The server accepted `accepted`, so it works: records it keeps failing on
+  // are the problem and wait.
+  void accepted(uint32_t accepted, uint64_t now) {
+    for (auto &h : records_)
+      if (h.sequence && h.sequence != accepted && h.strikes >= kStrikes) deferRecord(h.sequence, now);
+  }
+  // Order in which to try the window: records without repeated server errors
+  // first, those of a node that has such a record next, the failing ones last.
+  void order(const StoredRecord *records, uint8_t count, uint8_t (&out)[kWindow]) const {
+    uint8_t rank[kWindow]{};
+    for (uint8_t i = 0; i < count; ++i) {
+      for (uint8_t j = 0; j < count; ++j)
+        if (records[j].client == records[i].client && struck(records[j].sequence)) rank[i] = 1;
+      if (struck(records[i].sequence)) rank[i] = 2;
+      uint8_t at = i;
+      for (; at && rank[out[at - 1]] > rank[i]; --at) out[at] = out[at - 1];
+      out[at] = i;
     }
-    *slot = {seq, deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline)};
   }
   // The record got a new append number; its hold continues.
   void moved(uint32_t from, uint32_t to) {
@@ -121,10 +157,71 @@ class ForwardingHolds {
   }
   bool ready(const StoredRecord &r, uint64_t now) const { return !nodeHeld(r.client) && now >= until(r.sequence); }
  private:
-  struct Hold { uint32_t sequence = 0, deadline = 0; };
+  struct Hold { uint32_t sequence = 0, deadline = 0; uint8_t strikes = 0, refusals = 0; };
+  static void setDeadline(Hold &h, uint64_t deadline) {
+    h.deadline = deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline);
+  }
+  bool struck(uint32_t seq) const {
+    for (const auto &h : records_) if (seq && h.sequence == seq) return h.strikes >= kStrikes;
+    return false;
+  }
+  Hold &entry(uint32_t seq) {
+    Hold *slot = nullptr;
+    for (auto &h : records_) if (h.sequence == seq) return h;
+    for (auto &h : records_) if (!h.sequence) { slot = &h; break; }
+    if (!slot) {
+      slot = &records_[0];
+      for (auto &h : records_) if (h.deadline < slot->deadline) slot = &h;
+    }
+    *slot = {};
+    slot->sequence = seq;
+    return *slot;
+  }
   bool nodes_[kLastNode + 1]{};
   Hold records_[kRecordHolds]{};
 };
+
+// The window shows the oldest records that can be sent, but no node may fill it
+// while a record of another node is waiting further back.
+inline void offerToWindow(StoredRecord (&window)[kWindow], uint8_t &count, const StoredRecord &record) {
+  if (count < kWindow) { window[count++] = record; return; }
+  uint8_t last = kWindow, most = 1;
+  for (uint8_t i = 0; i < kWindow; ++i) {
+    if (window[i].client == record.client) return;
+    uint8_t same = 0;
+    for (uint8_t j = 0; j <= i; ++j) same += window[j].client == window[i].client;
+    if (same > most) { most = same; last = i; }
+  }
+  if (last == kWindow) return;
+  for (size_t i = last; i + 1 < kWindow; ++i) window[i] = window[i + 1];
+  window[kWindow - 1] = record;
+}
+
+// Applies one answer to the holds and says what happens to the record.
+struct Verdict {
+  Retired retire = Retired::None;
+  bool wait = false;        // back off before the next upload of any record
+  uint32_t minimum = 0;     // at least this long
+};
+inline Verdict judge(ForwardingHolds &holds, const StoredRecord &record, Delivery action, int status,
+                     uint32_t retryAfter, uint64_t now) {
+  const uint32_t minimum = retryAfter == UINT32_MAX ? 0 : retryAfter;
+  switch (action) {
+    case Delivery::Consume:
+      holds.accepted(record.sequence, now);
+      return {Retired::Accepted, false, 0};
+    case Delivery::Reject: return {Retired::Rejected, false, 0};
+    case Delivery::HoldRecord: holds.holdRecord(record.sequence, now, retryAfter); return {};
+    case Delivery::HoldNode: holds.holdNode(record.client); return {};
+    case Delivery::Retry: break;
+  }
+  if (retryScope(status) == RetryScope::Record) {
+    holds.deferRecord(record.sequence, now, minimum);
+    return {};
+  }
+  if (status >= 500) holds.strike(record.sequence);
+  return {Retired::None, true, minimum};
+}
 
 inline const char *quarantineReason(const StoredRecord &record, const SlotState &state,
                                     uint32_t generation, uint32_t binding) {

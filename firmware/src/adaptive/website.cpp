@@ -829,7 +829,8 @@ int post(const Credentials &config, HeapOp op, const char *body, size_t length, 
   if (code <= 0 || !responseSize) return code;
   // Status-only node holds remain node holds even if their error body is large.
   if (code == 403 || code == 404) return code;
-  if (declared > int64_t(kIngestResponseMax)) return -1;
+  // The status of a refusal counts even if its body is too large to read.
+  if (declared > int64_t(kIngestResponseMax)) return code >= 400 ? code : -1;
   static_assert(sizeof(scratch.io) >= kIngestResponseMax);
   auto *response = reinterpret_cast<char *>(scratch.io);
   while (*responseSize < kIngestResponseMax) {
@@ -1141,8 +1142,13 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
     count = windowCount;
     for (uint8_t i = 0; i < count; ++i) records[i] = window[i];
   }
+  uint8_t order[kWindow];
+  {
+    Lock lock;
+    holds.order(records, count, order);
+  }
   for (uint8_t i = 0; i < count; ++i) {
-    const StoredRecord &record = records[i];
+    const StoredRecord &record = records[order[i]];
     auto &card = scratch.card;
     {
       Lock lock;
@@ -1177,31 +1183,19 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
     {
       Lock lock;
       inFlight = 0;
-      auto &node = forwards[record.client];
-      switch (reply.action) {
-        case Delivery::Consume:
-        case Delivery::Reject:
-          completion.sequence = record.sequence;
-          completion.node = record.client;
-          completion.kind = reply.action == Delivery::Consume ? Retired::Accepted : Retired::Rejected;
-          strlcpy(completion.event, event.id, sizeof(completion.event));
-          strlcpy(completion.code, reply.code, sizeof(completion.code));
-          retry.reset();
-          break;
-        case Delivery::HoldRecord:
-          holds.holdRecord(record.sequence, seconds(), reply.retryAfter);
-          node.state = "event_too_early";
-          windowDirty = true;
-          break;
-        case Delivery::HoldNode:
-          holds.holdNode(record.client);
-          node.state = "held_by_website";
-          windowDirty = true;
-          break;
-        case Delivery::Retry:
-          retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
-          node.state = "retrying";
-          break;
+      const Verdict verdict = judge(holds, record, reply.action, reply.status, reply.retryAfter, seconds());
+      if (verdict.retire != Retired::None) {
+        completion.sequence = record.sequence;
+        completion.node = record.client;
+        completion.kind = verdict.retire;
+        strlcpy(completion.event, event.id, sizeof(completion.event));
+        strlcpy(completion.code, reply.code, sizeof(completion.code));
+        retry.reset();
+      } else {
+        forwards[record.client].state = reply.action == Delivery::HoldRecord ? "event_too_early" :
+            reply.action == Delivery::HoldNode ? "held_by_website" : "retrying";
+        windowDirty = true;
+        if (verdict.wait) retry.retry(seconds(), verdict.minimum);
       }
     }
     return true;
@@ -1244,10 +1238,13 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
       forwards[c.id].telemetryUs = 0;  // Offer the same sample again.
       return true;
     }
-    if (reply.action == Delivery::Consume) forwarded(c.id);
-    else {
+    if (reply.action == Delivery::Consume) {
+      forwarded(c.id);
+      retry.reset();
+    } else {
       httpError("telemetry", reply.status);
-      if (reply.action == Delivery::Retry) retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+      if (reply.action == Delivery::Retry && retryScope(reply.status) == RetryScope::Path)
+        retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
       if (reply.action == Delivery::HoldNode) {
         Lock lock;
         holds.holdNode(c.id);
@@ -2308,7 +2305,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         if (reason) {
           ++counts[node].count;
           counts[node].tag = recordState.attachment ? recordState.attachment : record.identityTag;
-        } else if (count < kWindow && eligible[node]) {
+        } else if (eligible[node]) {
           Lock lock;
           const uint32_t deadline = holds.until(uint32_t(seq));
           if (now < deadline) nextScan = std::min(nextScan, uint64_t(deadline));
@@ -2317,7 +2314,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
               record.identityTag = recordState.attachment;
               record.generation = generation;
             }
-            found[count++] = record;
+            offerToWindow(found, count, record);
           }
         }
       }

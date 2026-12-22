@@ -893,6 +893,101 @@ static void websiteDurableTests() {
   CHECK(box.admit(stored(3, first)) == Admit::STORED && box.lastSequence() == 5);
 }
 
+// Forwarding against a simulated server: the storage task's window, the order,
+// the verdict and the shared backoff.
+struct ForwardingRun {
+  website::ForwardingHolds holds;
+  website::Backoff retry;
+  std::vector<StoredRecord> waiting;
+  std::vector<uint32_t> accepted, rejected;
+  template <typename Server>
+  void run(uint64_t from, uint64_t until, Server server) {
+    using namespace website;
+    for (uint64_t now = from; now < until; ++now) {
+      if (!retry.ready(now)) continue;
+      StoredRecord window[kWindow];
+      uint8_t count = 0, order[kWindow];
+      for (const auto &r : waiting) if (holds.ready(r, now)) offerToWindow(window, count, r);
+      if (!count) continue;
+      holds.order(window, count, order);
+      const StoredRecord r = window[order[0]];
+      const std::pair<int, const char *> answer = server(r);
+      const Delivery action = delivery(answer.first, answer.second, answer.first == 201 ? "event" : "", "event");
+      const Verdict v = judge(holds, r, action, answer.first, UINT32_MAX, now);
+      if (v.retire != Retired::None) {
+        (v.retire == Retired::Accepted ? accepted : rejected).push_back(r.sequence);
+        for (size_t i = 0; i < waiting.size(); ++i)
+          if (waiting[i].sequence == r.sequence) { waiting.erase(waiting.begin() + long(i)); break; }
+        retry.reset();
+      } else if (v.wait) retry.retry(now, v.minimum);
+    }
+  }
+  void add(uint32_t sequence, uint16_t client) {
+    StoredRecord r; r.sequence = sequence; r.client = client;
+    waiting.push_back(r);
+  }
+};
+
+static void retryScopeTests() {
+  using namespace website;
+  // Contract section 10.1, plus the codes it does not name.
+  struct Case { int status; const char *code; const char *receipt; Retired retire; bool wait, nodeHeld; uint32_t held; };
+  for (const Case &c : std::initializer_list<Case>{
+      {201, "", "event", Retired::Accepted, false, false, 0}, {200, "", "event", Retired::Accepted, false, false, 0},
+      {200, "", "", Retired::None, true, false, 0}, {201, "", "other", Retired::None, true, false, 0},
+      {400, "INVALID_IOT_EVENT", "", Retired::Rejected, false, false, 0},
+      {409, "EVENT_CONFLICT", "", Retired::Rejected, false, false, 0},
+      {425, "IOT_EVENT_TOO_EARLY", "", Retired::None, false, false, 60},
+      {403, "", "", Retired::None, false, true, 0}, {403, "ANY", "", Retired::None, false, true, 0},
+      {404, "", "", Retired::None, false, true, 0}, {503, "IOT_GAS_NOT_READY", "", Retired::None, false, true, 0},
+      {401, "", "", Retired::None, true, false, 0}, {408, "", "", Retired::None, true, false, 0},
+      {429, "", "", Retired::None, true, false, 0}, {500, "", "", Retired::None, true, false, 0},
+      {502, "", "", Retired::None, true, false, 0}, {503, "", "", Retired::None, true, false, 0},
+      {0, "", "", Retired::None, true, false, 0}, {-1, "", "", Retired::None, true, false, 0},
+      {302, "", "", Retired::None, true, false, 0},
+      {400, "", "", Retired::None, false, false, 60}, {400, "OTHER", "", Retired::None, false, false, 60},
+      {409, "OTHER", "", Retired::None, false, false, 60}, {413, "", "", Retired::None, false, false, 60},
+      {422, "", "", Retired::None, false, false, 60}, {425, "", "", Retired::None, false, false, 60}}) {
+    ForwardingHolds holds;
+    StoredRecord r; r.sequence = 5; r.client = 2;
+    const Verdict v = judge(holds, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, 1000);
+    CHECK(v.retire == c.retire && v.wait == c.wait && holds.nodeHeld(2) == c.nodeHeld);
+    CHECK(holds.until(5) == (c.held ? 1000 + c.held : 0));
+  }
+  {
+    // Retry-After is honoured for the path and for the record.
+    ForwardingHolds holds;
+    StoredRecord r; r.sequence = 5; r.client = 2;
+    CHECK(judge(holds, r, Delivery::Retry, 429, 120, 0).minimum == 120);
+    judge(holds, r, Delivery::Retry, 422, 300, 1000);
+    CHECK(holds.until(5) == 1300);
+    // The delay doubles up to its limit and the record is never given up.
+    ForwardingHolds growing;
+    for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {
+      CHECK(judge(growing, r, Delivery::Retry, 422, UINT32_MAX, 1000).retire == Retired::None);
+      CHECK(growing.until(5) == 1000 + expected);
+    }
+  }
+  // Node 2 has many records the server cannot take; node 3 is behind them.
+  for (int status : {422, 500, 503}) {
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 20; ++i) run.add(i, 2);
+    for (uint32_t i = 21; i <= 24; ++i) run.add(i, 3);
+    run.run(0, 600, [&](const StoredRecord &r) { return std::make_pair(r.client == 2 ? status : 201, ""); });
+    CHECK(run.accepted == (std::vector<uint32_t>{21, 22, 23, 24}) && run.rejected.empty() && run.waiting.size() == 20);
+  }
+  {
+    // One such record does not stop the other records of its own node.
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 20; ++i) run.add(i, 2);
+    run.run(0, 600, [](const StoredRecord &r) { return std::make_pair(r.sequence == 1 ? 500 : 201, ""); });
+    CHECK(run.accepted.size() == 19 && run.waiting.size() == 1 && run.waiting[0].sequence == 1);
+    // The server is repaired: the held record leaves as well.
+    run.run(600, 1600, [](const StoredRecord &) { return std::make_pair(201, ""); });
+    CHECK(run.waiting.empty());
+  }
+}
+
 static void websiteSyncTests() {
   using namespace gw::adaptive::website;
   constexpr TlsHeapBudget tls{16 * 1024 + 384, 4 * 1024 + 384, 32 * 1024, 12 * 1024};
@@ -1225,6 +1320,7 @@ int main() {
   europeTests();
   websiteTests();
   websiteDurableTests();
+  retryScopeTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
