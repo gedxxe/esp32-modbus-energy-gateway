@@ -382,6 +382,10 @@ class BindingStage {
   size_t offset_ = 0;
 };
 
+// Storage task only: loadBindingIndex() and resolveQuarantine() use it in turn.
+// Neither calls the other, and neither keeps a value in it between two calls.
+Card storageCard;
+
 bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   File file = LittleFS.open(path, "r");
   const size_t size = file ? file.size() : 0;
@@ -396,7 +400,7 @@ bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   // Storage owner only (single caller task): keep the card buffers off its
   // 8 KB stack, which LittleFS::open also needs.
   static uint8_t bytes[kPackedCardMax];
-  static Card card;
+  Card &card = storageCard;
   for (size_t pos = kCacheHeader; pos < end;) {
     const size_t want = std::min(sizeof(bytes), end - pos);
     if (!file.seek(pos) || file.read(bytes, want) != want) return false;
@@ -1958,7 +1962,7 @@ bool requestQuarantine(QuarantineAction action, uint16_t node, const char *devic
 void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob &job) {
   // Storage task only. Attach validates the archived bytes against this card
   // without keeping a card and event on the storage task's stack.
-  static Card target;
+  Card &target = storageCard;
   static fort::iot::Event event;
   uint32_t tags[kLastNode + 1]{};
   uint32_t attachment = 0;
