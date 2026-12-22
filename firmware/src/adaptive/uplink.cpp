@@ -80,6 +80,12 @@ bool Uplink::start() {
   const auto onLink = [](void *context, esp_event_base_t, int32_t, void *) {
     static_cast<Uplink *>(context)->linkUp_.store(true);
   };
+  const auto onDisconnect = [](void *context, esp_event_base_t, int32_t, void *data) {
+    const auto &event = *static_cast<const wifi_event_sta_disconnected_t *>(data);
+    auto &uplink = *static_cast<Uplink *>(context);
+    if (event.reason != WIFI_REASON_ASSOC_LEAVE)
+      uplink.disconnectReason_.store(event.reason ? unsigned(event.reason) : unsigned(WIFI_REASON_UNSPECIFIED));
+  };
   if (esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, onLink, this) != ESP_OK) return false;
   // Arduino's STA event handler retries its first failure even with
   // auto-reconnect disabled. Use IDF's netif and own all connection attempts.
@@ -88,13 +94,7 @@ bool Uplink::start() {
   auto *existing = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
   if (existing) {
     WiFi.setAutoReconnect(false);
-    const auto onLost = [](void *context, esp_event_base_t, int32_t, void *data) {
-      const auto &event = *static_cast<const wifi_event_sta_disconnected_t *>(data);
-      auto &uplink = *static_cast<Uplink *>(context);
-      if (event.reason != WIFI_REASON_ASSOC_LEAVE)
-        uplink.disconnectReason_.store(event.reason ? unsigned(event.reason) : unsigned(WIFI_REASON_UNSPECIFIED));
-    };
-    if (esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, onLost, this) != ESP_OK ||
+    if (esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, onDisconnect, this) != ESP_OK ||
         esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK)
       return false;
     wifi_mode_t mode = WIFI_MODE_NULL;
@@ -107,12 +107,6 @@ bool Uplink::start() {
   esp_netif_config_t config = ESP_NETIF_DEFAULT_WIFI_STA();
   auto *station = esp_netif_new(&config);
   if (!station) return false;
-  const auto onDisconnect = [](void *context, esp_event_base_t, int32_t, void *data) {
-    const auto &event = *static_cast<const wifi_event_sta_disconnected_t *>(data);
-    auto &uplink = *static_cast<Uplink *>(context);
-    if (event.reason != WIFI_REASON_ASSOC_LEAVE)
-      uplink.disconnectReason_.store(event.reason ? unsigned(event.reason) : unsigned(WIFI_REASON_UNSPECIFIED));
-  };
   const bool attached = esp_netif_attach_wifi_station(station) == ESP_OK;
   const bool handler = attached && esp_wifi_set_default_wifi_sta_handlers() == ESP_OK &&
       esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, onDisconnect, this) == ESP_OK;
