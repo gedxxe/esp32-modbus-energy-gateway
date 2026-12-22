@@ -5,7 +5,7 @@
 
 namespace gw::adaptive::website {
 
-constexpr char kVersion[] = "LoraExperimental v0.3.0";
+constexpr char kVersion[] = "LoraExperimental v0.3.1";
 constexpr uint16_t kLastNode = 128;
 constexpr size_t kMaxCache = 24000;
 constexpr size_t kIngestResponseMax = 1024;
