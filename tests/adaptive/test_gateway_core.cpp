@@ -526,6 +526,39 @@ static void damagedStateTests() {
   CHECK(third.failedReads == 3 && third.retired == Retired::None);
 }
 
+static void firstIdentityTests() {
+  using website::quarantineReason;
+  constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
+  static Outbox box;
+  for (unsigned cut = 0; cut < 4; ++cut) {
+    PowerFile p;
+    CHECK(box.begin(p, 16) == nullptr);
+    // Two records before the first status, one of another node, one of an older
+    // credential, and one that an operator attached to another card.
+    CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(2)))) == Admit::STORED);
+    CHECK(box.admit(stored(3, bytes(gasNumber(1)))) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(3)), generation ^ 0x100)) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(4)))) == Admit::STORED);
+    SlotState s;
+    s.attachment = 0x99;
+    CHECK(box.updateState(5, s));
+    StoredRecord r;
+    CHECK(box.read(1, r) && box.readState(1, s) && quarantineReason(r, s, generation, tag));
+    p.left = cut;
+    CHECK(box.attachUntagged(2, generation, tag) == (cut >= 2));
+    p.left = UINT32_MAX;
+    CHECK(box.begin(p, 16) == nullptr && box.attachUntagged(2, generation, tag));  // repeated after the restart
+    for (uint32_t seq = 1; seq <= 5; ++seq) {
+      CHECK(box.read(seq, r) && box.readState(seq, s));
+      CHECK(s.attachment == (seq <= 2 ? tag : seq == 5 ? 0x99u : 0u) && !r.identityTag);
+      CHECK((quarantineReason(r, s, generation, tag) == nullptr) == (seq <= 2));
+    }
+    // Another card is bound: the records stay quarantined as before.
+    CHECK(box.read(1, r) && box.readState(1, s) && quarantineReason(r, s, generation, tag + 1));
+  }
+}
+
 // Power loss at every write between the radio ACK and the website receipt. A
 // record reported as stored is still there, or its delivery was recorded.
 static void powerLossTests() {
@@ -1557,6 +1590,7 @@ int main() {
   stuckNodeTests();
   outboxStartTests();
   damagedStateTests();
+  firstIdentityTests();
   powerLossTests();
   sinkTests();
   provisioningTests();

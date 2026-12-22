@@ -399,6 +399,25 @@ class Outbox {
     badStateReads_ = 0;
     return updateState(sequence, {});
   }
+  // Gives the first known identity of a node to its records that were stored
+  // before the node had reported one. Same credential generation only; records
+  // that the operator already attached stay as they are.
+  bool attachUntagged(uint16_t client, uint32_t generation, uint32_t tag) {
+    if (!online_ || !tag) return online_;
+    for (size_t i = 0; i < slots_; ++i) {
+      if (!unsentAt(i) || entries_[i].tag || uint16_t(entries_[i].key >> 48) != client) continue;
+      const uint32_t sequence = sequenceAt(i);
+      StoredRecord r;
+      SlotState state;
+      const SlotRead slot = inspect(sequence, r);
+      if (slot == SlotRead::IoError || inspectState(sequence, state) == SlotRead::IoError) return false;
+      if (slot != SlotRead::Valid || r.generation != generation || r.identityTag || state.attachment ||
+          state.retired != Retired::None) continue;
+      state.attachment = tag;
+      if (!updateState(sequence, state)) return false;
+    }
+    return true;
+  }
 
   bool updateState(uint32_t sequence, const SlotState &state) {
     if (!online_ || sequence <= consumed_ || sequence > last_ || !writeRow(sequence, state)) return false;

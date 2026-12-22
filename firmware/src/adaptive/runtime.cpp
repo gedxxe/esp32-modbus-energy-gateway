@@ -815,7 +815,7 @@ void storageTask(void *) {
           const uint64_t t0 = nowUs();
           Completion c;
           c.key = job.write.key;
-          c.result = website::tagAdmission(job.write.record, job.write.reportsIdentity) ?
+          c.result = website::tagAdmission(outbox, job.write.record, job.write.reportsIdentity) ?
               outbox.admit(job.write.record) : Admit::IO_ERROR;
           if (c.result == Admit::NOT_ADMITTED) website::noteQuota(job.write.record.client);
           const uint32_t took = uint32_t(nowUs() - t0);

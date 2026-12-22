@@ -1830,9 +1830,33 @@ void publishVerifiedIdentity(uint16_t node, const IdentityState &state) {
   entry.seen.store(true);
 }
 
-bool saveIdentity(uint16_t node, uint32_t generation, uint32_t fingerprint) {
+bool loadIdentity(uint16_t node) {
   auto &saved = identities[node];
-  if (saved.loaded && saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  if (saved.loaded) return true;
+  if (!nvsReady) return false;
+  char key[10];
+  keyFor(key, 'f', node);
+  nvs_handle_t nvs;
+  if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &nvs) != ESP_OK) return false;
+  uint8_t value[8];
+  size_t size = sizeof(value);
+  const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
+  nvs_close(nvs);
+  if (result == ESP_OK && size == sizeof(value)) saved = {get32(value), get32(value + 4), true};
+  else if (result == ESP_ERR_NVS_NOT_FOUND) saved = {0, 0, true};
+  else return false;
+  publishVerifiedIdentity(node, saved);
+  return true;
+}
+
+bool saveIdentity(Outbox &outbox, uint16_t node, uint32_t generation, uint32_t fingerprint) {
+  if (!loadIdentity(node)) return false;
+  auto &saved = identities[node];
+  if (saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  // First identity of this node under this credential: its earlier records
+  // carry no tag. Attach before saving, so that a power loss repeats the step.
+  const bool known = saved.generation == generation && saved.fingerprint;
+  if (!known && outbox.online() && !outbox.attachUntagged(node, generation, fingerprint)) return false;
   char key[10];
   keyFor(key, 'f', node);
   if (!rememberFingerprint(saved, generation, fingerprint, [&](const void *value, size_t size) {
@@ -1845,33 +1869,19 @@ bool saveIdentity(uint16_t node, uint32_t generation, uint32_t fingerprint) {
   return true;
 }
 
-bool tagAdmission(StoredRecord &record, bool reportsIdentity) {
+bool tagAdmission(Outbox &outbox, StoredRecord &record, bool reportsIdentity) {
   if (!nodeId(record.client)) return true;
   const uint16_t node = record.client;
   const auto &latest = reports[node];
   if (latest.seen.load() && latest.generation.load() == record.generation) {
     const uint32_t current = latest.fingerprint.load();
-    if (!saveIdentity(node, record.generation, current)) return false;
+    if (!saveIdentity(outbox, node, record.generation, current)) return false;
     if (!reportsIdentity) record.identityTag = current;
     return true;
   }
-  if (reportsIdentity) return saveIdentity(node, record.generation, record.identityTag);
-  auto &saved = identities[node];
-  if (!saved.loaded) {
-    if (!nvsReady) return false;
-    char key[10];
-    keyFor(key, 'f', node);
-    nvs_handle_t nvs;
-    if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    uint8_t value[8];
-    size_t size = sizeof(value);
-    const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
-    nvs_close(nvs);
-    if (result == ESP_OK && size == sizeof(value)) saved = {get32(value), get32(value + 4), true};
-    else if (result == ESP_ERR_NVS_NOT_FOUND) saved = {0, 0, true};
-    else return false;
-    publishVerifiedIdentity(node, saved);
-  }
+  if (reportsIdentity) return saveIdentity(outbox, node, record.generation, record.identityTag);
+  if (!loadIdentity(node)) return false;
+  const auto &saved = identities[node];
   record.identityTag = saved.generation == record.generation ? saved.fingerprint : 0;
   return true;
 }
@@ -2132,7 +2142,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     const uint32_t tag = reports[node].fingerprint.load();
     auto &saved = identities[node];
     if (saved.loaded && saved.generation == reportedGeneration && saved.fingerprint == tag) continue;
-    if (!saveIdentity(node, reportedGeneration, tag)) {
+    if (!saveIdentity(outbox, node, reportedGeneration, tag)) {
       Lock lock;
       strlcpy(published.error, "fingerprint_write_or_readback_failed", sizeof(published.error));
     }

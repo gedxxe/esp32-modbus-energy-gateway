@@ -102,7 +102,7 @@ bool requestQuarantine(QuarantineAction action, uint16_t node = 0, const char *d
 using MakeFile = const char *(*)(uint16_t node, uint32_t generation, PairingReply &reply);
 void storageInit();
 void storageTick(Outbox &outbox, MakeFile makeFile);
-bool tagAdmission(StoredRecord &record, bool reportsIdentity);
+bool tagAdmission(Outbox &outbox, StoredRecord &record, bool reportsIdentity);
 void noteQuota(uint16_t node);
 const char *archiveQuarantineReason(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag);
 bool saveIntent(uint16_t node, uint32_t generation, const char *device);
