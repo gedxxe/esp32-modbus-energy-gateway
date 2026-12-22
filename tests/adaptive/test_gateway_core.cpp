@@ -964,12 +964,13 @@ struct ForwardingRun {
     using namespace website;
     for (uint64_t now = from; now < until; ++now) {
       if (!retry.ready(now)) continue;
-      StoredRecord window[kWindow];
-      uint8_t count = 0, order[kWindow];
-      for (const auto &r : waiting) if (holds.ready(r, now)) offerToWindow(window, count, r);
-      if (!count) continue;
-      holds.order(window, count, order);
-      const StoredRecord r = window[order[0]];
+      ForwardingWindow window;
+      window.begin(holds.refusedSequence());
+      uint8_t order[kWindow];
+      for (const auto &r : waiting) if (holds.ready(r, now)) window.offer(r);
+      if (!window.count) continue;
+      holds.order(window.rows, window.count, order);
+      const StoredRecord r = window.rows[order[0]];
       ++requests;
       const std::pair<int, const char *> answer = server(r);
       const Delivery action = delivery(answer.first, answer.second, answer.first == 201 ? "event" : "", "event");
@@ -1047,6 +1048,31 @@ static void retryScopeTests() {
     // The server is repaired: the held record leaves as well.
     run.run(600, 1600, [](const StoredRecord &) { return std::make_pair(201, ""); });
     CHECK(run.waiting.empty());
+  }
+}
+
+// A day with refused records at the front, one attempt every 3 s at most.
+// Node 3 gets one good record per hour; node 2 has 20 good ones behind the bad.
+static void refusedFrontTests() {
+  using namespace website;
+  for (const auto &answer : {std::make_pair(425, "IOT_EVENT_TOO_EARLY"), std::make_pair(422, ""),
+                             std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(500, "")}) {
+    for (uint32_t bad : {3, 6, 8, 12, 20, 33, 100}) {
+      ForwardingRun run;
+      for (uint32_t i = 1; i <= bad + 20; ++i) run.add(i, 2);
+      uint64_t added = 0, longest = 0;
+      for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+        const uint32_t next = bad + 21 + uint32_t(now / 3600);
+        if (now && now % 3600 == 0) { run.add(next - 1, 3); added = now; }
+        run.run(now, now + 1, [&](const StoredRecord &r) { return r.sequence <= bad ? answer : std::make_pair(201, ""); });
+        bool open = false;
+        for (const auto &r : run.waiting) open |= r.client == 3;
+        if (open) longest = std::max(longest, now - added);
+      }
+      CHECK(run.accepted.size() == 43 && longest <= 300 && run.requests <= 650);
+      // The server accepts other records, so its 400 INVALID_IOT_EVENT is final.
+      CHECK(run.rejected.size() == (answer.first == 400 ? bad : 0) && run.waiting.size() + run.rejected.size() == bad);
+    }
   }
 }
 
@@ -1436,6 +1462,7 @@ int main() {
   websiteDurableTests();
   retryScopeTests();
   refusalStreakTests();
+  refusedFrontTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();

@@ -2232,14 +2232,13 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   uint32_t release = cursor;
   uint32_t lost = 0, contiguousLost = 0;
   // Only the storage task scans the outbox and publishes these working copies.
-  static StoredRecord found[kWindow];
+  static ForwardingWindow found;
   static QuarantineCount counts[kLastNode + 1];
   static uint32_t tags[kLastNode + 1];
   static bool eligible[kLastNode + 1];
   for (auto &entry : counts) entry = {};
   memset(tags, 0, sizeof(tags));
   memset(eligible, 0, sizeof(eligible));
-  uint8_t count = 0;
   // Records that cannot be sent now, with only finished ones before them.
   uint32_t stuck[kWindow];
   uint8_t stuckCount = 0;
@@ -2250,6 +2249,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   const bool crowded = outbox.unconsumed() >= outbox.capacity() / 2;
   {
     Lock lock;
+    found.begin(holds.refusedSequence());
     awaitingMarker = completion.sequence;
     awaitingNode = completion.node;
     for (uint16_t id = 2; id <= kLastNode; ++id) {
@@ -2323,7 +2323,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
               record.identityTag = recordState.attachment;
               record.generation = generation;
             }
-            offerToWindow(found, count, record);
+            found.offer(record);
           }
         }
       }
@@ -2360,14 +2360,19 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   if (moving) {
     uint8_t moved = 0;
     Admit result = Admit::STORED;
+    const int64_t started = esp_timer_get_time();
     for (; moved < stuckCount; ++moved) {
       result = outbox.relocate(stuck[moved]);
       if (result != Admit::STORED) break;
       Lock lock;
       holds.moved(stuck[moved], outbox.lastSequence());
     }
-    Serial.printf("[Outbox] %u unsent record(s) from %lu moved to the end: %s\n", unsigned(moved),
-                  (unsigned long)stuck[0], admitName(result));
+    // A ring that is completely full cannot move anything; say so once.
+    static Admit reported = Admit::STORED;
+    if (moved || result != reported)
+      Serial.printf("[Outbox] %u unsent record(s) from %lu moved to the end in %lu ms: %s\n", unsigned(moved),
+                    (unsigned long)stuck[0], (unsigned long)((esp_timer_get_time() - started) / 1000), admitName(result));
+    reported = result;
     Lock lock;
     quarantineBusy = false;
     windowDirty = moved > 0;
@@ -2385,8 +2390,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   memcpy(quarantine, counts, sizeof(counts));
   published.quarantinedRecords = 0;
   for (const auto &q : counts) published.quarantinedRecords += q.count;
-  for (uint8_t i = 0; i < count; ++i) window[i] = found[i];
-  windowCount = count;
+  for (uint8_t i = 0; i < found.count; ++i) window[i] = found.rows[i];
+  windowCount = found.count;
 }
 }  // namespace gw::adaptive::website
 #endif

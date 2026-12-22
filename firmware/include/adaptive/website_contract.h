@@ -127,24 +127,27 @@ class ForwardingHolds {
     h.client = client;
     if (h.strikes < UINT8_MAX) ++h.strikes;
   }
+  // Position of a record when the round starts behind `start`.
+  static uint32_t turnOf(uint32_t sequence, uint32_t start) { return sequence - start - 1; }
   // The server accepted `accepted`, so it works: records it keeps failing on
   // are the problem and wait.
   void accepted(uint32_t accepted, uint64_t now) {
     for (auto &h : records_)
       if (h.sequence && h.sequence != accepted && h.strikes >= kStrikes) deferRecord(h.sequence, h.client, now);
   }
-  // Order in which to try the window: nodes without a refused record or
-  // repeated server errors first, then the others, the failing records last.
+  // An answer that was not an acceptance. The next attempt starts behind this
+  // record and prefers other nodes, so every waiting record gets its turn.
+  void refused(const StoredRecord &r) { refusedSequence_ = r.sequence; refusedClient_ = r.client; }
+  uint32_t refusedSequence() const { return refusedSequence_; }
+  // Order in which to try the window.
   void order(const StoredRecord *records, uint8_t count, uint8_t (&out)[kWindow]) const {
-    uint8_t rank[kWindow]{};
+    const auto before = [&](const StoredRecord &a, const StoredRecord &b) {
+      const bool lastA = a.client == refusedClient_, lastB = b.client == refusedClient_;
+      return lastA != lastB ? lastB : turnOf(a.sequence, refusedSequence_) < turnOf(b.sequence, refusedSequence_);
+    };
     for (uint8_t i = 0; i < count; ++i) {
-      for (const auto &h : records_) {
-        if (!h.sequence || h.client != records[i].client || (h.strikes < kStrikes && !h.refusals)) continue;
-        if (!rank[i]) rank[i] = 1;
-        if (h.sequence == records[i].sequence && h.strikes >= kStrikes) rank[i] = 2;
-      }
       uint8_t at = i;
-      for (; at && rank[out[at - 1]] > rank[i]; --at) out[at] = out[at - 1];
+      for (; at && before(records[i], records[out[at - 1]]); --at) out[at] = out[at - 1];
       out[at] = i;
     }
   }
@@ -179,23 +182,30 @@ class ForwardingHolds {
   }
   bool nodes_[kLastNode + 1]{};
   Hold records_[kRecordHolds]{};
+  uint32_t refusedSequence_ = 0;
+  uint16_t refusedClient_ = 0;
 };
 
-// The window shows the oldest records that can be sent, but no node may fill it
+// The next records to send, in the order of the round. No node fills the window
 // while a record of another node is waiting further back.
-inline void offerToWindow(StoredRecord (&window)[kWindow], uint8_t &count, const StoredRecord &record) {
-  if (count < kWindow) { window[count++] = record; return; }
-  uint8_t last = kWindow, most = 1;
-  for (uint8_t i = 0; i < kWindow; ++i) {
-    if (window[i].client == record.client) return;
-    uint8_t same = 0;
-    for (uint8_t j = 0; j <= i; ++j) same += window[j].client == window[i].client;
-    if (same > most) { most = same; last = i; }
+struct ForwardingWindow {
+  StoredRecord rows[kWindow + 1];  // one more while a record is inserted
+  uint8_t count = 0;
+  uint32_t start = 0;  // the round begins behind this record
+
+  void begin(uint32_t behind) { count = 0; start = behind; }
+  void offer(const StoredRecord &record) {
+    uint8_t at = count;
+    for (; at && ForwardingHolds::turnOf(record.sequence, start) <
+                     ForwardingHolds::turnOf(rows[at - 1].sequence, start); --at) rows[at] = rows[at - 1];
+    rows[at] = record;
+    if (++count <= kWindow) return;
+    uint8_t out = kWindow;  // the last record of a node that has several, else the last one
+    for (uint8_t i = count; i-- && out == kWindow;)
+      for (uint8_t j = 0; j < i; ++j) if (rows[j].client == rows[i].client) out = i;
+    for (--count; out < count; ++out) rows[out] = rows[out + 1];
   }
-  if (last == kWindow) return;
-  for (size_t i = last; i + 1 < kWindow; ++i) window[i] = window[i + 1];
-  window[kWindow - 1] = record;
-}
+};
 
 // A server or proxy that refuses everything must not empty the outbox. After
 // five different records in a row were refused and none was accepted, records
@@ -227,6 +237,7 @@ struct Verdict {
 inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const StoredRecord &record, Delivery action, int status,
                      uint32_t retryAfter, uint64_t now) {
   const uint32_t minimum = retryAfter == UINT32_MAX ? 0 : retryAfter;
+  if (action != Delivery::Consume) holds.refused(record);
   switch (action) {
     case Delivery::Consume:
       holds.accepted(record.sequence, now);
@@ -236,11 +247,11 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
       if (streak.refused(record.sequence)) return {Retired::Rejected, false, 0};
       holds.deferRecord(record.sequence, record.client, now, minimum);
       return {Retired::None, true, minimum};
-    case Delivery::HoldRecord: holds.holdRecord(record.sequence, now, retryAfter); return {};
     case Delivery::HoldNode: holds.holdNode(record.client); return {};
+    case Delivery::HoldRecord:  // a Client clock that is ahead can affect all its records
     case Delivery::Retry: break;
   }
-  if (retryScope(status) == RetryScope::Record) {
+  if (action == Delivery::HoldRecord || retryScope(status) == RetryScope::Record) {
     holds.deferRecord(record.sequence, record.client, now, minimum);
     return {Retired::None, !streak.refused(record.sequence), minimum};
   }
