@@ -39,20 +39,20 @@ When the dashboard is not reachable (for example a laptop whose security policy 
 
 ## Forwarding rules (audit fix, 2026-12-16)
 
-The forwarder uses a window of eight records. A node does not fill it while a record of another node is waiting. After an answer that is not an acceptance, the next attempt starts behind that record and prefers another node. The forwarder skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
+The forwarder uses a window of eight records. A node does not fill it while a record of another node is waiting. After an answer that is not an acceptance, the next attempt starts behind that record, and its node comes after the other nodes until one of its records is accepted. Several refusing nodes therefore do not delay the others. Good records of a refusing node can wait for days behind many refused ones. The forwarder skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
 
 | Ingest response | Gateway action |
 | --- | --- |
 | 200 or 201 with the submitted event ID | Mark accepted. |
-| 400 `INVALID_IOT_EVENT` or 409 `EVENT_CONFLICT` | Mark rejected and record the event ID and reason. After five different records in a row without an acceptance, keep the record and hold it instead. |
+| 400 `INVALID_IOT_EVENT` or 409 `EVENT_CONFLICT` | Mark rejected and record the event ID and reason. After five records of the node in a row, or five different records of any node, without an acceptance, keep the record and hold it instead. |
 | 425 `IOT_EVENT_TOO_EARLY` | Hold the individual record for at least `Retry-After` seconds. The delay starts at 60 seconds and doubles up to 900. |
 | 403, 404, or 503 `IOT_GAS_NOT_READY` | Hold the node until a successful sync re-evaluates it. |
 | Any other 4xx except 401, 408 and 429 | Hold the individual record with the same growing delay. Never release it. |
 | 401, 408, 429, 5xx, other responses, invalid receipts and transport failures | Retry across the Gateway with backoff and honor `Retry-After`. |
 
-A 5xx can come from one record. A record with three server errors is held as soon as the website accepts another one. When five different records in a row were refused, further refusals also use the shared backoff. The count of five is kept in RAM.
+A 5xx can come from one record. A record with three server errors is held as soon as the website accepts another one. When five different records in a row were refused, further refusals also use the shared backoff. An accepted record resets the shared count and the count of its own node only. The counts are kept in RAM.
 
-Durable records enter the ring with the last known Client fingerprint. The storage owner verifies the NVS copy of each reported fingerprint and retries storage errors. Version 1 slots read with tag zero. A zero tag, a tag that differs from the current binding, or an unconfirmed previous network generation puts the record in quarantine. When a node reports its first fingerprint under a credential, its unsent records with tag zero from the same credential get that fingerprint as their attachment. An unbound record with a known tag can wait for its binding. A corrected fingerprint is evaluated when the Gateway processes the report or completes a sync, including an unchanged binding snapshot. Attach and discard run on the storage owner and appear in the engineering log.
+Durable records enter the ring with the last known Client fingerprint. The storage owner verifies the NVS copy of each reported fingerprint and retries storage errors. Version 1 slots read with tag zero. A zero tag, a tag that differs from the current binding, or an unconfirmed previous network generation puts the record in quarantine. When a node reports its first fingerprint under a credential, its unsent records with tag zero from the same credential get that fingerprint as their attachment. The engineering log names the node and the number of records. An unbound record with a known tag can wait for its binding. A corrected fingerprint is evaluated when the Gateway processes the report or completes a sync, including an unchanged binding snapshot. Attach and discard run on the storage owner and appear in the engineering log.
 
 The radio acknowledges a durable sample only after verified outbox readback. The Gateway's local quota is half the ring per node and counts only records that still have to be sent. When seven eighths of the ring are unsent, a node with more than 32 unsent records is refused earlier, so that the others keep their place. At quota, the Gateway reports `quota_not_admitted` and leaves the wire v7 ACK bit clear. The Client sees `MISSING` and retains the record.
 
@@ -114,6 +114,7 @@ These rules replace the 66,304-byte limit and the shared retry above. The limits
 - One exchange needs 50,176 free bytes: 37 KiB for the peak of one HTTPS session and 12 KiB for the other tasks. A sync also needs a largest block of 17,396 bytes for one full TLS record, and an upload one of 12,276 bytes. In addition, 26 KiB must be free in blocks of at least 2,600 bytes, because many small pieces cannot hold a certificate check. All limits are in `website_heap.h`.
 - A refusal for low memory, or memory that runs out while a connection is opened, waits 10 seconds and leaves the network backoff unchanged. An 802.1X login follows the same rule.
 - When a sync or a login is refused only for the largest block for ten minutes, one attempt per minute runs with the block limit of an upload. `/api/status` counts the sync attempts as `syncRescues`.
+- While the station has an address, the Gateway asks the Wi-Fi driver at most every 3 seconds whether it is still connected. If the event of a lost connection never arrived, this starts the usual 40-second timeout and a new login. It does not count against the account.
 - Website exchanges, RADIUS logins, pairing jobs and provisioning take turns. A pairing request waits up to 4 seconds for its turn and then answers 503. A login can keep the turn for up to 40 seconds. A login that the access point or RADIUS server starts by itself cannot be delayed and can overlap with an exchange.
 - The status page and the log are sent in parts through one 1 KiB buffer.
 - A binding row that cannot be read is skipped and counted as `skippedBindings`. Its node keeps the previous binding.
