@@ -401,8 +401,10 @@ class Outbox {
   }
   // Gives the first known identity of a node to its records that were stored
   // before the node had reported one. Same credential generation only; records
-  // that the operator already attached stay as they are.
-  bool attachUntagged(uint16_t client, uint32_t generation, uint32_t tag) {
+  // that the operator already attached stay as they are. `attached` counts the
+  // changed records, also when a storage error ends the step early.
+  bool attachUntagged(uint16_t client, uint32_t generation, uint32_t tag, uint32_t &attached) {
+    attached = 0;
     if (!online_ || !tag) return online_;
     for (size_t i = 0; i < slots_; ++i) {
       if (!unsentAt(i) || entries_[i].tag || uint16_t(entries_[i].key >> 48) != client) continue;
@@ -415,6 +417,7 @@ class Outbox {
           state.retired != Retired::None) continue;
       state.attachment = tag;
       if (!updateState(sequence, state)) return false;
+      ++attached;
     }
     return true;
   }

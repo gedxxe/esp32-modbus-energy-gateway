@@ -1886,7 +1886,18 @@ bool saveIdentity(Outbox &outbox, uint16_t node, uint32_t generation, uint32_t f
   // First identity of this node under this credential: its earlier records
   // carry no tag. Attach before saving, so that a power loss repeats the step.
   const bool known = saved.generation == generation && saved.fingerprint;
-  if (!known && outbox.online() && !outbox.attachUntagged(node, generation, fingerprint)) return false;
+  // It also has to be repeated while the outbox is offline.
+  if (!known) {
+    uint32_t attached = 0;
+    const bool complete = outbox.attachUntagged(node, generation, fingerprint, attached);
+    if (attached) {
+      char message[112];
+      snprintf(message, sizeof(message), "first identity attached: node=%u tag=%08lx records=%lu%s", unsigned(node),
+               (unsigned long)fingerprint, (unsigned long)attached, complete ? "" : ", storage error, repeated");
+      logEvent(message);
+    }
+    if (!complete) return false;
+  }
   char key[10];
   keyFor(key, 'f', node);
   if (!rememberFingerprint(saved, generation, fingerprint, [&](const void *value, size_t size) {
@@ -2174,7 +2185,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (saved.loaded && saved.generation == reportedGeneration && saved.fingerprint == tag) continue;
     if (!saveIdentity(outbox, node, reportedGeneration, tag)) {
       Lock lock;
-      strlcpy(published.error, "fingerprint_write_or_readback_failed", sizeof(published.error));
+      strlcpy(published.error, outbox.online() ? "fingerprint_write_or_readback_failed" : "outbox_offline",
+              sizeof(published.error));
     }
     break;
   }

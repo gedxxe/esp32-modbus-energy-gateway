@@ -564,6 +564,11 @@ static void firstIdentityTests() {
   using website::quarantineReason;
   constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
   static Outbox box;
+  {
+    // Offline: the step fails, so the identity is not saved and it is repeated.
+    uint32_t attached = 99;
+    CHECK(!box.online() && !box.attachUntagged(2, generation, tag, attached) && !attached);
+  }
   for (unsigned cut = 0; cut < 4; ++cut) {
     PowerFile p;
     CHECK(box.begin(p, 16) == nullptr);
@@ -580,9 +585,11 @@ static void firstIdentityTests() {
     StoredRecord r;
     CHECK(box.read(1, r) && box.readState(1, s) && quarantineReason(r, s, generation, tag));
     p.left = cut;
-    CHECK(box.attachUntagged(2, generation, tag) == (cut >= 2));
+    uint32_t attached = 99, repeated = 99;
+    CHECK(box.attachUntagged(2, generation, tag, attached) == (cut >= 2) && attached == std::min(cut, 2u));
     p.left = UINT32_MAX;
-    CHECK(box.begin(p, 16) == nullptr && box.attachUntagged(2, generation, tag));  // repeated after the restart
+    CHECK(box.begin(p, 16) == nullptr && box.attachUntagged(2, generation, tag, repeated));  // after the restart
+    CHECK(attached + repeated == 2);  // each record is reported once
     for (uint32_t seq = 1; seq <= 5; ++seq) {
       CHECK(box.read(seq, r) && box.readState(seq, s));
       CHECK(s.attachment == (seq <= 2 ? tag : seq == 5 ? 0x99u : 0u) && !r.identityTag);
