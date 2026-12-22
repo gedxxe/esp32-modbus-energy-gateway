@@ -12,6 +12,19 @@ The dashboard is an offline local engineering interface for Midea Engineering. W
 
 Run the native C++ regression suite with `python tools/test_native.py`, the dashboard tests in `dashboard/` with `npm ci && npm run build && npm test`, the firmware builds with `python -m platformio run --project-dir firmware -e heltec_v3` (and `-e heltec_v3_adaptive`, `-e heltec_v3_adaptive_rotation`), and the Adaptive native and cross-repository suites with `python3 tools/test_adaptive_gateway.py` and `python3 tools/test_client_gateway_compatibility.py` (POSIX g++ and Mbed TLS 3.6.6). Rebuild the dashboard before compiling firmware because `firmware/include/web/assets.h` is generated from the React source. Firmware compilation and browser simulations are software evidence only. A successful real deployment requires physical SX1262/antenna tests, correlated POLL/TELEMETRY, a real Modbus power meter, brownout/reboot testing and multiple-node tests in the target factory.
 
+## Memory and delivery
+
+These rules come from an upload failure on a Client on 2026-12-22 and the audit of both firmwares that followed. The [memory map](docs/MEMORY.md) shows what each block of the RAM is used for and on which core.
+
+- Ask `HeapAdmission` before a website exchange, an enterprise Wi-Fi login, pairing or a provisioning file. They share one turn. Do not add another large temporary allocation without it.
+- Do not write a heap limit as a bare number. Build it from named parts and state the source of each part: measured on a board, measured on a computer, source code or estimate.
+- A refusal for low memory is not a network failure. It keeps the record and always sets a next attempt.
+- One record or one node must never stop the others. Give up a record only when the website refused exactly this record while it accepts others.
+- The SDK adds the lowest free heap of separate areas. That value is a lower bound, not a worst-case measurement.
+- After a change of static data, stacks or queues, update `docs/memory/budget.json` and `measured.json`. CI compares the memory map with the sources and with the build.
+- Compile the host tests with a current GCC before you push. An older local compiler accepts code that CI rejects.
+- Host tests and CI builds do not prove the behaviour on a board. Test a new image on a bench unit before it replaces a unit in the field.
+
 ## Folder topology
 
 The PlatformIO project root is `firmware/`. Open that folder (not the repository root) in VS Code. Source code is under `firmware/src/`, reusable headers under `firmware/include/`, partitions and `platformio.ini` directly under `firmware/`, and VS Code extension settings in `firmware/.vscode/`. Host audit/build scripts, GitHub Actions, React frontend and shared documentation remain one level above. Do not reintroduce a root `platformio.ini` or point `src_dir` at the whole firmware tree.
