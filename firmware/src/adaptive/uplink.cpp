@@ -227,6 +227,7 @@ void Uplink::finishHeap() {
   Serial.printf("[EAP] heap during sampled_free_min=%u min=%ld sampled_largest_min=%u\n", unsigned(lowestFree_),
                 minimum == kHeapUnmeasured ? -1L : long(minimum), unsigned(smallestBlock_));
   heapActive_ = false;
+  noteHeap(HeapOp::RadiusLogin, heapBefore_, minimum);
 }
 
 bool Uplink::cleanup(uint64_t now) {
@@ -378,6 +379,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
         return false;
       }
       logHeap("learn-before", heap_caps_get_minimum_free_size(kHeapCaps));
+      heapBefore_ = sampleHeap();
       lowestFree_ = heap_caps_get_free_size(kHeapCaps);
       smallestBlock_ = heap_caps_get_largest_free_block(kHeapCaps);
       heap_.start();
@@ -458,6 +460,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     return false;
   }
   logHeap("before", heap_caps_get_minimum_free_size(kHeapCaps));
+  heapBefore_ = sampleHeap();
   lowestFree_ = heap_caps_get_free_size(kHeapCaps);
   smallestBlock_ = heap_caps_get_largest_free_block(kHeapCaps);
   heap_.start();

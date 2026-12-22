@@ -129,6 +129,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   adaptive::lastResult(r);
   const uint64_t now = uint64_t(esp_timer_get_time());
   streamHeaders(req);
+  adaptive::HeapSpan span(adaptive::HeapOp::Status);
   // One section at a time: the document never holds the whole status.
   ChunkWriter out = chunks(req);
   bool first = true;
@@ -299,6 +300,7 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
   static adaptive::RecordPage page;
   if (!adaptive::records(after, page)) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
   streamHeaders(req);
+  adaptive::HeapSpan span(adaptive::HeapOp::Records);
   char head[160];
   snprintf(head, sizeof(head), "{\"online\":%s,\"lastSequence\":%lu,\"consumed\":%lu,\"oldest\":%lu,\"records\":[",
            page.ok ? "true" : "false", (unsigned long)page.lastSequence, (unsigned long)page.consumed,

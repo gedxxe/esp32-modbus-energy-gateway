@@ -12,6 +12,7 @@
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/gateway_provisioning.h"
 #include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
@@ -974,6 +975,21 @@ static void chunkWriterTests() {
   CHECK(!failing.ok() && !failing.flush() && sink.all.size() == 16 && sink.calls == 2);  // nothing after a failure
 }
 
+static void heapTraceTests() {
+  HeapTrace trace;
+  const HeapSample before{60000, 28000, 31732}, after{59000, 27000, 31732};
+  CHECK(trace.note(HeapOp::Upload, before, after, 30000));  // the first result of a class
+  CHECK(!trace.note(HeapOp::Upload, before, after, 29500) && trace.row(HeapOp::Upload).worstMinimum == 30000);
+  CHECK(trace.note(HeapOp::Upload, before, after, 28900) && trace.row(HeapOp::Upload).worstMinimum == 28900);
+  CHECK(trace.note(HeapOp::Upload, before, {59000, 27000, 17396}, 40000));  // a block that stays split
+  CHECK(!trace.note(HeapOp::Upload, before, {59000, 27000, 17396}, 40000));
+  const auto &row = trace.row(HeapOp::Upload);
+  CHECK(row.count == 5 && row.minimum == 40000 && row.worstMinimum == 28900 && row.worstLargest == 17396);
+  CHECK(trace.note(HeapOp::Status, before, after, HeapTrace::kUnmeasured));
+  CHECK(trace.row(HeapOp::Status).minimum == HeapTrace::kUnmeasured && trace.row(HeapOp::Status).worstMinimum == 59000);
+  CHECK(!trace.row(HeapOp::Logs).count && !trace.note(HeapOp::Count, before, after, 1));
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -989,6 +1005,7 @@ int main() {
   heapRefusalTests();
   heapAdmissionTests();
   chunkWriterTests();
+  heapTraceTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

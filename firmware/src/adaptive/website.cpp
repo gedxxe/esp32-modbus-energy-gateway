@@ -2,6 +2,7 @@
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
 #include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
 #include "adaptive/website_endpoint.h"
@@ -524,6 +525,9 @@ bool enqueueSettings(std::unique_ptr<SettingsUpdate> update) {
 }
 
 struct Http {
+  explicit Http(HeapOp op) : op(op), before(sampleHeap()) {}
+  HeapOp op;
+  HeapSample before;
   esp_http_client_handle_t handle = nullptr;
   HeapLowWater lowWater;
   bool attempted = false;
@@ -531,6 +535,7 @@ struct Http {
     if (handle) esp_http_client_cleanup(handle);
     const uint32_t minimum = lowWater.finish();
     if (attempted) {
+      noteHeap(op, before, minimum);
       Lock lock;
       published.tls.exchangeMin = minimum;
     }
@@ -699,10 +704,10 @@ int readHttp(Http &http, int64_t deadline, char *out, size_t capacity) {
   return esp_http_client_read(http.handle, out, capacity);
 }
 
-int post(const Credentials &config, const char *body, size_t length, size_t *responseSize = nullptr,
+int post(const Credentials &config, HeapOp op, const char *body, size_t length, size_t *responseSize = nullptr,
          uint32_t *retryAfter = nullptr) {
   ResponseHeaders headers;
-  Http http;
+  Http http(op);
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int64_t declared = 0;
   const int code = openPost(http, config, kUploadBudget, body, length, deadline, declared, headers);
@@ -840,7 +845,7 @@ enum class SyncResult { Done, Failed, NotStarted };
 
 SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
   ResponseHeaders headers;
-  Http http;
+  Http http(HeapOp::Sync);
   int64_t declared = 0;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   size_t length;
@@ -993,7 +998,7 @@ struct IngestReply {
 IngestReply ingest(const Credentials &config, const char *body, size_t size, const fort::iot::Event &event) {
   IngestReply reply;
   size_t response = 0;
-  reply.status = post(config, body, size, &response, &reply.retryAfter);
+  reply.status = post(config, HeapOp::Upload, body, size, &response, &reply.retryAfter);
   // The request has already been sent. Reuse its storage for JSON parsing.
   GuardedJson allocator(scratch.transfer, sizeof(scratch.transfer));
   JsonDocument doc(&allocator);
@@ -1141,7 +1146,7 @@ bool bind(const Credentials &config, BindingJob &job) {
   if (job.intent.unbind) {
     char body[64];
     const int length = snprintf(body, sizeof(body), "{\"action\":\"unbind\",\"lora_node_id\":%u}", unsigned(job.node));
-    const int code = post(config, body, size_t(length));
+    const int code = post(config, HeapOp::Bind, body, size_t(length));
     if (code == 200) return true;
     if (code != kNotStarted) httpError("unbind", code);
     return false;
@@ -1168,7 +1173,7 @@ bool bind(const Credentials &config, BindingJob &job) {
     setState("online", true, "bind_request_capacity");
     return false;
   }
-  const int code = post(config, body, length);
+  const int code = post(config, HeapOp::Bind, body, length);
   gw::wipe(body, length);
   if (code == 201) return true;
   if (code != kNotStarted) httpError("bind", code);

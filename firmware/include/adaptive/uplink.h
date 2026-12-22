@@ -2,6 +2,7 @@
 #pragma once
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "adaptive/website.h"
 #include <esp_netif.h>
 #include <atomic>
@@ -45,6 +46,7 @@ class Uplink {
   Phase phase_ = Phase::Fallback;
   uint64_t deadline_ = 0, pskAt_ = 0, cleanupAt_ = 0;
   uint32_t pskDelay_ = 0;
+  HeapSample heapBefore_;
   size_t lowestFree_ = 0, smallestBlock_ = 0;
   bool replace_ = false, configured_ = false, profileMemoryError_ = false;
   bool pskChanged_ = false, heapActive_ = false, learnRequested_ = false;

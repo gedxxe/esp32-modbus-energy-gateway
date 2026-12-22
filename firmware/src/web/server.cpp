@@ -16,6 +16,7 @@
 #include <esp_timer.h>
 #include <lwip/sockets.h>
 #include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "adaptive/website.h"
@@ -463,6 +464,7 @@ esp_err_t logs(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 #if defined(GATEWAY_STACK_ADAPTIVE)
+  adaptive::HeapSpan span(adaptive::HeapOp::Logs);
   ChunkWriter out = chunks(req);
   char line[kLogLine];
   for (uint32_t position = 0; out.ok() && nextLogLine(position, line);) {
@@ -698,7 +700,7 @@ void serviceWeb() {
       if (!strcmp(line, "help"))
         Serial.println("OUTPUT: Serial Monitor INPUT + Enter: status | help"
 #if defined(GATEWAY_STACK_ADAPTIVE)
-                       " | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
+                       " | heap | website-credentials {json} | website-wifi {json} | website-sync | website-bind <node> <device_id>"
                        " | website-quarantine | website-attach <node> <device_id> | website-discard <node>"
                        " | wifi-enterprise | wifi-enterprise-status | wifi-enterprise-clear | wifi-enterprise-learn [ssid] | wifi-time <unix-seconds>"
                        " | website-ca | website-ca-clear"
@@ -718,6 +720,7 @@ void serviceWeb() {
 #endif
       }
 #if defined(GATEWAY_STACK_ADAPTIVE)
+      else if (!strcmp(line, "heap")) adaptive::printHeapTrace();
       else if (!adaptive::website::uplinkSerialCommand(line, byte) && !strncmp(line, "website-", 8))
         adaptiveSerialWebsite(line);
 #endif

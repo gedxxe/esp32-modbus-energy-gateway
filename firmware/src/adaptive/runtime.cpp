@@ -27,6 +27,7 @@
 #include <new>
 #include <optional>
 #include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/website.h"
 #include "app/runtime.h"
@@ -76,6 +77,41 @@ namespace adaptive {
 HeapAdmission &heapAdmission() {
   static HeapAdmission admission;
   return admission;
+}
+namespace {
+HeapTrace heapTrace;
+void printHeapRow(HeapOp op, const HeapTrace::Row &row) {
+  // -1: not measured. A minimum is measured for exchanges and logins.
+  const auto measured = [](uint32_t bytes) { return bytes == HeapTrace::kUnmeasured ? -1L : long(bytes); };
+  Serial.printf("[Heap] %s n=%lu before free=%lu main=%lu largest=%lu after free=%lu main=%lu largest=%lu "
+                "min=%ld worst_min=%ld worst_largest=%ld\n",
+                heapOpName(op), (unsigned long)row.count, (unsigned long)row.before.free,
+                (unsigned long)row.before.main, (unsigned long)row.before.largest, (unsigned long)row.after.free,
+                (unsigned long)row.after.main, (unsigned long)row.after.largest, measured(row.minimum),
+                measured(row.worstMinimum), measured(row.worstLargest));
+}
+}  // namespace
+HeapSample sampleHeap() {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  HeapSample s;
+  s.free = heap_caps_get_free_size(caps);
+  s.main = heap_caps_get_free_size(MALLOC_CAP_RETENTION);  // Only the main RAM area has this capability.
+  s.largest = heap_caps_get_largest_free_block(caps);
+  return s;
+}
+void noteHeap(HeapOp op, const HeapSample &before, uint32_t minimum) {
+  if (heapTrace.note(op, before, sampleHeap(), minimum)) printHeapRow(op, heapTrace.row(op));
+}
+HeapSpan::HeapSpan(HeapOp op) : op_(op), before_(sampleHeap()) {}
+HeapSpan::~HeapSpan() { noteHeap(op_, before_, HeapTrace::kUnmeasured); }
+void printHeapTrace() {
+  const HeapSample now = sampleHeap();
+  Serial.printf("[Heap] now free=%lu main=%lu largest=%lu min_since_boot=%lu turn=%s\n", (unsigned long)now.free,
+                (unsigned long)now.main, (unsigned long)now.largest,
+                (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                heapUserName(heapAdmission().owner()));
+  for (size_t i = 0; i < size_t(HeapOp::Count); ++i)
+    if (heapTrace.row(HeapOp(i)).count) printHeapRow(HeapOp(i), heapTrace.row(HeapOp(i)));
 }
 bool waitForTurn(HeapTurn &turn, uint32_t milliseconds) {
   const uint64_t end = mono() + milliseconds;
@@ -791,12 +827,14 @@ void storageTask(void *) {
             break;
           }
           const uint64_t pairingStart = mono();
+          const HeapSample heapBefore = sampleHeap();
           auto *reply = new (std::nothrow) PairingReply;
           if (reply) {
             reply->id = job.id;
             reply->error = pairingJob(*request, *reply);
           }
           heapAdmission().leave(HeapUser::Pairing);
+          noteHeap(HeapOp::Pairing, heapBefore, HeapTrace::kUnmeasured);
           if (!reply) break;
           if (request->action != PairingAction::INVENTORY)
             Serial.printf("[Pairing] action=%u position=%u took=%lu ms result=%s\n", unsigned(request->action),
