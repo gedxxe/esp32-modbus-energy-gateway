@@ -271,7 +271,7 @@ def address_map(m, b):
     f.line([(x - 8, y), (x, y)])
     y += 26
     f.rect(x, y, w, 24, GROUPS["both"][0] if m["rtcSlowStatic"] > 1000 else PAPER, INK, 1.1)
-    f.text(x + w / 2, y + 17, "RTC slow: kept over a restart", 15, anchor="middle")
+    f.text(x + w / 2, y + 17, b["rtcSlow"]["label"], 15, anchor="middle")
     f.text(x - 14, y + 17, f"0x{RTC_SLOW:08X}", 15, anchor="end")
     f.text(x + w + 74, y + 17, f"{sci(m['rtcSlowStatic'])} used", 17)
     f.save()
@@ -486,8 +486,8 @@ TEXT = {
     "en": {"file": "docs/MEMORY.md", "head": ("Block", "Bytes", "Core", "Used for", "Source of the number"),
            "area": ("Area", "Bytes", "Notes"),
            "areas": ("Program code in RAM", "Static data", "Heap area 1, main RAM", "Heap area 2, reused boot ROM area",
-                     "Heap area 3, separate SRAM", "Heap area 4, RTC fast RAM", "Caches"),
-           "notes": ("code that must run while flash is busy", "`.data` and `.bss`", "largest area", "", "", "no DMA",
+                     "Heap area 3, separate SRAM", "Heap area 4, RTC fast RAM", "RTC slow RAM, in use", "Caches"),
+           "notes": ("code that must run while flash is busy", "`.data` and `.bss`", "largest area", "", "", "no DMA", None,
                      "16 KiB instructions, 32 KiB data"),
            "core": {"core0": "0", "core1": "1", "both": "0 and 1", "sdk": "SDK"},
            "evidence": {"elf": "linked firmware", "source": "source code", "field": "field", "bench": "bench board",
@@ -495,8 +495,8 @@ TEXT = {
     "id": {"file": "docs/id/MEMORY.md", "head": ("Blok", "Byte", "Core", "Dipakai untuk", "Asal angka"),
            "area": ("Area", "Byte", "Catatan"),
            "areas": ("Kode program di RAM", "Data statis", "Area heap 1, RAM utama", "Area heap 2, bekas area boot ROM",
-                     "Area heap 3, SRAM terpisah", "Area heap 4, RAM cepat RTC", "Cache"),
-           "notes": ("kode yang harus tetap jalan saat flash sibuk", "`.data` dan `.bss`", "area terbesar", "", "", "tanpa DMA",
+                     "Area heap 3, SRAM terpisah", "Area heap 4, RAM cepat RTC", "RAM lambat RTC, terpakai", "Cache"),
+           "notes": ("kode yang harus tetap jalan saat flash sibuk", "`.data` dan `.bss`", "area terbesar", "", "", "tanpa DMA", None,
                      "16 KiB instruksi, 32 KiB data"),
            "core": {"core0": "0", "core1": "1", "both": "0 dan 1", "sdk": "SDK"},
            "evidence": {"elf": "firmware hasil link", "source": "kode sumber", "field": "lapangan", "bench": "board uji",
@@ -511,8 +511,8 @@ def tables(m, b):
 
     def table(name, t):
         if name == "areas":
-            sizes = (m["code"], m["data"] + m["bss"], *m["heap"], 48 * KIB)
-            head, rows = t["area"], [(a, number(n), note) for a, n, note in zip(t["areas"], sizes, t["notes"])]
+            sizes = (m["code"], m["data"] + m["bss"], *m["heap"], m["rtcSlowStatic"], 48 * KIB)
+            head, rows = t["area"], [(a, number(n), b["rtcSlow"][t["lang"]] if note is None else note) for a, n, note in zip(t["areas"], sizes, t["notes"])]
         else:
             head, rows = t["head"], []
             for i in sorted(b[name], key=lambda i: -size(i)):

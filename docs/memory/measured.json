@@ -2,12 +2,12 @@
  "code": 73984,
  "codeInDram": 57600,
  "data": 26610,
- "bss": 83176,
+ "bss": 79272,
  "dataStart": 1070162176,
  "bssStart": 1070188792,
- "heapStart": 1070271968,
+ "heapStart": 1070268064,
  "heap": [
-  231728,
+  235632,
   26864,
   32768,
   756
@@ -20,21 +20,18 @@
   "_ZN2gw8adaptive12_GLOBAL__N_14viewE": 568,
   "_ZN2gw8adaptive12_GLOBAL__N_15localE": 568,
   "_ZN2gw8adaptive12_GLOBAL__N_16outboxE": 33856,
-  "_ZN2gw8adaptive7website12_GLOBAL__N_17intentsE": 1548,
   "_ZN2gw8adaptive7website12_GLOBAL__N_18forwardsE": 2064,
   "_ZZN2gw10serviceWebEvE5input": 520,
   "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s": 568,
   "_ZZN2gw12_GLOBAL__N_114adaptiveStatusEP9httpd_reqE1s": 568,
-  "_ZZN2gw12_GLOBAL__N_115adaptiveRecordsEP9httpd_reqE4page": 1108,
   "_ZZN2gw12_GLOBAL__N_120adaptiveSerialStatusEvE1s": 568,
-  "_ZZN2gw8adaptive12_GLOBAL__N_111storageTaskEPvE4page": 1108,
   "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556,
-  "_ZZN2gw8adaptive7website12_GLOBAL__N_14taskEPvE7gateway": 568
+  "_ZN2gw8adaptive12_GLOBAL__N_110recordPageE": 1108
  },
  "staticByOwner": {
-  "Application": 65780,
+  "Application": 61884,
   "Wi-Fi": 18552,
-  "Other libraries": 15689,
+  "Other libraries": 15681,
   "Scheduler": 5324,
   "TCP/IP": 4441
  }

@@ -10,9 +10,14 @@
   "overlap": "Fig. 4. Temporary heap users on top of the idle level. A bar that reaches the grey band can exhaust the heap. The left line applies with an enterprise Wi-Fi login state in memory, the right line without. Compare bar E with the right line, because E contains that state. A website exchange, a login started by the Gateway, pairing and provisioning take turns, so two of them never run together.",
   "tls": "Fig. 5. Heap held by the TLS part of one HTTPS session with one POST request. Measured on a computer with the pinned SDK sources, its heap allocator and the board configuration. The horizontal axis counts allocator calls, not time."
  },
+ "rtcSlow": {
+  "label": "RTC slow: card and node tables",
+  "en": "tables of cards and nodes, kept out of the main RAM",
+  "id": "tabel kartu dan node, supaya tidak memakai RAM utama"
+ },
  "idle": {
-  "low": 72200,
-  "high": 82200,
+  "low": 77200,
+  "high": 87200,
   "class": "calculated"
  },
  "fieldPeak": {
@@ -57,18 +62,6 @@
    }
   },
   {
-   "name": "Website changes to store",
-   "symbols": [
-    "_ZN2gw8adaptive7website12_GLOBAL__N_17intentsE"
-   ],
-   "group": "core0",
-   "evidence": "elf",
-   "use": {
-    "en": "Handed from the website task to the storage task",
-    "id": "Diserahkan task website ke task penyimpanan"
-   }
-  },
-  {
    "name": "Binding check copy",
    "symbols": [
     "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified"
@@ -81,16 +74,15 @@
    }
   },
   {
-   "name": "Record pages, two",
+   "name": "Record page",
    "symbols": [
-    "_ZZN2gw8adaptive12_GLOBAL__N_111storageTaskEPvE4page",
-    "_ZZN2gw12_GLOBAL__N_115adaptiveRecordsEP9httpd_reqE4page"
+    "_ZN2gw8adaptive12_GLOBAL__N_110recordPageE"
    ],
    "group": "core0",
    "evidence": "elf",
    "use": {
-    "en": "16 records each for the dashboard",
-    "id": "Masing-masing 16 catatan untuk dashboard"
+    "en": "16 records for the dashboard, written by the storage task",
+    "id": "16 catatan untuk dashboard, ditulis task penyimpanan"
    }
   },
   {
@@ -122,14 +114,13 @@
    "name": "Gateway status, reader copies",
    "symbols": [
     "_ZZN2gw12_GLOBAL__N_114adaptiveStatusEP9httpd_reqE1s",
-    "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s",
-    "_ZZN2gw8adaptive7website12_GLOBAL__N_14taskEPvE7gateway"
+    "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s"
    ],
    "group": "core0",
    "evidence": "elf",
    "use": {
-    "en": "Dashboard, screen and website task",
-    "id": "Dashboard, layar, dan task website"
+    "en": "Dashboard and screen",
+    "id": "Dashboard dan layar"
    }
   },
   {
@@ -387,22 +378,6 @@
    "check": [
     "firmware/src/adaptive/runtime.cpp",
     "completionQ = xQueueCreate(8, sizeof(Completion))"
-   ]
-  },
-  {
-   "name": "Record page",
-   "symbols": [
-    "_ZZN2gw8adaptive12_GLOBAL__N_111storageTaskEPvE4page"
-   ],
-   "group": "core0",
-   "evidence": "elf",
-   "use": {
-    "en": "One page for the dashboard",
-    "id": "Satu halaman untuk dashboard"
-   },
-   "check": [
-    "firmware/src/adaptive/runtime.cpp",
-    "pageQ = xQueueCreate(1, sizeof(RecordPage))"
    ]
   }
  ],

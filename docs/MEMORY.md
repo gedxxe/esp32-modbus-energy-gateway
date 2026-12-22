@@ -23,11 +23,12 @@ Sizes in the figures use scientific notation, 1.23 × 10<sup>4</sup> B = 12 300 
 | Area | Bytes | Notes |
 | --- | ---: | --- |
 | Program code in RAM | 73 984 | code that must run while flash is busy |
-| Static data | 109 786 | `.data` and `.bss` |
-| Heap area 1, main RAM | 231 728 | largest area |
+| Static data | 105 882 | `.data` and `.bss` |
+| Heap area 1, main RAM | 235 632 | largest area |
 | Heap area 2, reused boot ROM area | 26 864 |  |
 | Heap area 3, separate SRAM | 32 768 |  |
 | Heap area 4, RTC fast RAM | 756 | no DMA |
+| RTC slow RAM, in use | 7 272 | tables of cards and nodes, kept out of the main RAM |
 | Caches | 49 152 | 16 KiB instructions, 32 KiB data |
 
 <!-- /memory -->
@@ -50,12 +51,11 @@ These objects exist from start to restart. Static data that is not listed belong
 | --- | ---: | --- | --- | --- |
 | Record index | 33 856 | 0 and 1 | Finds every stored record without reading flash. Core 0 changes it, the radio looks up | linked firmware |
 | Log of the last events | 3 584 | 0 and 1 | Text shown on the dashboard | linked firmware |
-| Record pages, two | 2 216 | 0 | 16 records each for the dashboard | linked firmware |
 | Upload state per node | 2 064 | 0 | Next record, holds and refusals of each node | linked firmware |
-| Gateway status, reader copies | 1 704 | 0 | Dashboard, screen and website task | linked firmware |
 | Binding check copy | 1 556 | 0 | Read back from flash before a new binding is used | linked firmware |
-| Website changes to store | 1 548 | 0 | Handed from the website task to the storage task | linked firmware |
 | Gateway status, writer and shared copy | 1 136 | 0 and 1 | Written by the radio, copied by the other tasks under a lock | linked firmware |
+| Gateway status, reader copies | 1 136 | 0 | Dashboard and screen | linked firmware |
+| Record page | 1 108 | 0 | 16 records for the dashboard, written by the storage task | linked firmware |
 | Console input and status | 1 088 | 1 | Serial console | linked firmware |
 | Page buffer | 1 024 | 0 | Every page and the log leave through it | linked firmware |
 
@@ -100,7 +100,6 @@ The stack audit (`tools/check_stack.py`) runs on every firmware build and fails 
 
 | Block | Bytes | Core | Used for | Source of the number |
 | --- | ---: | --- | --- | --- |
-| Record page | 1 108 | 0 | One page for the dashboard | linked firmware |
 | Storage jobs | 624 | 0 and 1 | Six jobs, core 1 to core 0 | linked firmware |
 | Finished jobs | 128 | 0 and 1 | Eight results, core 0 to core 1 | linked firmware |
 
@@ -142,7 +141,7 @@ A website exchange, an enterprise Wi-Fi login, pairing and a provisioning file e
 
 The status page and the log are sent through a buffer of 1 KB, so their size does not matter.
 
-A login that the RADIUS server starts by itself cannot ask first. Fig. 4 shows the worst case: together with an exchange, a page, an open file and all receive buffers it can need about 12 KB more than there is. By design the exchange or the login then fails and is repeated. This case has not been tested on a board.
+A login that the RADIUS server starts by itself cannot ask first. Fig. 4 shows the worst case: together with an exchange, a page, an open file and all receive buffers it can need about 7 KB more than there is. By design the exchange or the login then fails and is repeated. This case has not been tested on a board.
 
 ### One HTTPS session
 

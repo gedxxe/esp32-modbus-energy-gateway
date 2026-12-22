@@ -23,11 +23,12 @@ Ukuran di gambar memakai notasi ilmiah, 1.23 × 10<sup>4</sup> B = 12 300 byte. 
 | Area | Byte | Catatan |
 | --- | ---: | --- |
 | Kode program di RAM | 73 984 | kode yang harus tetap jalan saat flash sibuk |
-| Data statis | 109 786 | `.data` dan `.bss` |
-| Area heap 1, RAM utama | 231 728 | area terbesar |
+| Data statis | 105 882 | `.data` dan `.bss` |
+| Area heap 1, RAM utama | 235 632 | area terbesar |
 | Area heap 2, bekas area boot ROM | 26 864 |  |
 | Area heap 3, SRAM terpisah | 32 768 |  |
 | Area heap 4, RAM cepat RTC | 756 | tanpa DMA |
+| RAM lambat RTC, terpakai | 7 272 | tabel kartu dan node, supaya tidak memakai RAM utama |
 | Cache | 49 152 | 16 KiB instruksi, 32 KiB data |
 
 <!-- /memory -->
@@ -50,12 +51,11 @@ Objek ini ada sejak boot sampai restart. Data statis yang tidak tercantum adalah
 | --- | ---: | --- | --- | --- |
 | Record index | 33 856 | 0 dan 1 | Mencari setiap catatan tersimpan tanpa membaca flash. Core 0 mengubah, radio mencari | firmware hasil link |
 | Log of the last events | 3 584 | 0 dan 1 | Teks yang tampil di dashboard | firmware hasil link |
-| Record pages, two | 2 216 | 0 | Masing-masing 16 catatan untuk dashboard | firmware hasil link |
 | Upload state per node | 2 064 | 0 | Catatan berikutnya, jeda, dan penolakan tiap node | firmware hasil link |
-| Gateway status, reader copies | 1 704 | 0 | Dashboard, layar, dan task website | firmware hasil link |
 | Binding check copy | 1 556 | 0 | Dibaca ulang dari flash sebelum binding baru dipakai | firmware hasil link |
-| Website changes to store | 1 548 | 0 | Diserahkan task website ke task penyimpanan | firmware hasil link |
 | Gateway status, writer and shared copy | 1 136 | 0 dan 1 | Ditulis radio, disalin task lain dengan lock | firmware hasil link |
+| Gateway status, reader copies | 1 136 | 0 | Dashboard dan layar | firmware hasil link |
+| Record page | 1 108 | 0 | 16 catatan untuk dashboard, ditulis task penyimpanan | firmware hasil link |
 | Console input and status | 1 088 | 1 | Konsol serial | firmware hasil link |
 | Page buffer | 1 024 | 0 | Semua halaman dan log keluar lewat buffer ini | firmware hasil link |
 
@@ -100,7 +100,6 @@ Audit stack (`tools/check_stack.py`) berjalan pada setiap build firmware dan gag
 
 | Blok | Byte | Core | Dipakai untuk | Asal angka |
 | --- | ---: | --- | --- | --- |
-| Record page | 1 108 | 0 | Satu halaman untuk dashboard | firmware hasil link |
 | Storage jobs | 624 | 0 dan 1 | Enam tugas, core 1 ke core 0 | firmware hasil link |
 | Finished jobs | 128 | 0 dan 1 | Delapan hasil, core 0 ke core 1 | firmware hasil link |
 
@@ -142,7 +141,7 @@ Pertukaran data dengan website, login Wi-Fi enterprise, pairing, dan berkas prov
 
 Halaman status dan log dikirim lewat buffer 1 KB, jadi panjangnya tidak berpengaruh.
 
-Login yang dimulai sendiri oleh server RADIUS tidak bisa meminta izin dulu. Fig. 4 menunjukkan kasus terburuknya: bersama satu pertukaran data, satu halaman, satu berkas terbuka, dan semua buffer terima, kebutuhannya bisa sekitar 12 KB lebih besar daripada yang tersedia. Menurut rancangan, pertukaran atau login itu gagal lalu diulang. Kasus ini belum diuji di board.
+Login yang dimulai sendiri oleh server RADIUS tidak bisa meminta izin dulu. Fig. 4 menunjukkan kasus terburuknya: bersama satu pertukaran data, satu halaman, satu berkas terbuka, dan semua buffer terima, kebutuhannya bisa sekitar 7 KB lebih besar daripada yang tersedia. Menurut rancangan, pertukaran atau login itu gagal lalu diulang. Kasus ini belum diuji di board.
 
 ### Satu sesi HTTPS
 
