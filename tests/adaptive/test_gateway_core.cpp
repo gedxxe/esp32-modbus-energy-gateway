@@ -897,7 +897,9 @@ static void websiteDurableTests() {
 // the verdict and the shared backoff.
 struct ForwardingRun {
   website::ForwardingHolds holds;
+  website::RefusalStreak streak;
   website::Backoff retry;
+  unsigned requests = 0;
   std::vector<StoredRecord> waiting;
   std::vector<uint32_t> accepted, rejected;
   template <typename Server>
@@ -911,9 +913,10 @@ struct ForwardingRun {
       if (!count) continue;
       holds.order(window, count, order);
       const StoredRecord r = window[order[0]];
+      ++requests;
       const std::pair<int, const char *> answer = server(r);
       const Delivery action = delivery(answer.first, answer.second, answer.first == 201 ? "event" : "", "event");
-      const Verdict v = judge(holds, r, action, answer.first, UINT32_MAX, now);
+      const Verdict v = judge(holds, streak, r, action, answer.first, UINT32_MAX, now);
       if (v.retire != Retired::None) {
         (v.retire == Retired::Accepted ? accepted : rejected).push_back(r.sequence);
         for (size_t i = 0; i < waiting.size(); ++i)
@@ -950,7 +953,8 @@ static void retryScopeTests() {
       {422, "", "", Retired::None, false, false, 60}, {425, "", "", Retired::None, false, false, 60}}) {
     ForwardingHolds holds;
     StoredRecord r; r.sequence = 5; r.client = 2;
-    const Verdict v = judge(holds, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, 1000);
+    RefusalStreak streak;
+    const Verdict v = judge(holds, streak, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, 1000);
     CHECK(v.retire == c.retire && v.wait == c.wait && holds.nodeHeld(2) == c.nodeHeld);
     CHECK(holds.until(5) == (c.held ? 1000 + c.held : 0));
   }
@@ -958,13 +962,14 @@ static void retryScopeTests() {
     // Retry-After is honoured for the path and for the record.
     ForwardingHolds holds;
     StoredRecord r; r.sequence = 5; r.client = 2;
-    CHECK(judge(holds, r, Delivery::Retry, 429, 120, 0).minimum == 120);
-    judge(holds, r, Delivery::Retry, 422, 300, 1000);
+    RefusalStreak streak;
+    CHECK(judge(holds, streak, r, Delivery::Retry, 429, 120, 0).minimum == 120);
+    judge(holds, streak, r, Delivery::Retry, 422, 300, 1000);
     CHECK(holds.until(5) == 1300);
     // The delay doubles up to its limit and the record is never given up.
     ForwardingHolds growing;
     for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {
-      CHECK(judge(growing, r, Delivery::Retry, 422, UINT32_MAX, 1000).retire == Retired::None);
+      CHECK(judge(growing, streak, r, Delivery::Retry, 422, UINT32_MAX, 1000).retire == Retired::None);
       CHECK(growing.until(5) == 1000 + expected);
     }
   }
@@ -986,6 +991,30 @@ static void retryScopeTests() {
     run.run(600, 1600, [](const StoredRecord &) { return std::make_pair(201, ""); });
     CHECK(run.waiting.empty());
   }
+}
+
+static void refusalStreakTests() {
+  using namespace website;
+  // A server that answers 400 INVALID_IOT_EVENT, or an unknown 4xx, to everything.
+  for (const auto &answer : {std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(409, "EVENT_CONFLICT"),
+                             std::make_pair(422, "")}) {
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 100; ++i) run.add(i, uint16_t(2 + i % 4));
+    run.run(0, 24 * 3600, [&](const StoredRecord &) { return answer; });
+    CHECK(run.waiting.size() >= 95 && run.accepted.empty());
+    CHECK(run.requests < 320);  // the shared backoff limits the load of a day
+    // The server works again and takes all that is left.
+    const size_t left = run.waiting.size();
+    run.run(24 * 3600, 26 * 3600, [](const StoredRecord &) { return std::make_pair(201, ""); });
+    CHECK(run.waiting.empty() && run.accepted.size() == left);
+  }
+  // Single invalid records between valid ones are still released as rejected.
+  ForwardingRun run;
+  for (uint32_t i = 1; i <= 100; ++i) run.add(i, 2);
+  run.run(0, 600, [](const StoredRecord &r) {
+    return r.sequence % 10 == 0 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  });
+  CHECK(run.rejected.size() == 10 && run.accepted.size() == 90 && run.waiting.empty());
 }
 
 static void websiteSyncTests() {
@@ -1321,6 +1350,7 @@ int main() {
   websiteTests();
   websiteDurableTests();
   retryScopeTests();
+  refusalStreakTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();

@@ -112,33 +112,37 @@ class ForwardingHolds {
   }
   // The record was refused for a reason the contract does not name. It is kept
   // and tried again after a delay that doubles with every refusal.
-  void deferRecord(uint32_t seq, uint64_t now, uint32_t minimum = 0) {
+  void deferRecord(uint32_t seq, uint16_t client, uint64_t now, uint32_t minimum = 0) {
     if (!seq) return;
     Hold &h = entry(seq);
+    h.client = client;
     const uint32_t delay = h.refusals >= 4 ? kLongestHold : kFirstHold << h.refusals;
     if (h.refusals < 4) ++h.refusals;
     h.strikes = 0;
     setDeadline(h, now + (delay < minimum ? minimum : delay));
   }
-  void strike(uint32_t seq) {
+  void strike(uint32_t seq, uint16_t client) {
     if (!seq) return;
     Hold &h = entry(seq);
+    h.client = client;
     if (h.strikes < UINT8_MAX) ++h.strikes;
   }
   // The server accepted `accepted`, so it works: records it keeps failing on
   // are the problem and wait.
   void accepted(uint32_t accepted, uint64_t now) {
     for (auto &h : records_)
-      if (h.sequence && h.sequence != accepted && h.strikes >= kStrikes) deferRecord(h.sequence, now);
+      if (h.sequence && h.sequence != accepted && h.strikes >= kStrikes) deferRecord(h.sequence, h.client, now);
   }
-  // Order in which to try the window: records without repeated server errors
-  // first, those of a node that has such a record next, the failing ones last.
+  // Order in which to try the window: nodes without a refused record or
+  // repeated server errors first, then the others, the failing records last.
   void order(const StoredRecord *records, uint8_t count, uint8_t (&out)[kWindow]) const {
     uint8_t rank[kWindow]{};
     for (uint8_t i = 0; i < count; ++i) {
-      for (uint8_t j = 0; j < count; ++j)
-        if (records[j].client == records[i].client && struck(records[j].sequence)) rank[i] = 1;
-      if (struck(records[i].sequence)) rank[i] = 2;
+      for (const auto &h : records_) {
+        if (!h.sequence || h.client != records[i].client || (h.strikes < kStrikes && !h.refusals)) continue;
+        if (!rank[i]) rank[i] = 1;
+        if (h.sequence == records[i].sequence && h.strikes >= kStrikes) rank[i] = 2;
+      }
       uint8_t at = i;
       for (; at && rank[out[at - 1]] > rank[i]; --at) out[at] = out[at - 1];
       out[at] = i;
@@ -157,13 +161,9 @@ class ForwardingHolds {
   }
   bool ready(const StoredRecord &r, uint64_t now) const { return !nodeHeld(r.client) && now >= until(r.sequence); }
  private:
-  struct Hold { uint32_t sequence = 0, deadline = 0; uint8_t strikes = 0, refusals = 0; };
+  struct Hold { uint32_t sequence = 0, deadline = 0; uint16_t client = 0; uint8_t strikes = 0, refusals = 0; };
   static void setDeadline(Hold &h, uint64_t deadline) {
     h.deadline = deadline > UINT32_MAX ? UINT32_MAX : uint32_t(deadline);
-  }
-  bool struck(uint32_t seq) const {
-    for (const auto &h : records_) if (seq && h.sequence == seq) return h.strikes >= kStrikes;
-    return false;
   }
   Hold &entry(uint32_t seq) {
     Hold *slot = nullptr;
@@ -197,29 +197,54 @@ inline void offerToWindow(StoredRecord (&window)[kWindow], uint8_t &count, const
   window[kWindow - 1] = record;
 }
 
+// A server or proxy that refuses everything must not empty the outbox. After
+// five different records in a row were refused and none was accepted, records
+// are kept until the server accepts one.
+class RefusalStreak {
+ public:
+  static constexpr uint8_t kLimit = 5;
+  // true: this refusal may still be taken as final for the record.
+  bool refused(uint32_t sequence) {
+    if (count_ == kLimit) return false;
+    for (uint8_t i = 0; i < count_; ++i) if (seen_[i] == sequence) return true;
+    seen_[count_++] = sequence;
+    return true;
+  }
+  void accepted() { count_ = 0; }
+  bool open() const { return count_ == kLimit; }
+
+ private:
+  uint32_t seen_[kLimit]{};
+  uint8_t count_ = 0;
+};
+
 // Applies one answer to the holds and says what happens to the record.
 struct Verdict {
   Retired retire = Retired::None;
   bool wait = false;        // back off before the next upload of any record
   uint32_t minimum = 0;     // at least this long
 };
-inline Verdict judge(ForwardingHolds &holds, const StoredRecord &record, Delivery action, int status,
+inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const StoredRecord &record, Delivery action, int status,
                      uint32_t retryAfter, uint64_t now) {
   const uint32_t minimum = retryAfter == UINT32_MAX ? 0 : retryAfter;
   switch (action) {
     case Delivery::Consume:
       holds.accepted(record.sequence, now);
+      streak.accepted();
       return {Retired::Accepted, false, 0};
-    case Delivery::Reject: return {Retired::Rejected, false, 0};
+    case Delivery::Reject:
+      if (streak.refused(record.sequence)) return {Retired::Rejected, false, 0};
+      holds.deferRecord(record.sequence, record.client, now, minimum);
+      return {Retired::None, true, minimum};
     case Delivery::HoldRecord: holds.holdRecord(record.sequence, now, retryAfter); return {};
     case Delivery::HoldNode: holds.holdNode(record.client); return {};
     case Delivery::Retry: break;
   }
   if (retryScope(status) == RetryScope::Record) {
-    holds.deferRecord(record.sequence, now, minimum);
-    return {};
+    holds.deferRecord(record.sequence, record.client, now, minimum);
+    return {Retired::None, !streak.refused(record.sequence), minimum};
   }
-  if (status >= 500) holds.strike(record.sequence);
+  if (status >= 500) holds.strike(record.sequence, record.client);
   return {Retired::None, true, minimum};
 }
 

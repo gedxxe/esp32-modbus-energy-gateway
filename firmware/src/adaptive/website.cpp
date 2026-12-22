@@ -263,6 +263,7 @@ struct Completion {
 Completion completion;
 uint32_t inFlight = 0;
 ForwardingHolds holds;
+RefusalStreak refusals;  // Website task only.
 uint32_t quotaRefusals[kLastNode + 1]{};
 struct QuarantineCount { uint32_t count = 0, tag = 0; };
 RTC_DATA_ATTR QuarantineCount quarantine[kLastNode + 1]{};  // RTC slow, see bindings.
@@ -1183,7 +1184,7 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
     {
       Lock lock;
       inFlight = 0;
-      const Verdict verdict = judge(holds, record, reply.action, reply.status, reply.retryAfter, seconds());
+      const Verdict verdict = judge(holds, refusals, record, reply.action, reply.status, reply.retryAfter, seconds());
       if (verdict.retire != Retired::None) {
         completion.sequence = record.sequence;
         completion.node = record.client;
@@ -1196,6 +1197,8 @@ bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Bac
             reply.action == Delivery::HoldNode ? "held_by_website" : "retrying";
         windowDirty = true;
         if (verdict.wait) retry.retry(seconds(), verdict.minimum);
+        if (refusals.open())
+          strlcpy(published.error, "website_refuses_every_record", sizeof(published.error));
       }
     }
     return true;
