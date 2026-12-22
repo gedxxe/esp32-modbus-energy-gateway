@@ -718,6 +718,17 @@ struct ResponseHeaders {
 // Returned instead of an HTTP status when the exchange was not started because
 // memory was short. The server and the path were not contacted.
 constexpr int kNotStarted = -2;
+// The same, but an upload would have been admitted: only the block for a full
+// record is missing.
+constexpr int kBlockTooSmall = -3;
+
+// Failed allocations of the website task. TLS reports them only as a generic
+// error once the session is open.
+TaskHandle_t websiteTask = nullptr;
+std::atomic<uint32_t> failedAllocations{0};
+void IRAM_ATTR onFailedAllocation(size_t, uint32_t, const char *) {
+  if (xTaskGetCurrentTaskHandle() == websiteTask) failedAllocations.fetch_add(1);
+}
 
 int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
@@ -762,7 +773,7 @@ int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget,
   if (!ensureTlsHeap(heap, budget)) {
     noteHeapSkip(heap);
     // Uploads need a smaller block than a sync and may still run.
-    return kUploadBudget.admits(heap) ? kNotStarted : refuse();
+    return kUploadBudget.admits(heap) ? kBlockTooSmall : refuse();
   }
   heap.usable = usableHeap();
   if (!layoutAdmits(heap)) {
@@ -944,9 +955,10 @@ bool makeSync(const GatewayStatus &gateway, size_t &length) {
 
 void syncedLocked(uint32_t requestRevision);
 
-enum class SyncResult { Done, Failed, NotStarted };
+enum class SyncResult { Done, Failed, NotStarted, BlockTooSmall };
 
-SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
+SyncResult sync(const Credentials &config, const GatewayStatus &gateway, const TlsHeapBudget &budget,
+                uint32_t requestRevision, uint32_t &poll) {
   ResponseHeaders headers;
   Http http(HeapOp::Sync);
   int64_t declared = 0;
@@ -956,8 +968,9 @@ SyncResult sync(const Credentials &config, const GatewayStatus &gateway, uint32_
     setState("sync_error", false, "sync_request_capacity");
     return SyncResult::Failed;
   }
-  const int code = openPost(http, config, kSyncBudget, scratch.transfer, length, deadline, declared, headers);
+  const int code = openPost(http, config, budget, scratch.transfer, length, deadline, declared, headers);
   if (code == kNotStarted) return SyncResult::NotStarted;
+  if (code == kBlockTooSmall) return SyncResult::BlockTooSmall;
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
@@ -1289,6 +1302,10 @@ void task(void *) {
   static Uplink uplink;
   if (!uplink.start()) Serial.println("[Website] station initialization failed");
   networkClock.begin();
+  websiteTask = xTaskGetCurrentTaskHandle();
+  if (heap_caps_register_failed_alloc_callback(onFailedAllocation) != ESP_OK)
+    Serial.println("[Website] allocation failures are not counted");
+  SyncRescue rescue;
   uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, ntpSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
@@ -1388,12 +1405,31 @@ void task(void *) {
     }
     if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds()) &&
         seconds() >= syncHeapAt) {
-      switch (sync(remote, gateway, currentRevision, poll)) {
+      const bool lastResort = !kSyncBudget.admits(heap) && rescue.due(seconds());
+      const ExchangePacing pacingBefore = pacing;
+      const uint32_t failuresBefore = failedAllocations.load();
+      if (lastResort) {
+        rescue.started(seconds());
+        Serial.printf("[Website] sync with a small block: internal free=%u largest=%u\n", unsigned(heap.free),
+                      unsigned(heap.largest));
+        Lock lock;
+        ++published.syncRescues;
+      }
+      SyncResult result = sync(remote, gateway, lastResort ? kUploadBudget : kSyncBudget, currentRevision, poll);
+      if (lastResort && result == SyncResult::Failed && failedAllocations.load() != failuresBefore) {
+        // Memory ran out in the attempt: neither the server nor the path failed.
+        pacing = pacingBefore;
+        pacing.refused(seconds());
+        result = SyncResult::NotStarted;
+      }
+      if (result == SyncResult::Done || (result == SyncResult::Failed && !lastResort)) rescue.cleared();
+      switch (result) {
         case SyncResult::Done:
           nextSync = seconds() + poll;
           syncRetry.reset();
           break;
         case SyncResult::Failed: syncRetry.retry(seconds()); break;
+        case SyncResult::BlockTooSmall: rescue.blocked(seconds()); [[fallthrough]];
         case SyncResult::NotStarted:
           syncHeapAt = seconds() + ExchangePacing::kHeapWait;
           setState("heap_wait", running, "website_low_heap");

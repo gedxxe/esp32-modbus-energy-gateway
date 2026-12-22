@@ -33,7 +33,7 @@ struct View {
   bool wifiConfigured = false, credentialsConfigured = false, staConnected = false;
   bool clockReady = false, online = false, settingsPending = false;
   // parkedSequence: last record skipped (never accepted by the website).
-  uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, skippedRecords = 0;
+  uint32_t lastSync = 0, lastForward = 0, parkedSequence = 0, heapSkips = 0, syncRescues = 0, skippedRecords = 0;
   const char *clockSource = "none";  // who set the trusted clock
   uint32_t clockRefusals = 0;        // network times outside the accepted range
   uint32_t stackMin = 0;  // gw-website task high-water mark, bytes

@@ -207,6 +207,25 @@ class ExchangePacing {
   uint64_t heapUntil_ = 0;
 };
 
+// Uploads start after the first sync, and a sync wants a block for a full 16 KB
+// record. The answer for a small site is much shorter. When that block alone is
+// missing for a long time, one sync per minute runs with the limit of an upload.
+// Free heap, layout and turn are checked as usual by the caller.
+class SyncRescue {
+ public:
+  static constexpr uint32_t kAfter = 600, kEvery = 60;
+  // A sync did not start, and only the block was too small.
+  void blocked(uint64_t now) { if (!waiting_) { waiting_ = true; since_ = now; } }
+  // The usual limit was met, or a sync completed.
+  void cleared() { *this = {}; }
+  bool due(uint64_t now) const { return waiting_ && now >= since_ + kAfter && now >= next_; }
+  void started(uint64_t now) { next_ = now + kEvery; }
+
+ private:
+  bool waiting_ = false;
+  uint64_t since_ = 0, next_ = 0;
+};
+
 inline size_t ingestRequest(uint16_t node, const fort::iot::Event &event, char *out, size_t capacity) {
   if (!nodeId(node) || !event.size || event.size >= sizeof(event.json)) return 0;
   const int n = snprintf(out, capacity, "{\"action\":\"ingest\",\"lora_node_id\":%u,\"event\":%.*s}",

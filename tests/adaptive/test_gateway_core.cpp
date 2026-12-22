@@ -1046,6 +1046,32 @@ static void heapRefusalTests() {
   CHECK(login.fail(now, false, 0) == enterprise::Retry::kFirstDelay);
 }
 
+static void syncRescueTests() {
+  using namespace website;
+  // A Gateway whose largest block stays at 16,372 bytes after a boot: the usual
+  // limit never lets a sync start, although an upload would be admitted.
+  const HeapBlocks heap{60000, 16372, 9000, 40000};
+  CHECK(!kSyncBudget.admits(heap) && kUploadBudget.admits(heap) && layoutAdmits(heap));
+  SyncRescue rescue;
+  std::vector<uint64_t> starts;
+  for (uint64_t now = 100; now < 100 + 900; now += ExchangePacing::kHeapWait) {
+    if (!kSyncBudget.admits(heap) && rescue.due(now)) { rescue.started(now); starts.push_back(now); }
+    else if (!kSyncBudget.admits(heap)) rescue.blocked(now);
+  }
+  CHECK(starts.size() == 5 && starts.front() == 700);
+  for (size_t i = 1; i < starts.size(); ++i) CHECK(starts[i] - starts[i - 1] == SyncRescue::kEvery);
+  // A sync that ran ends the period; a new one takes the full time again.
+  rescue.cleared();
+  CHECK(!rescue.due(5000));
+  rescue.blocked(5000);
+  rescue.blocked(5300);
+  CHECK(!rescue.due(5599) && rescue.due(5600));
+  // Blocked since the very first second.
+  SyncRescue early;
+  early.blocked(0);
+  CHECK(!early.due(599) && early.due(600));
+}
+
 static void heapAdmissionTests() {
   HeapAdmission admission;
   CHECK(admission.enter(HeapUser::Website) && admission.owner() == HeapUser::Website);
@@ -1202,6 +1228,7 @@ int main() {
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
+  syncRescueTests();
   heapAdmissionTests();
   chunkWriterTests();
   heapTraceTests();
