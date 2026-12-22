@@ -11,7 +11,7 @@ This file records the source baseline and available verification evidence.
 ## Gateway stability rework, v0.3.1 (2026-12-23, not yet on a board)
 
 - Heap use, retry rules, outbox recovery, 802.1X failure counting and the network clock were reworked. The rules are in [the Adaptive Gateway notes](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md#forwarding-rules-audit-fix-2026-12-16).
-- Evidence: host tests, and in CI the linked images with their stack, flash layout and memory checks. Nothing has run on a board. A merge to `main` publishes the Adaptive image in the browser flasher, so test a bench unit first.
+- Evidence: host tests, and in CI the linked images with their stack, flash layout and memory checks. Nothing has run on a board. A merge to `main` publishes the Adaptive image in the browser flasher, so test a bench unit first with the [board checks](docs/BOARD_CHECKS.md).
 - Open: heap figures with all features active, the time a storage pass takes while records are moved, and the 802.1X and DHCP time server behavior on the site network.
 
 ## Historical wire-v1 baseline (2026-11-10)
