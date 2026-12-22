@@ -29,6 +29,7 @@
 #include "adaptive/heap_admission.h"
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/website.h"
+#include "app/runtime.h"
 #include "core/access_settings.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
@@ -51,27 +52,24 @@ uint64_t mono() { return uint64_t(esp_timer_get_time()) / 1000; }
 // Bounded engineering event log for /api/logs (same contract as the v1 build).
 namespace {
 SemaphoreHandle_t logMutex = nullptr;
-char logs[32][112]{};
-unsigned logHead = 0, logCount = 0;
+constexpr uint32_t kLogLines = 32;
+char logs[kLogLines][kLogLine]{};
+uint32_t logTotal = 0;  // lines written since boot; line n is in logs[n % kLogLines]
 } // namespace
 void logEvent(const char *text) {
   if (!logMutex || xSemaphoreTake(logMutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
-  snprintf(logs[logHead], sizeof(logs[0]), "%llu ms %s", (unsigned long long)(esp_timer_get_time() / 1000), text);
-  logHead = (logHead + 1) % 32;
-  if (logCount < 32) logCount++;
+  snprintf(logs[logTotal % kLogLines], sizeof(logs[0]), "%llu ms %s",
+           (unsigned long long)(esp_timer_get_time() / 1000), text);
+  ++logTotal;
   xSemaphoreGive(logMutex);
 }
-String exportLog() {
-  String s;
-  s.reserve(4096);
-  if (logMutex && xSemaphoreTake(logMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    for (unsigned i = 0; i < logCount; i++) {
-      s += logs[(logHead + 32 - logCount + i) % 32];
-      s += '\n';
-    }
-    xSemaphoreGive(logMutex);
-  }
-  return s;
+bool nextLogLine(uint32_t &position, char (&out)[kLogLine]) {
+  if (!logMutex || xSemaphoreTake(logMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+  if (logTotal > kLogLines && position < logTotal - kLogLines) position = logTotal - kLogLines;
+  const bool found = position < logTotal;
+  if (found) memcpy(out, logs[position++ % kLogLines], sizeof(out));
+  xSemaphoreGive(logMutex);
+  return found;
 }
 
 namespace adaptive {

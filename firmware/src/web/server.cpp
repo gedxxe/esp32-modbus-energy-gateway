@@ -8,6 +8,7 @@
 #include <Preferences.h>
 #include "core/access_settings.h"
 #include "app/oled_status.h"
+#include "chunk_writer.h"
 #include "serial_line.h"
 #include <cstddef>
 #if defined(GATEWAY_STACK_ADAPTIVE)
@@ -447,13 +448,32 @@ esp_err_t command(httpd_req_t *req) {
   return json(req, r, 202);
 }
 #endif
+#if defined(GATEWAY_STACK_ADAPTIVE)
+// httpd runs its handlers in one task, so one buffer serves every response.
+char chunkBuffer[1024];
+ChunkWriter chunks(httpd_req_t *req) {
+  return ChunkWriter(chunkBuffer, sizeof(chunkBuffer), [](void *context, const char *bytes, size_t size) {
+    return httpd_resp_send_chunk(static_cast<httpd_req_t *>(context), bytes, size) == ESP_OK;
+  }, req);
+}
+#endif
 esp_err_t logs(httpd_req_t *req) {
   if (!authorized(req))
     return ESP_OK;
-  String s = exportLog();
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  ChunkWriter out = chunks(req);
+  char line[kLogLine];
+  for (uint32_t position = 0; out.ok() && nextLogLine(position, line);) {
+    out.text(line);
+    out.text("\n");
+  }
+  return out.flush() ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
+#else
+  String s = exportLog();
   return httpd_resp_send(req, s.c_str(), s.length());
+#endif
 }
 #if !defined(GATEWAY_STACK_ADAPTIVE)
 esp_err_t archiveList(httpd_req_t *req) {

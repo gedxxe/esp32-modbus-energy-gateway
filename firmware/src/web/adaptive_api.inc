@@ -3,8 +3,6 @@
 // Handlers copy published snapshots and enqueue bounded commands only. Large
 // responses are streamed one Client or record at a time in small chunks.
 
-constexpr size_t kChunk = 2048;
-
 void setNumber(JsonObject o, const char *key, double value) {
   if (std::isfinite(value)) o[key] = value;
   else o[key] = nullptr;  // A missing measurement is never a numeric zero.
@@ -12,12 +10,11 @@ void setNumber(JsonObject o, const char *key, double value) {
 uint64_t ageMs(uint64_t nowUs, uint64_t atUs) { return nowUs >= atUs ? (nowUs - atUs) / 1000 : 0; }
 
 esp_err_t sendDoc(httpd_req_t *req, JsonDocument &doc, bool comma) {
-  static char buffer[kChunk];  // httpd runs one handler at a time (single server task).
-  size_t n = 0;
-  if (comma) buffer[n++] = ',';
-  const size_t written = serializeJson(doc, buffer + n, sizeof(buffer) - n);
-  if (!written || written >= sizeof(buffer) - n) return ESP_FAIL;
-  return httpd_resp_send_chunk(req, buffer, n + written);
+  if (doc.overflowed()) return ESP_FAIL;  // Memory was short: never send an incomplete object.
+  ChunkWriter out = chunks(req);
+  if (comma) out.text(",");
+  serializeJson(doc, out);
+  return out.flush() ? ESP_OK : ESP_FAIL;
 }
 esp_err_t sendRaw(httpd_req_t *req, const char *text) { return httpd_resp_send_chunk(req, text, strlen(text)); }
 void streamHeaders(httpd_req_t *req) {
@@ -132,6 +129,19 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   adaptive::lastResult(r);
   const uint64_t now = uint64_t(esp_timer_get_time());
   streamHeaders(req);
+  // One section at a time: the document never holds the whole status.
+  ChunkWriter out = chunks(req);
+  bool first = true;
+  const auto emit = [&](JsonDocument &section) {
+    if (section.overflowed()) return false;
+    out.text(first ? "{" : ",");
+    first = false;
+    out.beginSection();
+    serializeJson(section, out);
+    out.endSection();
+    section.clear();
+    return out.ok();
+  };
   JsonDocument d;
   d["stack"] = "adaptive";
   d["board"] = board::name;
@@ -151,6 +161,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   d["accessConfigured"] = accessStored;  // false: open AP, first setup
   d["uptimeMs"] = now / 1000;
   d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
+  if (!emit(d)) return ESP_FAIL;
   adaptive::website::View site;
   adaptive::website::view(site);
   JsonObject web = d["website"].to<JsonObject>();
@@ -191,6 +202,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["candidatesTruncated"] = site.candidatesTruncated;
   web["settingsPending"] = site.settingsPending;
   web["settingsResult"] = site.settingsResult;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject c = d["config"].to<JsonObject>();
   c["configured"] = s.configured; c["profileBound"] = s.profileBound; c["network"] = s.network;
   c["gateway"] = s.gateway; c["population"] = s.population;
@@ -203,6 +215,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   c["syncWord"] = adaptive_lora::phy::privateSyncWord; c["preamble"] = adaptive_lora::phy::preambleSymbols;
   c["dataSfMin"] = adaptive_lora::phy::dataSf; c["dataSfMax"] = adaptive_lora::phy::maxDataSf;
   c["codingRate"] = adaptive_lora::phy::codingRateDenominator;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject l = d["link"].to<JsonObject>();
   const auto &k = s.link;
   l["frame"] = k.frame; l["session"] = k.session; l["rxPackets"] = k.rxPackets; l["authenticated"] = k.authenticated;
@@ -218,6 +231,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   l["worstCryptoRxUs"] = k.worstCryptoRxUs; l["retunes"] = k.retunes; l["unreachable"] = k.unreachable;
   l["firstUnreachable"] = k.firstUnreachable; l["lastDataSf"] = k.lastDataSf; l["logDropped"] = k.logDropped;
   if (k.bitmapSeen) { l["bitmapFrame"] = k.bitmapFrame; l["bitmapAccepted"] = k.bitmapAccepted; l["bitmapRound"] = k.bitmapRound; }
+  if (!emit(d)) return ESP_FAIL;
   JsonObject a = d["sink"].to<JsonObject>();
   const auto &q = s.sink;
   a["offers"] = q.offers; a["acknowledged"] = q.acknowledged; a["refused"] = q.refused; a["queued"] = q.queued;
@@ -234,6 +248,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   o["fsTotal"] = st.fsTotal; o["stackMin"] = st.stackMin;
   o["pairingStackMin"] = st.pairingStackMin; o["pairingHeapBefore"] = st.pairingHeapBefore;
   o["pairingHeapMin"] = st.pairingHeapMin; o["pairingKeygenMs"] = st.pairingKeygenMs;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject m = d["resources"].to<JsonObject>();
   m["freeInternal"] = s.freeInternal; m["largestInternal"] = s.largestInternal; m["minimumInternal"] = s.minimumInternal;
   m["radioStackMin"] = s.radioStackMin; m["httpStackMin"] = uxTaskGetStackHighWaterMark(nullptr);
@@ -260,13 +275,9 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   air["refused"] = s.airtime.refused; air["framesDeferred"] = s.airtime.framesDeferred;
   JsonObject res = d["result"].to<JsonObject>();
   res["id"] = r.id; res["done"] = r.done; res["ok"] = r.ok; res["message"] = r.message;
-  // Stream: the object without its closing brace, then each Client.
-  String head;
-  serializeJson(d, head);
-  head.remove(head.length() - 1);
-  head += ",\"clients\":[";
-  if (httpd_resp_send_chunk(req, head.c_str(), head.length()) != ESP_OK) return ESP_FAIL;
-  head = String();
+  if (!emit(d)) return ESP_FAIL;
+  out.text(",\"clients\":[");
+  if (!out.flush()) return ESP_FAIL;
   adaptive::ClientState client;
   for (uint16_t i = 0; i < s.population && i < adaptive::kRegistryLimit; ++i) {
     if (!adaptive::client(i, client)) break;

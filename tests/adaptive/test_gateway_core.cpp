@@ -19,6 +19,7 @@
 #include "adaptive/website_contract.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
+#include "web/chunk_writer.h"
 #include "web/serial_line.h"
 
 using namespace gw::adaptive;
@@ -922,6 +923,45 @@ static void heapAdmissionTests() {
   CHECK(!next.enter() && admission.leave(HeapUser::Provisioning) && next.enter());
 }
 
+static void chunkWriterTests() {
+  struct Sink { std::string all; size_t largest = 0, calls = 0, failAt = 0; } sink;
+  const auto send = [](void *context, const char *bytes, size_t size) {
+    auto &s = *static_cast<Sink *>(context);
+    if (s.failAt && ++s.calls >= s.failAt) return false;
+    s.all.append(bytes, size);
+    if (size > s.largest) s.largest = size;
+    return true;
+  };
+  const auto json = [](gw::ChunkWriter &w, const std::string &s) {
+    w.write(reinterpret_cast<const uint8_t *>(s.data()), s.size());
+  };
+  char buffer[16];
+  {
+    gw::ChunkWriter out(buffer, sizeof(buffer), send, &sink);
+    std::string expected = "{", section;
+    out.text("{");
+    for (unsigned i = 0; i < 30; ++i) {
+      section = "\"key" + std::to_string(i) + "\":{\"nested\":[" + std::to_string(i) + "],\"s\":\"}{\"}";
+      if (i) { out.text(","); expected += ","; }
+      out.beginSection();
+      json(out, "{" + section + "}");
+      out.endSection();
+      expected += section;
+    }
+    out.text(",\"clients\":[]}");
+    expected += ",\"clients\":[]}";
+    CHECK(out.flush() && out.ok() && sink.all == expected && sink.largest <= sizeof(buffer));
+  }
+  sink = {};
+  gw::ChunkWriter empty(buffer, sizeof(buffer), send, &sink);
+  empty.beginSection(); json(empty, "{}"); empty.endSection();
+  CHECK(empty.flush() && sink.all.empty());
+  sink.failAt = 2;
+  gw::ChunkWriter failing(buffer, sizeof(buffer), send, &sink);
+  json(failing, std::string(200, 'x'));
+  CHECK(!failing.ok() && !failing.flush() && sink.all.size() == 16 && sink.calls == 2);  // nothing after a failure
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -936,6 +976,7 @@ int main() {
   serialLineTests();
   heapRefusalTests();
   heapAdmissionTests();
+  chunkWriterTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }
