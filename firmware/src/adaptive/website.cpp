@@ -1359,7 +1359,7 @@ void task(void *) {
       Lock lock;
       if (configSeen != configRevision) {
         configSeen = configRevision; remote = credentials;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset(); holds.endPause();
       }
       if (wifiSeen != wifiRevision) {
         wifiSeen = wifiRevision;
@@ -1377,7 +1377,7 @@ void task(void *) {
         caSeen = websiteCaRevision;
         websiteCa = std::move(nextWebsiteCa);
         invalidCa = nextWebsiteCaInvalid;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset(); holds.endPause();
       }
       currentRevision = revision;
       syncRevision = completedSyncRevision;

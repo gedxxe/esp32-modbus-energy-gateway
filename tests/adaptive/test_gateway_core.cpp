@@ -1428,6 +1428,72 @@ static void refusingNodesTests() {
   }
 }
 
+// Refusing nodes with 40 kept records each. Healthy nodes get one record per
+// hour, and each node has an accepted live reading every ten minutes. `outage`
+// is the time of a single timeout for the first healthy node, 0 for none.
+struct FleetResult { unsigned refused = 0; size_t left = 0; uint64_t longest = 0; };
+static FleetResult fleetDay(uint32_t refusing, uint32_t healthy, std::pair<int, const char *> answer, uint64_t outage) {
+  ForwardingRun run;
+  for (uint32_t i = 0; i < refusing * 40; ++i) run.add(i + 1, uint16_t(2 + i % refusing));
+  uint32_t sequence = refusing * 40;
+  std::map<uint32_t, uint64_t> added;
+  FleetResult result;
+  const uint64_t spacing = 600 / (refusing + healthy);
+  uint64_t nextLive = 0;
+  for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+    if (now && now % 3600 == 0)
+      for (uint32_t n = 0; n < healthy; ++n) { run.add(++sequence, uint16_t(100 + n)); added[sequence] = now; }
+    // An accepted live reading shows that the path works.
+    if (now >= nextLive && run.retry.ready(now)) { run.retry.reset(); nextLive = now + spacing; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.client < 100) { ++result.refused; return answer; }
+      if (outage && now >= outage && r.client == 100) { outage = 0; return std::make_pair(-1, ""); }
+      result.longest = std::max(result.longest, now - added[r.sequence]);
+      return std::make_pair(201, "");
+    });
+  }
+  for (const auto &r : run.waiting) result.left += r.client >= 100;
+  return result;
+}
+static void refusalPauseTests() {
+  using namespace website;
+  struct Case { uint32_t refusing, healthy; std::pair<int, const char *> answer; uint64_t outage; };
+  for (const Case &c : std::initializer_list<Case>{{1, 3, {400, "INVALID_IOT_EVENT"}, 0},
+                                                   {3, 10, {400, "INVALID_IOT_EVENT"}, 0},
+                                                   {1, 3, {422, ""}, 0},
+                                                   {3, 3, {425, "IOT_EVENT_TOO_EARLY"}, 0},
+                                                   // One timeout must not put a healthy node behind the refusing ones.
+                                                   {1, 3, {400, "INVALID_IOT_EVENT"}, 7200},
+                                                   {10, 3, {422, ""}, 7200}}) {
+    const FleetResult day = fleetDay(c.refusing, c.healthy, c.answer, c.outage);
+    CHECK(day.refused && day.refused <= 600 && day.longest <= 300 && !day.left);
+  }
+  ForwardingHolds holds;
+  RefusalStreak streak;
+  const auto record = [](uint32_t sequence, uint16_t client) {
+    StoredRecord r; r.sequence = sequence; r.client = client; return r;
+  };
+  const auto answer = [&](const StoredRecord &r, int status, uint64_t now) {
+    return judge(holds, streak, r, delivery(status, "", status == 201 ? "event" : "", "event"), status, UINT32_MAX, now);
+  };
+  for (uint32_t i = 1; i <= 5; ++i) CHECK(!answer(record(i, 2), 422, 1000).wait);
+  CHECK(holds.ready(record(20, 2), 1000));  // five different records may be refused without a pause
+  CHECK(!answer(record(6, 2), 422, 1000).wait);  // never a wait for all nodes
+  CHECK(!holds.ready(record(20, 2), 1001) && holds.ready(record(20, 2), 1002) && holds.ready(record(21, 3), 1000));
+  answer(record(7, 2), 422, 1002);
+  CHECK(!holds.ready(record(20, 2), 1005) && holds.ready(record(20, 2), 1006));  // 2 s, then 4 s
+  // A path error slows all down and does not pause its node. An acceptance of
+  // another node ends no pause.
+  CHECK(answer(record(22, 3), 0, 1003).wait && holds.ready(record(22, 3), 1003));
+  CHECK(answer(record(22, 3), 201, 1003).retire == Retired::Accepted && !holds.ready(record(20, 2), 1005));
+  CHECK(answer(record(23, 2), 201, 1003).retire == Retired::Accepted && holds.ready(record(20, 2), 1003));
+  // New credentials end it as well; the next refusal starts at 2 s again.
+  for (uint32_t i = 30; i < 38; ++i) answer(record(i, 2), 422, 2000);
+  CHECK(!holds.ready(record(20, 2), 2002));
+  holds.endPause();
+  CHECK(holds.ready(record(20, 2), 2000));
+}
+
 // The website wrongly refuses every record of node 2 and takes those of node 3.
 static void refusedNodeTests() {
   using namespace website;
@@ -1862,6 +1928,7 @@ int main() {
   refusedFrontTests();
   refusingNodesTests();
   refusedNodeTests();
+  refusalPauseTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();

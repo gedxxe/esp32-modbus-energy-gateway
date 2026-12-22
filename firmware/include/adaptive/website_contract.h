@@ -91,15 +91,35 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
 }
 
 // Order in which waiting records get their turn: nodes whose latest answer was
-// an acceptance first, then the round that starts behind the last refused
-// record. A plain value, so one scan of the outbox sorts by one state.
+// an acceptance first, then nodes with a failed attempt, then nodes with a
+// refused record. Inside each group the round starts behind the last record
+// that was not accepted. A plain value, so one scan of the outbox sorts by one
+// state.
 struct Round {
   uint32_t start = 0;
-  std::bitset<kLastNode + 1> refusing;
+  std::bitset<kLastNode + 1> failed, refusing;
   uint64_t turn(const StoredRecord &r) const {
-    const bool last = nodeId(r.client) && refusing[r.client];
-    return uint64_t(last) << 32 | uint32_t(r.sequence - start - 1);
+    const uint64_t group = !nodeId(r.client) ? 0 : refusing[r.client] ? 2 : failed[r.client] ? 1 : 0;
+    return group << 32 | uint32_t(r.sequence - start - 1);
   }
+};
+
+inline uint32_t retrySeconds(uint32_t previous) {
+  return !previous ? 2 : previous >= 150 ? 300 : previous * 2;
+}
+
+class Backoff {
+ public:
+  void retry(uint64_t now, uint32_t minimum = 0) {
+    delay_ = retrySeconds(delay_);
+    until_ = now + (delay_ < minimum ? minimum : delay_);
+  }
+  void reset() { until_ = 0; delay_ = 0; }
+  bool ready(uint64_t now) const { return now >= until_; }
+
+ private:
+  uint64_t until_ = 0;
+  uint32_t delay_ = 0;
 };
 
 // Holds and failure counts of single records only arise inside the forwarding
@@ -144,7 +164,8 @@ class ForwardingHolds {
   // are the problem and wait.
   void accepted(const StoredRecord &r, uint64_t now) {
     if (nodeId(r.client)) {
-      round_.refusing[r.client] = false;
+      if (round_.refusing[r.client]) pause_.reset();
+      round_.failed[r.client] = round_.refusing[r.client] = false;
       retired_[r.client] = 0;
     }
     for (auto &h : records_)
@@ -153,10 +174,16 @@ class ForwardingHolds {
   // An answer that was not an acceptance. The next attempt starts behind this
   // record, and its node comes after the others until one of its records is
   // accepted. Any number of refusing nodes thus leaves the others their turn.
-  void refused(const StoredRecord &r) {
+  // An error of the path or the server says nothing about the node. It must not
+  // put a healthy node into the pause of the refusing ones.
+  void notAccepted(const StoredRecord &r, bool recordRefused) {
     round_.start = r.sequence;
-    if (nodeId(r.client)) round_.refusing[r.client] = true;
+    if (nodeId(r.client)) (recordRefused ? round_.refusing : round_.failed)[r.client] = true;
   }
+  // Five different records in a row were refused: the records of refusing nodes
+  // wait together. Other nodes and live readings go on.
+  void pauseRefusing(uint64_t now, uint32_t minimum) { pause_.retry(now, minimum); }
+  void endPause() { pause_.reset(); }  // new credentials or a new certificate
   const Round &round() const { return round_; }
   // The website can refuse one node wrongly while it accepts others. After this
   // many records of a node were given up in a row, its next ones are kept until
@@ -187,7 +214,10 @@ class ForwardingHolds {
   void releasedThrough(uint32_t from, uint32_t through) {
     for (auto &h : records_) if (h.sequence > from && h.sequence <= through) h = {};
   }
-  bool ready(const StoredRecord &r, uint64_t now) const { return !nodeHeld(r.client) && now >= until(r.sequence); }
+  bool ready(const StoredRecord &r, uint64_t now) const {
+    return !nodeHeld(r.client) && now >= until(r.sequence) &&
+        (!nodeId(r.client) || !round_.refusing[r.client] || pause_.ready(now));
+  }
  private:
   struct Hold { uint32_t sequence = 0, deadline = 0; uint16_t client = 0; uint8_t strikes = 0, refusals = 0; };
   static void setDeadline(Hold &h, uint64_t deadline) {
@@ -208,6 +238,7 @@ class ForwardingHolds {
   bool nodes_[kLastNode + 1]{};
   Hold records_[kRecordHolds]{};
   Round round_;
+  Backoff pause_;
   uint8_t retired_[kLastNode + 1]{};
 };
 
@@ -261,7 +292,9 @@ struct Verdict {
 inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const StoredRecord &record, Delivery action, int status,
                      uint32_t retryAfter, uint64_t now) {
   const uint32_t minimum = retryAfter == UINT32_MAX ? 0 : retryAfter;
-  if (action != Delivery::Consume) holds.refused(record);
+  const bool recordRefused = action == Delivery::Reject || action == Delivery::HoldRecord ||
+      (action == Delivery::Retry && retryScope(status) == RetryScope::Record);
+  if (action != Delivery::Consume) holds.notAccepted(record, recordRefused);
   switch (action) {
     case Delivery::Consume:
       holds.accepted(record, now);
@@ -271,15 +304,17 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
       const bool answers = streak.refused(record.sequence);  // not everything is refused
       if (answers && holds.mayRetire(record.client)) return {Retired::Rejected, false, 0};
       holds.deferRecord(record.sequence, record.client, now, minimum);
-      return {Retired::None, !answers, minimum};
+      if (!answers) holds.pauseRefusing(now, minimum);
+      return {};
     }
     case Delivery::HoldNode: holds.holdNode(record.client); return {};
     case Delivery::HoldRecord:  // a Client clock that is ahead can affect all its records
     case Delivery::Retry: break;
   }
-  if (action == Delivery::HoldRecord || retryScope(status) == RetryScope::Record) {
+  if (recordRefused) {
     holds.deferRecord(record.sequence, record.client, now, minimum);
-    return {Retired::None, !streak.refused(record.sequence), minimum};
+    if (!streak.refused(record.sequence)) holds.pauseRefusing(now, minimum);
+    return {};
   }
   if (status >= 500) holds.strike(record.sequence, record.client);
   return {Retired::None, true, minimum};
@@ -360,24 +395,6 @@ struct Backlog {
   uint32_t oldestAge(uint32_t utc) const { return oldestCaptured && utc > oldestCaptured ? utc - oldestCaptured : 0; }
   // Early enough to act: a node is refused at half of the ring.
   bool filling() const { return capacity && (unsent >= capacity / 4 || used >= capacity - capacity / 8); }
-};
-
-inline uint32_t retrySeconds(uint32_t previous) {
-  return !previous ? 2 : previous >= 150 ? 300 : previous * 2;
-}
-
-class Backoff {
- public:
-  void retry(uint64_t now, uint32_t minimum = 0) {
-    delay_ = retrySeconds(delay_);
-    until_ = now + (delay_ < minimum ? minimum : delay_);
-  }
-  void reset() { until_ = 0; delay_ = 0; }
-  bool ready(uint64_t now) const { return now >= until_; }
-
- private:
-  uint64_t until_ = 0;
-  uint32_t delay_ = 0;
 };
 
 // Decides when the next HTTPS exchange may start. A refusal for low memory
