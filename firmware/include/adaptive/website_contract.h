@@ -317,6 +317,19 @@ inline bool syncCounters(char (&out)[80], uint32_t quota, uint32_t quarantinedRe
 // Maximum roster with the bounded per-row formatter and diagnostics header.
 static_assert((kLastNode - 1) * kSyncRequestRowMax + 512 < kSyncRequestMax);
 
+// Writes the known result of a record into its state row. A damaged row is
+// treated like an empty one: the scan leaves this record to its completion, so
+// nothing else would repair it. After a failed file access the caller retries.
+// `persist` runs before the row is written.
+template <class Persist>
+bool writeResult(Outbox &box, uint32_t sequence, Retired kind, bool profileMismatch, Persist persist) {
+  SlotState state;
+  if (box.inspectState(sequence, state) == SlotRead::IoError || !persist()) return false;
+  if (profileMismatch) state.profileMismatch = true;
+  else state.retired = kind;
+  return box.updateState(sequence, state);
+}
+
 enum class Resolution { Ineligible, Applied, StorageError };
 inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, SlotState state,
                                      uint32_t generation, uint32_t currentBinding,

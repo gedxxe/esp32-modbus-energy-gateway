@@ -2220,14 +2220,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   static uint64_t nextWriteTry = 0, nextScan = 0;
   const uint64_t now = seconds();
   if (finished.sequence && now >= nextWriteTry) {
-    SlotState recordState;
-    bool ok = outbox.readState(finished.sequence, recordState) &&
-              (finished.kind != Retired::Rejected || persistRejection(finished));
-    if (ok) {
-      if (finished.profileMismatch) recordState.profileMismatch = true;
-      else recordState.retired = finished.kind;
-      ok = outbox.updateState(finished.sequence, recordState);
-    }
+    const bool ok = writeResult(outbox, finished.sequence, finished.kind, finished.profileMismatch, [&] {
+      return finished.kind != Retired::Rejected || persistRejection(finished);
+    });
     Lock lock;
     if (ok) {
       if (finished.profileMismatch) {

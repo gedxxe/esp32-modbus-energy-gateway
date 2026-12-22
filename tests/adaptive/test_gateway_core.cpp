@@ -482,6 +482,37 @@ static void damagedStateTests() {
   CHECK(box.noteDamagedState(1) && box.inspectState(1, s) == SlotRead::Valid && s.retired == Retired::None);
   StoredRecord r;
   CHECK(box.read(1, r) && box.readState(3, s) && s.retired == Retired::Accepted);
+  // The row is damaged between the answer of the website and the completion.
+  {
+    PowerFile q;
+    CHECK(box.begin(q, 16) == nullptr);
+    for (uint32_t n = 0; n < 4; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+    s = {};
+    s.attachment = 0x77;
+    for (uint32_t seq = 1; seq <= 3; ++seq) {
+      CHECK(box.updateState(seq, s));
+      q.inner.metadata[(seq - 1) * kOutboxStateBytes + 4] ^= 1;
+      CHECK(box.inspectState(seq, s) == SlotRead::Damaged);
+      s.attachment = 0x77;
+    }
+    unsigned saved = 0;
+    CHECK(!website::writeResult(box, 1, Retired::Rejected, false, [&] { ++saved; return false; }));
+    CHECK(box.inspectState(1, s) == SlotRead::Damaged);  // the diagnostics come first
+    CHECK(website::writeResult(box, 1, Retired::Accepted, false, [&] { ++saved; return true; }) && saved == 2);
+    CHECK(website::writeResult(box, 2, Retired::Rejected, false, [] { return true; }));
+    CHECK(website::writeResult(box, 3, Retired::None, true, [] { return true; }));
+    CHECK(box.readState(1, s) && s.retired == Retired::Accepted);
+    CHECK(box.readState(2, s) && s.retired == Retired::Rejected);
+    CHECK(box.readState(3, s) && s.retired == Retired::None && s.profileMismatch);
+    CHECK(box.consume(2) && box.consumed() == 2);  // the cursor passes them and the next record is there
+    StoredRecord next;
+    CHECK(box.read(4, next) && box.readState(4, s) && s.retired == Retired::None);
+    q.left = 0;  // no write possible: reported, and repeated later
+    CHECK(!website::writeResult(box, 4, Retired::Accepted, false, [] { return true; }));
+    q.left = UINT32_MAX;
+    CHECK(website::writeResult(box, 4, Retired::Accepted, false, [] { return true; }));
+  }
+  CHECK(box.begin(p, 16) == nullptr);
   // A failed file access is reported as such and nothing is written.
   struct Unreadable final : OutboxFile {
     PowerFile &f; bool fail = false;
@@ -500,6 +531,9 @@ static void damagedStateTests() {
   CHECK(box.begin(unreadable, 16) == nullptr);
   unreadable.fail = true;
   CHECK(box.inspectState(1, s) == SlotRead::IoError);
+  CHECK(!website::writeResult(box, 1, Retired::Accepted, false, [] { return true; }));
+  unreadable.fail = false;
+  CHECK(box.readState(1, s) && s.retired == Retired::None);
 
   // A slot that stays unreadable is given up after a day without a restart.
   PowerFile d;
