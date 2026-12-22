@@ -16,6 +16,7 @@
 #include "adaptive/heap_trace.h"
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
+#include "adaptive/node_identity.h"
 #include "adaptive/outbox.h"
 #include "adaptive/record_page.h"
 #include "adaptive/station_sink.h"
@@ -1262,6 +1263,35 @@ static void pageTicketTests() {
   }
 }
 
+static void publishedIdentityTests() {
+  using namespace website;
+  static ReportedIdentity entry;
+  constexpr uint32_t generation = 0xA1B2C3D4;
+  const auto fails = [](const void *, size_t) { return false; };
+  const auto works = [](const void *, size_t) { return true; };
+  const auto is = [&](uint32_t g, uint32_t f, bool seen) {
+    const IdentityState s = entry.state();
+    return s.generation == g && s.fingerprint == f && s.loaded == seen;
+  };
+  // A first save that fails publishes nothing.
+  CHECK(is(0, 0, false) && !rememberIdentity(entry, generation, 0x11, fails) && is(0, 0, false));
+  entry.publish({0, 0, true});  // flash holds no identity
+  CHECK(is(0, 0, true) && !rememberIdentity(entry, generation, 0x11, fails) && is(0, 0, true));
+  // Other tasks do not see the new value while it is being written.
+  CHECK(rememberIdentity(entry, generation, 0x11, [&](const void *, size_t) { return is(0, 0, true); }));
+  CHECK(is(generation, 0x11, true));
+  // A failed change leaves the published identity as it was, and can be repeated.
+  CHECK(!rememberIdentity(entry, generation, 0x22, fails) && is(generation, 0x11, true));
+  CHECK(!rememberIdentity(entry, generation + 1, 0x11, fails) && is(generation, 0x11, true));
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, works) && is(generation + 1, 0x22, true));
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, fails));  // unchanged: nothing is written
+  CHECK(entry.holds(generation + 1, 0x22) && !entry.holds(generation, 0x22) && !entry.holds(generation + 1, 0x11));
+  entry.seen.store(false);  // as at each start: old values are not valid data
+  CHECK(!entry.holds(generation + 1, 0x22) && !entry.state().loaded);
+  unsigned writes = 0;
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, [&](const void *, size_t) { ++writes; return true; }) && writes == 1);
+}
+
 static void backlogTests() {
   website::Backlog b;
   CHECK(!b.filling() && !b.oldestAge(1796145327u) && !b.ready());
@@ -1825,6 +1855,7 @@ int main() {
   websiteDurableTests();
   bindingRowsTests();
   backlogTests();
+  publishedIdentityTests();
   pageTicketTests();
   retryScopeTests();
   refusalStreakTests();

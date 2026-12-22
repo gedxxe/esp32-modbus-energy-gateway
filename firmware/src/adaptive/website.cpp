@@ -4,6 +4,7 @@
 #include "adaptive/clock_policy.h"
 #include "adaptive/heap_admission.h"
 #include "adaptive/heap_trace.h"
+#include "adaptive/node_identity.h"
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
 #include "adaptive/website_endpoint.h"
@@ -245,7 +246,7 @@ PendingCache pendingCache;
 bool cachePending = false, cacheFailed = false;
 uint32_t pendingRevision = 0;
 Forward forwards[kLastNode + 1]{};
-IntentRef intents[kLastNode + 1]{};
+RTC_DATA_ATTR IntentRef intents[kLastNode + 1]{};  // RTC slow, see bindings.
 uint16_t wantBindNode = 0;
 BindingJob bindingReply;
 // The storage owner publishes a small window. There is at most one pending
@@ -275,14 +276,10 @@ struct QuarantineJob {
 };
 QuarantineJob quarantineJob;
 
-struct ReportedIdentity {
-  std::atomic<uint32_t> generation{0}, fingerprint{0};
-  std::atomic<bool> seen{false};
-};
 // RTC slow, see bindings.
 RTC_DATA_ATTR ReportedIdentity reports[kLastNode + 1]{};
+// What flash holds, once `seen` is set. Written by the storage owner only.
 RTC_DATA_ATTR ReportedIdentity verifiedIdentity[kLastNode + 1]{};
-RTC_DATA_ATTR IdentityState identities[kLastNode + 1]{};  // Storage owner only.
 uint16_t identityNext = 2;
 struct DeliveryDiagnostics {
   uint32_t rejected = 0, lastRejectedSequence = 0, retiredLost = 0, lostThrough = 0;
@@ -1553,6 +1550,11 @@ bool valid(const WifiSettings &s) {
   return true;
 }
 bool init() {
+  // Nothing from before a restart is valid. The bootloader reloads this memory
+  // on every reset except deep-sleep wake, which the Gateway does not use; the
+  // storage task then reads both tables from flash.
+  for (auto &entry : verifiedIdentity) entry.seen.store(false);
+  for (auto &intent : intents) intent = {};
   mutex = xSemaphoreCreateMutex();
   cardQueryMutex = xSemaphoreCreateMutex();
   cardDone = xSemaphoreCreateBinary();
@@ -1857,16 +1859,9 @@ bool knownFingerprint(uint16_t node, uint32_t generation, uint32_t &fingerprint)
   return true;
 }
 
-void publishVerifiedIdentity(uint16_t node, const IdentityState &state) {
-  auto &entry = verifiedIdentity[node];
-  entry.generation.store(state.generation);
-  entry.fingerprint.store(state.fingerprint);
-  entry.seen.store(true);
-}
-
 bool loadIdentity(uint16_t node) {
-  auto &saved = identities[node];
-  if (saved.loaded) return true;
+  auto &entry = verifiedIdentity[node];
+  if (entry.seen.load()) return true;
   if (!nvsReady) return false;
   char key[10];
   keyFor(key, 'f', node);
@@ -1876,26 +1871,25 @@ bool loadIdentity(uint16_t node) {
   size_t size = sizeof(value);
   const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
   nvs_close(nvs);
-  if (result == ESP_OK && size == sizeof(value)) saved = {get32(value), get32(value + 4), true};
-  else if (result == ESP_ERR_NVS_NOT_FOUND) saved = {0, 0, true};
+  if (result == ESP_OK && size == sizeof(value)) entry.publish({get32(value), get32(value + 4), true});
+  else if (result == ESP_ERR_NVS_NOT_FOUND) entry.publish({0, 0, true});
   else return false;
-  publishVerifiedIdentity(node, saved);
   return true;
 }
 
 bool saveIdentity(Outbox &outbox, uint16_t node, uint32_t generation, uint32_t fingerprint) {
   if (!loadIdentity(node)) return false;
-  auto &saved = identities[node];
-  if (saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  auto &entry = verifiedIdentity[node];
+  if (entry.holds(generation, fingerprint)) return true;
   // First identity of this node under this credential: its earlier records
   // carry no tag. Attach before saving, so that a power loss repeats the step.
-  const bool known = saved.generation == generation && saved.fingerprint;
+  const bool known = entry.generation.load() == generation && entry.fingerprint.load();
   // It also has to be repeated while the outbox is offline.
   if (!known) {
     uint32_t attached = 0;
     const bool complete = outbox.attachUntagged(node, generation, fingerprint, attached);
     if (attached) {
-      char message[112];
+      char message[96];
       snprintf(message, sizeof(message), "first identity attached: node=%u tag=%08lx records=%lu%s", unsigned(node),
                (unsigned long)fingerprint, (unsigned long)attached, complete ? "" : ", storage error, repeated");
       logEvent(message);
@@ -1904,10 +1898,9 @@ bool saveIdentity(Outbox &outbox, uint16_t node, uint32_t generation, uint32_t f
   }
   char key[10];
   keyFor(key, 'f', node);
-  if (!rememberFingerprint(saved, generation, fingerprint, [&](const void *value, size_t size) {
+  if (!rememberIdentity(entry, generation, fingerprint, [&](const void *value, size_t size) {
     return writeVerified(key, value, size);
   })) return false;
-  publishVerifiedIdentity(node, saved);
   Lock lock;
   holds.retryNode(node);
   windowDirty = true;
@@ -1926,8 +1919,8 @@ bool tagAdmission(Outbox &outbox, StoredRecord &record, bool reportsIdentity) {
   }
   if (reportsIdentity) return saveIdentity(outbox, node, record.generation, record.identityTag);
   if (!loadIdentity(node)) return false;
-  const auto &saved = identities[node];
-  record.identityTag = saved.generation == record.generation ? saved.fingerprint : 0;
+  const auto &saved = verifiedIdentity[node];
+  record.identityTag = saved.generation.load() == record.generation ? saved.fingerprint.load() : 0;
   return true;
 }
 void noteQuota(uint16_t node) {
@@ -2185,8 +2178,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (!reports[node].seen.load()) continue;
     const uint32_t reportedGeneration = reports[node].generation.load();
     const uint32_t tag = reports[node].fingerprint.load();
-    auto &saved = identities[node];
-    if (saved.loaded && saved.generation == reportedGeneration && saved.fingerprint == tag) continue;
+    if (verifiedIdentity[node].holds(reportedGeneration, tag)) continue;
     if (!saveIdentity(outbox, node, reportedGeneration, tag)) {
       Lock lock;
       strlcpy(published.error, outbox.online() ? "fingerprint_write_or_readback_failed" : "outbox_offline",
