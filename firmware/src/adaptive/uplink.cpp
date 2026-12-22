@@ -155,7 +155,6 @@ bool Uplink::connectEnterprise() {
   const auto *identity = reinterpret_cast<const unsigned char *>(p.anonymous[0] ? p.anonymous : p.identity);
   const auto *username = reinterpret_cast<const unsigned char *>(p.username);
   const auto *password = reinterpret_cast<const unsigned char *>(p.password);
-  const auto *ca = reinterpret_cast<const unsigned char *>(radiusCa_.get());
   const bool common = stationConfig(ssid_, nullptr, WIFI_AUTH_WPA2_ENTERPRISE) == ESP_OK &&
       esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP) == ESP_OK &&
       // In IDF 5.5 this setter fills the phase-2 setting shared by PEAP and TTLS.
@@ -168,7 +167,8 @@ bool Uplink::connectEnterprise() {
   if (leafPin_) {
     // Pinned server certificate: checked in eap_capture.cpp before the inner method.
     eap::armPin(pin_);
-  } else if (esp_eap_client_set_ca_cert(ca, strlen(radiusCa_.get()) + 1) != ESP_OK ||
+  } else if (esp_eap_client_set_ca_cert(reinterpret_cast<const unsigned char *>(radiusCa_.get()),
+                                        strlen(radiusCa_.get()) + 1) != ESP_OK ||
              (p.domain[0] && esp_eap_client_set_domain_name(p.domain) != ESP_OK) ||
              esp_eap_client_set_disable_time_check(false) != ESP_OK) {
     return false;
@@ -304,22 +304,28 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
                            !strcmp(ssid_, pending_->ssid);
     login_.reset();
     radiusCa_.reset();
+    trusted_ = false;
     memset(ssid_, 0, sizeof(ssid_));
     if (pending_) memcpy(ssid_, pending_->ssid, sizeof(ssid_));
     configured_ = bool(pending_);
     profileMemoryError_ = false;
     if (pending_ && pending_->ca[0]) {
-      const size_t length = strlen(pending_->ca) + 1;
       login_.reset(new (std::nothrow) enterprise::Login(pending_->login));
-      radiusCa_.reset(new (std::nothrow) char[length]);
       bool isCa = false;
-      if (login_ && radiusCa_ && eap::fingerprintPem(pending_->ca, pin_, isCa)) {
-        memcpy(radiusCa_.get(), pending_->ca, length);
+      if (login_ && eap::fingerprintPem(pending_->ca, pin_, isCa)) {
         leafPin_ = !isCa;
+        trusted_ = leafPin_;
+        if (isCa) {
+          const size_t length = strlen(pending_->ca) + 1;
+          radiusCa_.reset(new (std::nothrow) char[length]);
+          if (radiusCa_) memcpy(radiusCa_.get(), pending_->ca, length);
+          trusted_ = bool(radiusCa_);
+        }
+      }
+      if (trusted_) {
         Serial.printf("[EAP] trust=%s\n", leafPin_ ? "server-certificate-pin" : "ca-chain");
       } else {
         login_.reset();
-        radiusCa_.reset();
         profileMemoryError_ = true;
       }
     }
@@ -433,9 +439,9 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     status_.state = "connecting";
     return false;
   }
-  if (!enterprise::ready(bool(radiusCa_), clockReady) || !retry_.due(now)) {
+  if (!enterprise::ready(trusted_, clockReady) || !retry_.due(now)) {
     phase_ = Phase::Fallback;
-    status_.state = !configured_ ? "unset" : profileMemoryError_ ? "profile_no_memory" : !radiusCa_ ? "needs_ca" :
+    status_.state = !configured_ ? "unset" : profileMemoryError_ ? "profile_no_memory" : !trusted_ ? "needs_ca" :
                     !clockReady ? "needs_time" : retry_.locked() ? "locked" : "backoff";
     return fallback(now, reason);
   }

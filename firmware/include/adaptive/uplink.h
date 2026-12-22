@@ -36,7 +36,7 @@ class Uplink {
   esp_netif_t *station_ = nullptr;
   std::unique_ptr<enterprise::Profile> pending_;
   std::unique_ptr<enterprise::Login> login_;
-  std::unique_ptr<char[]> radiusCa_;
+  std::unique_ptr<char[]> radiusCa_;  // CA chain mode only; a pinned certificate needs just pin_
   WifiSettings psk_;
   enterprise::Retry retry_;
   EnterpriseStatus status_;
@@ -49,6 +49,7 @@ class Uplink {
   bool replace_ = false, configured_ = false, profileMemoryError_ = false;
   bool pskChanged_ = false, heapActive_ = false, learnRequested_ = false;
   bool leafPin_ = false;   // stored PEM is the server leaf, not a CA
+  bool trusted_ = false;   // a usable pin or CA is loaded
   char ssid_[enterprise::kSsidCapacity]{}, learnSsid_[enterprise::kSsidCapacity]{};
   uint8_t pin_[32]{};
 };
