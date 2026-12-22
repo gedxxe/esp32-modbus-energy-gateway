@@ -14,6 +14,7 @@
 #include <cmath>
 #include <esp_timer.h>
 #include <lwip/sockets.h>
+#include "adaptive/heap_admission.h"
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "adaptive/website.h"

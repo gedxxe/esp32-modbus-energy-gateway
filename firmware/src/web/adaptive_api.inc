@@ -483,6 +483,12 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
       strncmp(type, "application/json", 16))
     return text(req, 400, "JSON required");
+  // A provisioning file exists three times for a moment: body, parsed document
+  // and the copy for the storage task. Other commands stay below this size.
+  constexpr size_t kSmallCommand = 1024;
+  adaptive::HeapTurn turn(adaptive::heapAdmission(), adaptive::HeapUser::Provisioning);
+  if (req->content_len > kSmallCommand && !adaptive::waitForTurn(turn, adaptive::kTurnWaitMs))
+    return text(req, 503, "Gateway is busy; wait a few seconds and try again");
   char *body = static_cast<char *>(malloc(req->content_len + 1));
   if (!body) return text(req, 503, "Insufficient memory");
   size_t pos = 0;
@@ -504,9 +510,13 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   const char *kind = d["type"] | "";
   const char *error = nullptr;
   uint32_t id = 0;
+  if (strcmp(kind, "provision")) turn.leave();
   if (!strcmp(kind, "provision")) {
+    if (!adaptive::waitForTurn(turn, adaptive::kTurnWaitMs))
+      return text(req, 503, "Gateway is busy; wait a few seconds and try again");
     const char *csv = d["csv"] | "";
     id = adaptive::provision(csv, strlen(csv), error);
+    if (id) turn.handOver();
   } else if (!strcmp(kind, "create_network")) {
     if (!d["profile"].is<uint8_t>() || !d["frequency"].is<uint32_t>() || !d["power"].is<int8_t>() ||
         !d["antenna"].is<int16_t>() || !d["feeder"].is<uint16_t>() || !d["filter"].is<bool>() ||
@@ -520,7 +530,7 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     s.network = d["network"] | uint16_t(0);
     const bool confirmed = !strcmp(d["confirmation"] | "", "CONFIRM");
     id = adaptive::createNetwork(s, confirmed, error);
-    if (!id) return text(req, 400, error ? error : "Command rejected");
+    if (!id) return text(req, error && strstr(error, "busy") ? 503 : 400, error ? error : "Command rejected");
   } else if (!strcmp(kind, "add_client")) {
     return pairingCommand(req, adaptive::PairingAction::ADD, d);
   } else if (!strcmp(kind, "unassign_client")) {

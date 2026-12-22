@@ -221,6 +221,7 @@ void Uplink::reportLearn(unsigned reason) {
 }
 
 void Uplink::finishHeap() {
+  turn_.leave();
   if (!heapActive_) return;
   const auto minimum = heap_.finish();
   Serial.printf("[EAP] heap during sampled_free_min=%u min=%ld sampled_largest_min=%u\n", unsigned(lowestFree_),
@@ -265,6 +266,7 @@ void Uplink::failed(uint64_t now, unsigned reason, const char *label, bool auth)
 }
 
 void Uplink::deferred(uint64_t now, const char *label) {
+  turn_.leave();
   const auto wait = retry_.defer(now);
   status_.reason = 0;
   status_.reasonLabel = label;
@@ -352,16 +354,20 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
       esp_wifi_disconnect();
       phase_ = Phase::Prepare;
       return false;
+    } else if (!turn_.enter()) {
+      return false;  // Another operation is using the memory; try on the next tick.
     } else {
       learnRequested_ = false;
       if (!heapReady()) {
         logHeap("learn-admission", heap_caps_get_minimum_free_size(kHeapCaps));
         Serial.println("[EAP-LEARN] refused: LOW_HEAP");
+        turn_.leave();
         phase_ = Phase::Fallback;
         return false;
       }
       if (!eap::arm()) {
         Serial.println("[EAP-LEARN] refused: no memory for the capture");
+        turn_.leave();
         phase_ = Phase::Fallback;
         return false;
       }
@@ -439,6 +445,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, bool (*heapReady)()) {
     status_.state = "preparing";
     return false;
   }
+  if (!turn_.enter()) return false;  // Another operation is using the memory; try on the next tick.
   if (!heapReady()) {
     logHeap("admission", heap_caps_get_minimum_free_size(kHeapCaps));
     deferred(now, "LOW_HEAP");

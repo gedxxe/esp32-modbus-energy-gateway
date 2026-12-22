@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "adaptive/enterprise_profile.h"
+#include "adaptive/heap_admission.h"
 #include "adaptive/website.h"
 #include <esp_netif.h>
 #include <atomic>
@@ -40,6 +41,7 @@ class Uplink {
   enterprise::Retry retry_;
   EnterpriseStatus status_;
   HeapLowWater heap_;
+  HeapTurn turn_{heapAdmission(), HeapUser::RadiusLogin};  // held from admission to the end of a login
   Phase phase_ = Phase::Fallback;
   uint64_t deadline_ = 0, pskAt_ = 0, cleanupAt_ = 0;
   uint32_t pskDelay_ = 0;

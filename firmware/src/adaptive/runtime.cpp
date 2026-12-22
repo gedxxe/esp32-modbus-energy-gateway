@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <new>
 #include <optional>
+#include "adaptive/heap_admission.h"
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/website.h"
 #include "core/access_settings.h"
@@ -74,6 +75,18 @@ String exportLog() {
 }
 
 namespace adaptive {
+HeapAdmission &heapAdmission() {
+  static HeapAdmission admission;
+  return admission;
+}
+bool waitForTurn(HeapTurn &turn, uint32_t milliseconds) {
+  const uint64_t end = mono() + milliseconds;
+  while (!turn.enter()) {
+    if (mono() >= end) return false;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  return true;
+}
 namespace {
 using namespace adaptive_lora;
 
@@ -760,10 +773,15 @@ void storageTask(void *) {
           break;
         }
         case JobType::WEBSITE_WAKE: break;
-        case JobType::PROVISION: provisionJob(job.id); break;
+        // The sender took the heap turn for these jobs; it ends with the job.
+        case JobType::PROVISION:
+          provisionJob(job.id);
+          heapAdmission().leave(HeapUser::Provisioning);
+          break;
         case JobType::CREATE: {
           std::unique_ptr<PairingJob> request(job.pairing);
           const char *error = createNetworkJob(*request, s);
+          heapAdmission().leave(HeapUser::Pairing);
           setResult(job.id, !error, error ? error : "Network saved. Reboot to activate.");
           break;
         }
@@ -771,13 +789,17 @@ void storageTask(void *) {
           std::unique_ptr<PairingJob> request(job.pairing);
           if (mono() >= request->deadline) {
             Serial.println("[Pairing] request expired in the storage queue");
+            heapAdmission().leave(HeapUser::Pairing);
             break;
           }
           const uint64_t pairingStart = mono();
           auto *reply = new (std::nothrow) PairingReply;
+          if (reply) {
+            reply->id = job.id;
+            reply->error = pairingJob(*request, *reply);
+          }
+          heapAdmission().leave(HeapUser::Pairing);
           if (!reply) break;
-          reply->id = job.id;
-          reply->error = pairingJob(*request, *reply);
           if (request->action != PairingAction::INVENTORY)
             Serial.printf("[Pairing] action=%u position=%u took=%lu ms result=%s\n", unsigned(request->action),
                           unsigned(request->position), (unsigned long)(mono() - pairingStart),
@@ -1273,6 +1295,8 @@ uint32_t consume(uint32_t upTo, const char *&error) {
 uint32_t queuePairing(JobType type, std::unique_ptr<PairingJob> request, const char *&error) {
   error = nullptr;
   if (!request) { error = "pairing_out_of_memory"; return 0; }
+  HeapTurn turn(heapAdmission(), HeapUser::Pairing);
+  if (!waitForTurn(turn, kTurnWaitMs)) { error = "gateway_busy_retry_in_a_few_seconds"; return 0; }
   StorageJob job;
   job.type = type;
   job.id = nextCommand.fetch_add(1);
@@ -1282,6 +1306,7 @@ uint32_t queuePairing(JobType type, std::unique_ptr<PairingJob> request, const c
     error = "storage_queue_full";
     return 0;
   }
+  turn.handOver();  // The storage task ends it after the job.
   return job.id;
 }
 

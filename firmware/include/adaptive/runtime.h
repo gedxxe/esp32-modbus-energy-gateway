@@ -101,6 +101,8 @@ bool status(GatewayStatus &out);
 // Copies one registry position under the snapshot lock.
 bool client(uint16_t position, ClientState &out);
 // Copies the CSV (bounded) and queues verification + NVS write. Returns the id.
+// The caller holds the HeapUser::Provisioning turn and hands it over when the
+// id is not zero; the storage task ends it.
 uint32_t provision(const char *csv, size_t size, const char *&error);
 uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const char *&error);
 enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD, BIND, WEBSITE_FILE };

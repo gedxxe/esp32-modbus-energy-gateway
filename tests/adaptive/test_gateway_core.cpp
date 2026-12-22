@@ -11,6 +11,7 @@
 #include <vector>
 #include "adaptive/enterprise_profile.h"
 #include "adaptive/gateway_provisioning.h"
+#include "adaptive/heap_admission.h"
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
 #include "adaptive/outbox.h"
@@ -895,6 +896,32 @@ static void heapRefusalTests() {
   CHECK(login.fail(now, false, 0) == enterprise::Retry::kFirstDelay);
 }
 
+static void heapAdmissionTests() {
+  HeapAdmission admission;
+  CHECK(admission.enter(HeapUser::Website) && admission.owner() == HeapUser::Website);
+  for (const auto other : {HeapUser::Website, HeapUser::RadiusLogin, HeapUser::Pairing, HeapUser::Provisioning, HeapUser::None})
+    CHECK(!admission.enter(other));
+  CHECK(!admission.leave(HeapUser::Pairing) && !admission.leave(HeapUser::None) && admission.owner() == HeapUser::Website);
+  CHECK(admission.leave(HeapUser::Website) && !admission.leave(HeapUser::Website));
+  {
+    HeapTurn first(admission, HeapUser::Pairing), second(admission, HeapUser::Website);
+    CHECK(first.enter() && first.enter() && first.held() && !second.enter() && !second.held());
+    second.leave();  // Never held: must not end the turn of the first.
+    CHECK(admission.owner() == HeapUser::Pairing);
+    first.leave();
+    CHECK(second.enter() && admission.owner() == HeapUser::Website);
+  }
+  CHECK(admission.owner() == HeapUser::None);  // end of scope
+  {
+    HeapTurn sender(admission, HeapUser::Provisioning);
+    CHECK(sender.enter());
+    sender.handOver();
+  }
+  CHECK(admission.owner() == HeapUser::Provisioning);  // the job of another task still runs
+  HeapTurn next(admission, HeapUser::RadiusLogin);
+  CHECK(!next.enter() && admission.leave(HeapUser::Provisioning) && next.enter());
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -908,6 +935,7 @@ int main() {
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();
+  heapAdmissionTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
+#include "adaptive/heap_admission.h"
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
 #include "adaptive/website_endpoint.h"
@@ -1160,6 +1161,7 @@ bool bind(const Credentials &config, BindingJob &job) {
     const auto encodedFile = doc["lora_credential"].as<JsonString>();
     if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
   }
+  job.file.reset();  // The request holds the copy that is sent.
   if (!length) {
     gw::wipe(body, sizeof(body));
     setState("online", true, "bind_request_capacity");
@@ -1254,6 +1256,9 @@ void task(void *) {
       nextBindAt = 0;
     }
     if (pending || !pacing.ready(seconds())) continue;
+    // Held for this pass of the loop, which starts at most one exchange.
+    HeapTurn turn(heapAdmission(), HeapUser::Website);
+    if (!turn.enter()) continue;
     HeapBlocks heap;
     if (!ensureTlsHeap(heap)) {
       noteHeapSkip(heap);
@@ -1786,11 +1791,16 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   PendingCache persist;
   uint32_t cacheRevision = 0, bindRevision = 0;
   uint16_t bindNode = 0;
+  HeapTurn fileTurn(heapAdmission(), HeapUser::Pairing);
   {
     Lock lock;
     update = std::move(settingsUpdate);
-    bindNode = wantBindNode;
-    wantBindNode = 0;
+    // Creating the Client file needs the pairing tables. Without the turn the
+    // request stays for the next tick; this task never waits for it.
+    if (wantBindNode && fileTurn.enter()) {
+      bindNode = wantBindNode;
+      wantBindNode = 0;
+    }
     bindRevision = revision;
     if (cachePending) {
       persist = std::move(pendingCache);
@@ -1907,6 +1917,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       } else if (eligible) forwardState(bindNode, "bind_card_unavailable");
     }
   }
+  fileTurn.leave();
   uint32_t generation = 0;
   GatewayStatus gateway;
   if (status(gateway) && gateway.configured) generation = gateway.generationTag;
