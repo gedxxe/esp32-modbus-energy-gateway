@@ -1,0 +1,632 @@
+{
+ "name": "Gateway",
+ "role": "gateway",
+ "core0": "Core 0: website, storage, web and screen",
+ "core1": "Core 1: LoRa radio and console",
+ "captions": {
+  "map": "Fig. 1. Address map of the internal RAM of the ESP32-S3 with the Gateway firmware, to scale. SRAM1 is one memory with two addresses, so program code placed in IRAM reduces the data RAM. One allocation cannot span two heap areas.",
+  "blocks": "Fig. 2. Use of the 512 KiB SRAM and the RTC fast heap, grouped by the core that uses each block. Static sizes come from the linked firmware, stacks and queues from the source. The free heap is calculated from the bench value of version 0.2.2 and still needs a board measurement.",
+  "cores": "Fig. 3. Tasks of the two cores with their stacks, and the memory through which the cores exchange data. Arrows show the direction of the data. Every stack is allocated once at start.",
+  "overlap": "Fig. 4. Temporary heap users on top of the idle level. A bar that reaches the grey band can exhaust the heap. The left line applies with an enterprise Wi-Fi login state in memory, the right line without. Compare bar E with the right line, because E contains that state. A website exchange, a login started by the Gateway, pairing and provisioning take turns, so two of them never run together.",
+  "tls": "Fig. 5. Heap held by the TLS part of one HTTPS session with one POST request. Measured on a computer with the pinned SDK sources, its heap allocator and the board configuration. The horizontal axis counts allocator calls, not time."
+ },
+ "idle": {
+  "low": 72200,
+  "high": 82200,
+  "class": "calculated"
+ },
+ "fieldPeak": {
+  "bytes": 50000,
+  "label": "Bench, version 0.2.2, highest use, upper bound"
+ },
+ "static": [
+  {
+   "name": "Record index",
+   "symbols": [
+    "_ZN2gw8adaptive12_GLOBAL__N_16outboxE"
+   ],
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "Finds every stored record without reading flash. Core 0 changes it, the radio looks up",
+    "id": "Mencari setiap catatan tersimpan tanpa membaca flash. Core 0 mengubah, radio mencari"
+   }
+  },
+  {
+   "name": "Log of the last events",
+   "symbols": [
+    "_ZN2gw12_GLOBAL__N_14logsE"
+   ],
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "Text shown on the dashboard",
+    "id": "Teks yang tampil di dashboard"
+   }
+  },
+  {
+   "name": "Upload state per node",
+   "symbols": [
+    "_ZN2gw8adaptive7website12_GLOBAL__N_18forwardsE"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "Next record, holds and refusals of each node",
+    "id": "Catatan berikutnya, jeda, dan penolakan tiap node"
+   }
+  },
+  {
+   "name": "Website changes to store",
+   "symbols": [
+    "_ZN2gw8adaptive7website12_GLOBAL__N_17intentsE"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "Handed from the website task to the storage task",
+    "id": "Diserahkan task website ke task penyimpanan"
+   }
+  },
+  {
+   "name": "Binding check copy",
+   "symbols": [
+    "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "Read back from flash before a new binding is used",
+    "id": "Dibaca ulang dari flash sebelum binding baru dipakai"
+   }
+  },
+  {
+   "name": "Record pages, two",
+   "symbols": [
+    "_ZZN2gw8adaptive12_GLOBAL__N_111storageTaskEPvE4page",
+    "_ZZN2gw12_GLOBAL__N_115adaptiveRecordsEP9httpd_reqE4page"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "16 records each for the dashboard",
+    "id": "Masing-masing 16 catatan untuk dashboard"
+   }
+  },
+  {
+   "name": "Page buffer",
+   "symbols": [
+    "_ZN2gw12_GLOBAL__N_111chunkBufferE"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "Every page and the log leave through it",
+    "id": "Semua halaman dan log keluar lewat buffer ini"
+   }
+  },
+  {
+   "name": "Gateway status, writer and shared copy",
+   "symbols": [
+    "_ZN2gw8adaptive12_GLOBAL__N_15localE",
+    "_ZN2gw8adaptive12_GLOBAL__N_14viewE"
+   ],
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "Written by the radio, copied by the other tasks under a lock",
+    "id": "Ditulis radio, disalin task lain dengan lock"
+   }
+  },
+  {
+   "name": "Gateway status, reader copies",
+   "symbols": [
+    "_ZZN2gw12_GLOBAL__N_114adaptiveStatusEP9httpd_reqE1s",
+    "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s",
+    "_ZZN2gw8adaptive7website12_GLOBAL__N_14taskEPvE7gateway"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "Dashboard, screen and website task",
+    "id": "Dashboard, layar, dan task website"
+   }
+  },
+  {
+   "name": "Console input and status",
+   "symbols": [
+    "_ZZN2gw10serviceWebEvE5input",
+    "_ZZN2gw12_GLOBAL__N_120adaptiveSerialStatusEvE1s"
+   ],
+   "group": "core1",
+   "evidence": "elf",
+   "use": {
+    "en": "Serial console",
+    "id": "Konsol serial"
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "name": "alora-radio",
+   "stack": 12288,
+   "priority": 5,
+   "core": "1",
+   "group": "core1",
+   "evidence": "source",
+   "use": {
+    "en": "LoRa schedule, encryption, radio",
+    "id": "Jadwal LoRa, enkripsi, radio"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "RADIO_STACK = 12288"
+   ]
+  },
+  {
+   "name": "loopTask",
+   "stack": 8192,
+   "priority": 1,
+   "core": "1",
+   "group": "core1",
+   "evidence": "source",
+   "use": {
+    "en": "Serial console",
+    "id": "Konsol serial"
+   }
+  },
+  {
+   "name": "alora-storage",
+   "stack": 8192,
+   "priority": 2,
+   "core": "0",
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Writes and reads records in flash",
+    "id": "Menulis dan membaca catatan di flash"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "STORAGE_STACK = 8192"
+   ]
+  },
+  {
+   "name": "gw-website",
+   "stack": 9216,
+   "priority": 1,
+   "core": "0",
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Sync and uploads over HTTPS, Wi-Fi login",
+    "id": "Sync dan upload lewat HTTPS, login Wi-Fi"
+   },
+   "check": [
+    "firmware/src/adaptive/website.cpp",
+    "\"gw-website\", 9216"
+   ]
+  },
+  {
+   "name": "httpd",
+   "stack": 9216,
+   "priority": 1,
+   "core": "0",
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Dashboard",
+    "id": "Dashboard"
+   },
+   "check": [
+    "firmware/src/web/server.cpp",
+    "c.stack_size = 9216"
+   ]
+  },
+  {
+   "name": "oled",
+   "stack": 4096,
+   "priority": 1,
+   "core": "0",
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Screen",
+    "id": "Layar"
+   },
+   "check": [
+    "firmware/src/app/oled_status.cpp",
+    "\"oled\", 4096"
+   ]
+  },
+  {
+   "name": "wifi",
+   "stack": 6656,
+   "priority": 23,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Wi-Fi driver",
+    "id": "Driver Wi-Fi"
+   }
+  },
+  {
+   "name": "esp_timer",
+   "stack": 8704,
+   "priority": 22,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Timer callbacks",
+    "id": "Callback timer"
+   }
+  },
+  {
+   "name": "sys_evt",
+   "stack": 4608,
+   "priority": 20,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Wi-Fi and IP events",
+    "id": "Event Wi-Fi dan IP"
+   }
+  },
+  {
+   "name": "arduino_events",
+   "stack": 4096,
+   "priority": 19,
+   "core": "1",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Event handlers of the framework",
+    "id": "Penangan event framework"
+   }
+  },
+  {
+   "name": "tcpip",
+   "stack": 4608,
+   "priority": 18,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "TCP/IP stack",
+    "id": "Stack TCP/IP"
+   }
+  },
+  {
+   "name": "ipc0",
+   "stack": 2048,
+   "priority": 24,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Calls from core 1 to core 0",
+    "id": "Panggilan core 1 ke core 0"
+   }
+  },
+  {
+   "name": "idle0",
+   "stack": 1024,
+   "priority": 0,
+   "core": "0",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Idle task and watchdog",
+    "id": "Task idle dan watchdog"
+   }
+  },
+  {
+   "name": "ipc1",
+   "stack": 2048,
+   "priority": 24,
+   "core": "1",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Calls from core 0 to core 1",
+    "id": "Panggilan core 0 ke core 1"
+   }
+  },
+  {
+   "name": "idle1",
+   "stack": 1024,
+   "priority": 0,
+   "core": "1",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Idle task",
+    "id": "Task idle"
+   }
+  },
+  {
+   "name": "Tmr Svc",
+   "stack": 3120,
+   "priority": 1,
+   "core": "any",
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "Software timers of FreeRTOS",
+    "id": "Timer perangkat lunak FreeRTOS"
+   }
+  }
+ ],
+ "queues": [
+  {
+   "name": "Storage jobs",
+   "bytes": 624,
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "Six jobs, core 1 to core 0",
+    "id": "Enam tugas, core 1 ke core 0"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "storageQ = xQueueCreate(6, sizeof(StorageJob))"
+   ]
+  },
+  {
+   "name": "Finished jobs",
+   "bytes": 128,
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "Eight results, core 0 to core 1",
+    "id": "Delapan hasil, core 0 ke core 1"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "completionQ = xQueueCreate(8, sizeof(Completion))"
+   ]
+  },
+  {
+   "name": "Record page",
+   "symbols": [
+    "_ZZN2gw8adaptive12_GLOBAL__N_111storageTaskEPvE4page"
+   ],
+   "group": "core0",
+   "evidence": "elf",
+   "use": {
+    "en": "One page for the dashboard",
+    "id": "Satu halaman untuk dashboard"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "pageQ = xQueueCreate(1, sizeof(RecordPage))"
+   ]
+  }
+ ],
+ "heap": [
+  {
+   "name": "LoRa runtime",
+   "bytes": 32408,
+   "group": "core1",
+   "evidence": "elf",
+   "use": {
+    "en": "Radio driver, session keys and schedule",
+    "id": "Driver radio, kunci sesi, dan jadwal"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "rt = new (std::nothrow) Runtime"
+   ]
+  },
+  {
+   "name": "Client table and its copy",
+   "bytes": 3840,
+   "group": "both",
+   "evidence": "elf",
+   "use": {
+    "en": "240 bytes per Client, twice. The size here is for eight Clients",
+    "id": "240 byte per Client, dua kali. Ukuran di sini untuk delapan Client"
+   },
+   "check": [
+    "firmware/src/adaptive/runtime.cpp",
+    "clientTable = new (std::nothrow) ClientState[population]"
+   ]
+  },
+  {
+   "name": "Screen buffer",
+   "bytes": 1024,
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "128 x 64 pixels",
+    "id": "128 x 64 piksel"
+   },
+   "check": [
+    "firmware/src/app/oled_status.cpp",
+    "Adafruit_SSD1306(128, 64"
+   ]
+  },
+  {
+   "name": "Wi-Fi buffers, fixed",
+   "bytes": 25600,
+   "group": "sdk",
+   "evidence": "source",
+   "use": {
+    "en": "8 receive and 8 transmit buffers of the driver",
+    "id": "8 buffer terima dan 8 buffer kirim milik driver"
+   }
+  }
+ ],
+ "optional": [
+  {
+   "name": "Enterprise Wi-Fi login state",
+   "bytes": 10000,
+   "group": "core0",
+   "evidence": "bench",
+   "use": {
+    "en": "While an 802.1X profile is in use, includes the task wpa2T",
+    "id": "Selama profil 802.1X dipakai, termasuk task wpa2T"
+   }
+  },
+  {
+   "name": "Website certificate",
+   "bytes": 4096,
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Only with a private root CA",
+    "id": "Hanya dengan root CA privat"
+   }
+  },
+  {
+   "name": "Login certificate",
+   "bytes": 4096,
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Only with a CA for the RADIUS server",
+    "id": "Hanya dengan CA untuk server RADIUS"
+   }
+  },
+  {
+   "name": "Cards offered by the website",
+   "bytes": 14528,
+   "group": "core0",
+   "evidence": "source",
+   "use": {
+    "en": "Until they are bound. Dropped when memory is short",
+    "id": "Sampai dipasangkan. Dibuang saat memori sempit"
+   },
+   "check": [
+    "firmware/src/adaptive/website.cpp",
+    "Buffer candidates;"
+   ]
+  }
+ ],
+ "shared": [
+  {
+   "name": "Record index",
+   "symbols": [
+    "_ZN2gw8adaptive12_GLOBAL__N_16outboxE"
+   ],
+   "flow": "0>1"
+  },
+  {
+   "name": "Storage jobs, 6 slots",
+   "bytes": 624,
+   "flow": "1>0"
+  },
+  {
+   "name": "Finished jobs, 8 slots",
+   "bytes": 128,
+   "flow": "0>1"
+  },
+  {
+   "name": "Client table and its copy",
+   "bytes": 3840,
+   "flow": "1>0"
+  },
+  {
+   "name": "Gateway status",
+   "symbols": [
+    "_ZN2gw8adaptive12_GLOBAL__N_14viewE"
+   ],
+   "flow": "1>0"
+  },
+  {
+   "name": "Log of the last events",
+   "symbols": [
+    "_ZN2gw12_GLOBAL__N_14logsE"
+   ],
+   "flow": "both"
+  }
+ ],
+ "overlap": {
+  "axis": 100000,
+  "users": {
+   "tls": {
+    "key": "T",
+    "label": "one website exchange with HTTP client and socket",
+    "bytes": 37888,
+    "group": "core0",
+    "class": "bench",
+    "check": [
+     "firmware/include/adaptive/website_heap.h",
+     "kExchangePeak = 37 * 1024"
+    ]
+   },
+   "page": {
+    "key": "W",
+    "label": "one dashboard page",
+    "bytes": 4100,
+    "group": "core0",
+    "class": "estimate"
+   },
+   "file": {
+    "key": "F",
+    "label": "one open file",
+    "bytes": 4700,
+    "group": "core0",
+    "class": "source"
+   },
+   "rx": {
+    "key": "R",
+    "label": "12 Wi-Fi receive buffers",
+    "bytes": 19200,
+    "group": "sdk",
+    "class": "source",
+    "hatch": "h135"
+   },
+   "eap": {
+    "key": "E",
+    "label": "enterprise Wi-Fi login, counted from the level before the first login",
+    "bytes": 28000,
+    "group": "sdk",
+    "class": "bench",
+    "hatch": "h45"
+   }
+  },
+  "cases": [
+   {
+    "name": "Upload or sync",
+    "users": [
+     "tls"
+    ],
+    "note": "admitted at 50 176 B free"
+   },
+   {
+    "name": "Upload, page and one open file",
+    "users": [
+     "tls",
+     "page",
+     "file"
+    ],
+    "note": "covered by the reserve of 12 288 B"
+   },
+   {
+    "name": "The same with all receive buffers in use",
+    "users": [
+     "tls",
+     "page",
+     "file",
+     "rx"
+    ],
+    "note": "T already contains some of these buffers"
+   },
+   {
+    "name": "The same with a login started by the RADIUS server",
+    "users": [
+     "tls",
+     "page",
+     "file",
+     "rx",
+     "eap"
+    ],
+    "note": "this login cannot ask first"
+   }
+  ]
+ }
+}

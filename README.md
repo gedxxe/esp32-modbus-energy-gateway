@@ -20,7 +20,7 @@ Power meter / gas flow meter → Modbus RTU → Heltec V3.4 Client (Energy Stati
       → durable outbox + local dashboard (AP 192.168.4.1) → CSV export / HTTPS ingest
 ```
 
-[Adaptive v0.2.0 engineering guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Wire v1 protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md)
+[Adaptive v0.2.0 engineering guide](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Wire v1 protocol](docs/NODE_COMPATIBILITY.md) · [Firmware design](docs/ARCHITECTURE.md) · [Memory map](docs/MEMORY.md)
 
 ## Build and test
 

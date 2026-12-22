@@ -14,7 +14,7 @@ Gateway menyediakan dashboard lokal melalui **access point Wi-Fi**. Build Adapti
 
 Gateway Adaptive mengautentikasi seluruh pertukaran Beacon/Request/Grant/DATA/ACK (AES-CCM, tanda tangan P-256, kredensial AL08 terikat profil), mendukung satu Client (point-to-point) atau hingga 128 Client terdaftar (point-to-multipoint), men-decode record aplikasi Client 17/25/29/32 byte dengan codec Client itu sendiri, dan hanya meng-ACK checkpoint daya atau record gas per jam setelah record ditulis dan dibaca ulang dari flash. Dashboard menampilkan Client yang terhubung, data yang diterima beserta waktu capture Client (WIB) dan umur penerimaan di gateway, serta gauge flow meter dengan geometri yang sama dengan firmware Client.
 
-[Catatan engineering Adaptive v0.2.0](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md)
+[Catatan engineering Adaptive v0.2.0](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md) · [Peta memori](docs/id/MEMORY.md)
 
 ## Build dan uji
 

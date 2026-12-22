@@ -109,7 +109,7 @@ The 12 KiB floor is an admission and allocation budget. A first v0.2.2 bench bui
 
 ### Heap admission and retry after the 2026-12-22 rework
 
-These rules replace the 66,304-byte limit and the shared retry above. The limits are derived from host and Client measurements. They have not been measured on a Gateway board.
+These rules replace the 66,304-byte limit and the shared retry above. The limits are derived from host and Client measurements. They have not been measured on a Gateway board. The [memory map](../MEMORY.md) shows every block of the internal RAM.
 
 - One exchange needs 50,176 free bytes: 37 KiB for the peak of one HTTPS session and 12 KiB for the other tasks. A sync also needs a largest block of 17,396 bytes for one full TLS record, and an upload one of 12,276 bytes. In addition, 26 KiB must be free in blocks of at least 2,600 bytes, because many small pieces cannot hold a certificate check. All limits are in `website_heap.h`.
 - A refusal for low memory, or memory that runs out while a connection is opened, waits 10 seconds and leaves the network backoff unchanged. An 802.1X login follows the same rule.
