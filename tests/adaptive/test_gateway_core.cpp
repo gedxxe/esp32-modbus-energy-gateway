@@ -1135,12 +1135,14 @@ struct ForwardingRun {
   website::RefusalStreak streak;
   website::Backoff retry;
   unsigned requests = 0;
+  uint64_t uptime = website::ForwardingHolds::kSettled;  // at second 0 of the run; 0 for a fresh start
   std::vector<StoredRecord> waiting;
   std::vector<uint32_t> accepted, rejected;
   template <typename Server>
   void run(uint64_t from, uint64_t until, Server server) {
     using namespace website;
-    for (uint64_t now = from; now < until; ++now) {
+    for (uint64_t second = from; second < until; ++second) {
+      const uint64_t now = uptime + second;
       if (!retry.ready(now)) continue;
       ForwardingWindow window;
       window.begin(holds.round());
@@ -1311,6 +1313,7 @@ static void backlogTests() {
 
 static void retryScopeTests() {
   using namespace website;
+  constexpr uint64_t start = ForwardingHolds::kSettled;
   // Contract section 10.1, plus the codes it does not name.
   struct Case { int status; const char *code; const char *receipt; Retired retire; bool wait, nodeHeld; uint32_t held; };
   for (const Case &c : std::initializer_list<Case>{
@@ -1332,9 +1335,9 @@ static void retryScopeTests() {
     ForwardingHolds holds;
     StoredRecord r; r.sequence = 5; r.client = 2;
     RefusalStreak streak;
-    const Verdict v = judge(holds, streak, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, 1000);
+    const Verdict v = judge(holds, streak, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, start);
     CHECK(v.retire == c.retire && v.wait == c.wait && holds.nodeHeld(2) == c.nodeHeld);
-    CHECK(holds.until(5) == (c.held ? 1000 + c.held : 0));
+    CHECK(holds.until(5) == (c.held ? start + c.held : 0));
   }
   {
     // Retry-After is honoured for the path and for the record.
@@ -1444,7 +1447,7 @@ static FleetResult fleetDay(uint32_t refusing, uint32_t healthy, std::pair<int, 
     if (now && now % 3600 == 0)
       for (uint32_t n = 0; n < healthy; ++n) { run.add(++sequence, uint16_t(100 + n)); added[sequence] = now; }
     // An accepted live reading shows that the path works.
-    if (now >= nextLive && run.retry.ready(now)) { run.retry.reset(); nextLive = now + spacing; }
+    if (now >= nextLive && run.retry.ready(run.uptime + now)) { run.retry.reset(); nextLive = now + spacing; }
     run.run(now, now + 1, [&](const StoredRecord &r) {
       if (r.client < 100) { ++result.refused; return answer; }
       if (outage && now >= outage && r.client == 100) { outage = 0; return std::make_pair(-1, ""); }
@@ -1511,6 +1514,38 @@ static void refusedNodeTests() {
   wrong = false;  // repaired: all that was kept is delivered
   run.run(24 * 3600, 26 * 3600, server);
   CHECK(run.waiting.empty() && run.accepted.size() == 119);
+}
+
+// Ten starts in a row, 50 minutes each. The counts are in RAM, so each start
+// begins with none; the website wrongly refuses node 2.
+static void restartLoopTests() {
+  using namespace website;
+  const auto server = [](const StoredRecord &r) {
+    return r.client == 2 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  };
+  std::vector<StoredRecord> kept;
+  uint32_t sequence = 100;
+  { ForwardingRun first; for (uint32_t i = 1; i <= 100; ++i) first.add(i, 2); kept = first.waiting; }
+  for (unsigned boot = 0; boot < 10; ++boot) {
+    ForwardingRun run;
+    run.uptime = 0;
+    run.waiting = kept;
+    for (unsigned i = 0; i < 5; ++i) run.add(++sequence, 3);
+    run.run(0, 3000, server);
+    CHECK(run.rejected.empty() && run.accepted.size() == 5 && run.waiting.size() == 100);
+    kept = run.waiting;
+  }
+  // The Gateway stays on: the normal rule applies after the first hour.
+  ForwardingRun run;
+  run.uptime = 0;
+  run.waiting = kept;
+  run.run(0, ForwardingHolds::kSettled, server);
+  CHECK(run.rejected.empty());
+  for (uint32_t hour = 1; hour < 24; ++hour) {
+    run.add(++sequence, 3);
+    run.run(hour * 3600, (hour + 1) * 3600, server);
+  }
+  CHECK(run.rejected.size() == 5 && run.waiting.size() == 95 && run.accepted.size() == 23);
 }
 
 static void refusalStreakTests() {
@@ -1929,6 +1964,7 @@ int main() {
   refusingNodesTests();
   refusedNodeTests();
   refusalPauseTests();
+  restartLoopTests();
   websiteSyncTests();
   serialLineTests();
   heapRefusalTests();

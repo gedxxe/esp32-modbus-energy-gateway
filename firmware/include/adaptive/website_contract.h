@@ -187,9 +187,13 @@ class ForwardingHolds {
   const Round &round() const { return round_; }
   // The website can refuse one node wrongly while it accepts others. After this
   // many records of a node were given up in a row, its next ones are kept until
-  // the website accepts one of them.
+  // the website accepts one of them. The counts are in RAM, so nothing is given
+  // up in the first hour after a start (`uptime` in seconds). Otherwise each
+  // start of a restart loop would give up five more.
   static constexpr uint8_t kRetiredInRow = 5;
-  bool mayRetire(uint16_t node) {
+  static constexpr uint32_t kSettled = 3600;
+  bool mayRetire(uint16_t node, uint64_t uptime) {
+    if (uptime < kSettled) return false;
     if (!nodeId(node)) return true;
     if (retired_[node] >= kRetiredInRow) return false;
     ++retired_[node];
@@ -283,7 +287,8 @@ class RefusalStreak {
   uint8_t count_ = 0;
 };
 
-// Applies one answer to the holds and says what happens to the record.
+// Applies one answer to the holds and says what happens to the record. `now` is
+// the time since the start in seconds.
 struct Verdict {
   Retired retire = Retired::None;
   bool wait = false;        // back off before the next upload of any record
@@ -302,7 +307,7 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
       return {Retired::Accepted, false, 0};
     case Delivery::Reject: {
       const bool answers = streak.refused(record.sequence);  // not everything is refused
-      if (answers && holds.mayRetire(record.client)) return {Retired::Rejected, false, 0};
+      if (answers && holds.mayRetire(record.client, now)) return {Retired::Rejected, false, 0};
       holds.deferRecord(record.sequence, record.client, now, minimum);
       if (!answers) holds.pauseRefusing(now, minimum);
       return {};
