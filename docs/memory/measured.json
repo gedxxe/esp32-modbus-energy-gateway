@@ -1,0 +1,38 @@
+{
+ "code": 73984,
+ "codeInDram": 57600,
+ "data": 26034,
+ "bss": 80240,
+ "dataStart": 1070162176,
+ "bssStart": 1070188216,
+ "heapStart": 1070268456,
+ "heap": [
+  235240,
+  26864,
+  32768,
+  756
+ ],
+ "rtcFastStatic": 7396,
+ "rtcSlowStatic": 7272,
+ "symbols": {
+  "_ZN2gw12_GLOBAL__N_111chunkBufferE": 1024,
+  "_ZN2gw12_GLOBAL__N_14logsE": 3584,
+  "_ZN2gw8adaptive12_GLOBAL__N_110recordPageE": 1108,
+  "_ZN2gw8adaptive12_GLOBAL__N_14viewE": 568,
+  "_ZN2gw8adaptive12_GLOBAL__N_15localE": 568,
+  "_ZN2gw8adaptive12_GLOBAL__N_16outboxE": 33856,
+  "_ZN2gw8adaptive7website12_GLOBAL__N_18forwardsE": 2064,
+  "_ZZN2gw10serviceWebEvE5input": 520,
+  "_ZZN2gw12_GLOBAL__N_112drawAdaptiveEvE1s": 568,
+  "_ZZN2gw12_GLOBAL__N_114adaptiveStatusEP9httpd_reqE1s": 568,
+  "_ZZN2gw12_GLOBAL__N_120adaptiveSerialStatusEvE1s": 568,
+  "_ZZN2gw8adaptive7website11storageTickERNS0_6OutboxEPFPKctmRNS0_12PairingReplyEEE8verified": 1556
+ },
+ "staticByOwner": {
+  "Application": 62280,
+  "Wi-Fi": 18552,
+  "Other libraries": 15677,
+  "Scheduler": 5324,
+  "TCP/IP": 4441
+ }
+}

@@ -70,7 +70,14 @@ bool submit(const Command &c);
 bool snapshot(View &v);
 bool readArchive(uint8_t index, uint8_t out[ArchiveBytes]);
 void logEvent(const char *text);
+#if defined(GATEWAY_STACK_ADAPTIVE)
+// Copies the oldest retained line numbered `position` or later and advances
+// the number. false after the newest line. Start with position 0.
+constexpr size_t kLogLine = 112;
+bool nextLogLine(uint32_t &position, char (&out)[kLogLine]);
+#else
 String exportLog();
+#endif
 void startWeb();
 void serviceWeb();
 } // namespace gw

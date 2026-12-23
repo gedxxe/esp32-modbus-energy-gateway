@@ -26,8 +26,12 @@
 #include <unistd.h>
 #include <new>
 #include <optional>
+#include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "adaptive/pairing_assignments.h"
+#include "adaptive/synced_file.h"
 #include "adaptive/website.h"
+#include "app/runtime.h"
 #include "core/access_settings.h"
 #include "airtime_ledger.h"
 #include "core/bytes.h"
@@ -50,30 +54,74 @@ uint64_t mono() { return uint64_t(esp_timer_get_time()) / 1000; }
 // Bounded engineering event log for /api/logs (same contract as the v1 build).
 namespace {
 SemaphoreHandle_t logMutex = nullptr;
-char logs[32][112]{};
-unsigned logHead = 0, logCount = 0;
+constexpr uint32_t kLogLines = 32;
+char logs[kLogLines][kLogLine]{};
+uint32_t logTotal = 0;  // lines written since boot; line n is in logs[n % kLogLines]
 } // namespace
 void logEvent(const char *text) {
   if (!logMutex || xSemaphoreTake(logMutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
-  snprintf(logs[logHead], sizeof(logs[0]), "%llu ms %s", (unsigned long long)(esp_timer_get_time() / 1000), text);
-  logHead = (logHead + 1) % 32;
-  if (logCount < 32) logCount++;
+  snprintf(logs[logTotal % kLogLines], sizeof(logs[0]), "%llu ms %s",
+           (unsigned long long)(esp_timer_get_time() / 1000), text);
+  ++logTotal;
   xSemaphoreGive(logMutex);
 }
-String exportLog() {
-  String s;
-  s.reserve(4096);
-  if (logMutex && xSemaphoreTake(logMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    for (unsigned i = 0; i < logCount; i++) {
-      s += logs[(logHead + 32 - logCount + i) % 32];
-      s += '\n';
-    }
-    xSemaphoreGive(logMutex);
-  }
-  return s;
+bool nextLogLine(uint32_t &position, char (&out)[kLogLine]) {
+  if (!logMutex || xSemaphoreTake(logMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+  if (logTotal > kLogLines && position < logTotal - kLogLines) position = logTotal - kLogLines;
+  const bool found = position < logTotal;
+  if (found) memcpy(out, logs[position++ % kLogLines], sizeof(out));
+  xSemaphoreGive(logMutex);
+  return found;
 }
 
 namespace adaptive {
+HeapAdmission &heapAdmission() {
+  static HeapAdmission admission;
+  return admission;
+}
+namespace {
+HeapTrace heapTrace;
+void printHeapRow(HeapOp op, const HeapTrace::Row &row) {
+  // -1: not measured. A minimum is measured for exchanges and logins.
+  const auto measured = [](uint32_t bytes) { return bytes == HeapTrace::kUnmeasured ? -1L : long(bytes); };
+  Serial.printf("[Heap] %s n=%lu before free=%lu main=%lu largest=%lu after free=%lu main=%lu largest=%lu "
+                "min=%ld worst_min=%ld worst_largest=%ld\n",
+                heapOpName(op), (unsigned long)row.count, (unsigned long)row.before.free,
+                (unsigned long)row.before.main, (unsigned long)row.before.largest, (unsigned long)row.after.free,
+                (unsigned long)row.after.main, (unsigned long)row.after.largest, measured(row.minimum),
+                measured(row.worstMinimum), measured(row.worstLargest));
+}
+}  // namespace
+HeapSample sampleHeap() {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  HeapSample s;
+  s.free = heap_caps_get_free_size(caps);
+  s.main = heap_caps_get_free_size(MALLOC_CAP_RETENTION);  // Only the main RAM area has this capability.
+  s.largest = heap_caps_get_largest_free_block(caps);
+  return s;
+}
+void noteHeap(HeapOp op, const HeapSample &before, uint32_t minimum) {
+  if (heapTrace.note(op, before, sampleHeap(), minimum)) printHeapRow(op, heapTrace.row(op));
+}
+HeapSpan::HeapSpan(HeapOp op) : op_(op), before_(sampleHeap()) {}
+HeapSpan::~HeapSpan() { noteHeap(op_, before_, HeapTrace::kUnmeasured); }
+void printHeapTrace() {
+  const HeapSample now = sampleHeap();
+  Serial.printf("[Heap] now free=%lu main=%lu largest=%lu min_since_boot=%lu turn=%s\n", (unsigned long)now.free,
+                (unsigned long)now.main, (unsigned long)now.largest,
+                (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                heapUserName(heapAdmission().owner()));
+  for (size_t i = 0; i < size_t(HeapOp::Count); ++i)
+    if (heapTrace.row(HeapOp(i)).count) printHeapRow(HeapOp(i), heapTrace.row(HeapOp(i)));
+}
+bool waitForTurn(HeapTurn &turn, uint32_t milliseconds) {
+  const uint64_t end = mono() + milliseconds;
+  while (!turn.enter()) {
+    if (mono() >= end) return false;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  return true;
+}
 namespace {
 using namespace adaptive_lora;
 
@@ -246,14 +294,14 @@ class FsOutboxFile final : public OutboxFile {
     file_.close();
     const FileStatus status = probe(kOutboxPath, size);
     if (status != FileStatus::Present) return status;
-    file_ = LittleFS.open(kOutboxPath, "r+");
-    return file_ ? FileStatus::Present : FileStatus::Error;
+    return openFile(file_, kOutboxPath, "r+") ? FileStatus::Present : FileStatus::Error;
+  }
+  bool removeUnused() override {
+    file_.close();
+    return noMetadata() && LittleFS.remove(kOutboxPath);
   }
   bool create(size_t bytes) override {
-    size_t ignored = 0;
-    if (probe(kCursorTemp, ignored) != FileStatus::Missing ||
-        probe("/alora/last.tmp", ignored) != FileStatus::Missing ||
-        probe(kStatePath, ignored) != FileStatus::Missing) return false;
+    if (!noMetadata()) return false;
     LittleFS.mkdir("/alora");
     const int fd = exclusiveCreate(kOutboxPath);
     if (fd < 0) return false;
@@ -267,12 +315,10 @@ class FsOutboxFile final : public OutboxFile {
     return ::close(fd) == 0 && written == bytes;
   }
   bool read(size_t offset, uint8_t *bytes, size_t length) override {
-    return file_ && file_.seek(offset) && file_.read(bytes, length) == length;
+    return file_.read(offset, bytes, length);
   }
   bool write(size_t offset, const uint8_t *bytes, size_t length) override {
-    if (!file_ || !file_.seek(offset) || file_.write(bytes, length) != length) return false;
-    file_.flush();
-    return true;
+    return file_.write(offset, bytes, length);
   }
   FileStatus readCursor(uint32_t &value) override {
     return readSequence(kCursorPath, value);
@@ -293,11 +339,10 @@ class FsOutboxFile final : public OutboxFile {
       const FileStatus status = probe(kStatePath, size);
       if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
       if (status == FileStatus::Error) return false;
-      state_ = LittleFS.open(kStatePath, "r+");
-      if (!state_) return false;
+      if (!openFile(state_, kStatePath, "r+")) return false;
     }
     if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
-    return state_.seek(offset) && state_.read(bytes, length) == length;
+    return state_.read(offset, bytes, length);
   }
   bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
     if (!state_) {
@@ -308,14 +353,23 @@ class FsOutboxFile final : public OutboxFile {
         const int fd = exclusiveCreate(kStatePath);
         if (fd < 0 || ::close(fd) != 0) return false;
       }
-      state_ = LittleFS.open(kStatePath, "r+");
+      if (!openFile(state_, kStatePath, "r+")) return false;
     }
-    if (!state_ || !state_.seek(index * length) || state_.write(bytes, length) != length) return false;
-    state_.flush();
-    return true;
+    return state_.write(index * length, bytes, length);
   }
 
  private:
+  static bool commit(FILE *file) { return fsync(fileno(file)) == 0; }
+  static bool openFile(SyncedFile &file, const char *path, const char *mode) {
+    char absolute[64];
+    return absolutePath(path, absolute) && file.open(absolute, mode);
+  }
+  static bool noMetadata() {
+    size_t ignored = 0;
+    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath})
+      if (probe(path, ignored) != FileStatus::Missing) return false;
+    return true;
+  }
   static bool absolutePath(const char *path, char (&absolute)[64]) {
     strlcpy(absolute, kLittleFsMount, sizeof(absolute));
     return strlcat(absolute, path, sizeof(absolute)) < sizeof(absolute);
@@ -353,14 +407,14 @@ class FsOutboxFile final : public OutboxFile {
     uint8_t b[8];
     put32(b, value);
     put32(b + 4, crc32(b, 4));
-    File f = LittleFS.open(temp, "w");
-    if (!f) return false;
-    const bool ok = f.write(b, sizeof(b)) == sizeof(b);
+    // Only a committed file may replace the last good one.
+    SyncedFile f(commit);
+    const bool ok = openFile(f, temp, "w") && f.write(0, b, sizeof(b));
     f.close();
     return ok && LittleFS.rename(temp, path);
   }
 
-  File file_, state_;
+  SyncedFile file_{commit}, state_{commit};  // both stay open
 };
 
 // ----------------------------------------------------------------- shared
@@ -403,6 +457,8 @@ ClientState *clientTable = nullptr;     // Radio worker only (StationSink storag
 ClientState *published = nullptr;       // Copies for HTTP, under viewMutex.
 uint16_t publishedCount = 0;            // Under viewMutex.
 GatewayStatus view;            // Under viewMutex.
+RecordPage recordPage;         // Written by the storage task, see PageTickets.
+PageTickets pageTickets;       // Web server task only.
 StorageStatus storageView;     // Under viewMutex.
 CommandResult result;          // Under viewMutex.
 char *provisionCsv = nullptr;  // Heap, only while a provisioning command is pending.
@@ -722,6 +778,8 @@ const char *websiteFile(uint16_t node, uint32_t generation, PairingReply &reply)
   return pairingJob(job, reply);
 }
 
+constexpr uint64_t kOutboxRetryUs = 60 * 1000000ull;
+
 void storageTask(void *) {
   StorageStatus s;
   static FsOutboxFile file;
@@ -731,13 +789,17 @@ void storageTask(void *) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "archives");
     if (p && partitionErased(p) && LittleFS.format()) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
   }
-  if (!s.mounted) snprintf(s.error, sizeof(s.error), "littlefs_mount_failed");
-  else {
-    outbox.setGuard(lockIndex, unlockIndex, nullptr);
-    if (const char *error = outbox.begin(file)) snprintf(s.error, sizeof(s.error), "%s", error);
-  }
+  outbox.setGuard(lockIndex, unlockIndex, nullptr);
+  bool again = false;
+  const auto openOutbox = [&] {
+    const char *error = s.mounted ? outbox.begin(file) : "littlefs_mount_failed";
+    snprintf(s.error, sizeof(s.error), "%s", error ? error : "");
+    again = error && (!s.mounted || Outbox::retryable(error));
+    outboxReady.store(outbox.online());  // The radio task reads the index only from here on.
+  };
+  openOutbox();
   website::storageInit();
-  outboxReady.store(outbox.online());
+  uint64_t retryAt = nowUs() + kOutboxRetryUs;
   logEvent(outbox.online() ? "Durable outbox online" : "Durable outbox offline; durable records are refused");
   publishStorage(s);
   for (;;) {
@@ -748,7 +810,7 @@ void storageTask(void *) {
           const uint64_t t0 = nowUs();
           Completion c;
           c.key = job.write.key;
-          c.result = website::tagAdmission(job.write.record, job.write.reportsIdentity) ?
+          c.result = website::tagAdmission(outbox, job.write.record, job.write.reportsIdentity) ?
               outbox.admit(job.write.record) : Admit::IO_ERROR;
           if (c.result == Admit::NOT_ADMITTED) website::noteQuota(job.write.record.client);
           const uint32_t took = uint32_t(nowUs() - t0);
@@ -760,10 +822,15 @@ void storageTask(void *) {
           break;
         }
         case JobType::WEBSITE_WAKE: break;
-        case JobType::PROVISION: provisionJob(job.id); break;
+        // The sender took the heap turn for these jobs; it ends with the job.
+        case JobType::PROVISION:
+          provisionJob(job.id);
+          heapAdmission().leave(HeapUser::Provisioning);
+          break;
         case JobType::CREATE: {
           std::unique_ptr<PairingJob> request(job.pairing);
           const char *error = createNetworkJob(*request, s);
+          heapAdmission().leave(HeapUser::Pairing);
           setResult(job.id, !error, error ? error : "Network saved. Reboot to activate.");
           break;
         }
@@ -771,13 +838,19 @@ void storageTask(void *) {
           std::unique_ptr<PairingJob> request(job.pairing);
           if (mono() >= request->deadline) {
             Serial.println("[Pairing] request expired in the storage queue");
+            heapAdmission().leave(HeapUser::Pairing);
             break;
           }
           const uint64_t pairingStart = mono();
+          const HeapSample heapBefore = sampleHeap();
           auto *reply = new (std::nothrow) PairingReply;
+          if (reply) {
+            reply->id = job.id;
+            reply->error = pairingJob(*request, *reply);
+          }
+          heapAdmission().leave(HeapUser::Pairing);
+          noteHeap(HeapOp::Pairing, heapBefore, HeapTrace::kUnmeasured);
           if (!reply) break;
-          reply->id = job.id;
-          reply->error = pairingJob(*request, *reply);
           if (request->action != PairingAction::INVENTORY)
             Serial.printf("[Pairing] action=%u position=%u took=%lu ms result=%s\n", unsigned(request->action),
                           unsigned(request->position), (unsigned long)(mono() - pairingStart),
@@ -818,12 +891,12 @@ void storageTask(void *) {
           break;
         }
         case JobType::READ: {
-          static RecordPage page;
-          page = RecordPage{};
+          RecordPage &page = recordPage;
+          page.count = 0;
           page.ok = outbox.online();
           page.lastSequence = outbox.lastSequence(); page.consumed = outbox.consumed();
           page.oldest = outbox.oldestRetained();
-          GatewayStatus gateway;
+          NetworkStatus gateway;
           const uint32_t generation = status(gateway) ? gateway.generationTag : 0;
           for (uint32_t seq = std::max(job.value + 1, page.oldest ? page.oldest : 1);
                page.ok && seq && seq <= page.lastSequence && page.count < kRecordPage; ++seq) {
@@ -833,10 +906,17 @@ void storageTask(void *) {
                                                                page.identityTags[pos]);
             ++page.count;
           }
-          xQueueOverwrite(pageQ, &page);
+          xQueueOverwrite(pageQ, &job.id);
           break;
         }
       }
+    }
+    if (again && nowUs() >= retryAt) {
+      // One failed read or a short heap at boot is not final. Never formats.
+      if (!s.mounted) s.mounted = LittleFS.begin(false, kLittleFsMount, 6, "archives");
+      openOutbox();
+      retryAt = nowUs() + kOutboxRetryUs;
+      if (outbox.online()) logEvent("Durable outbox online after a repeated attempt");
     }
     website::storageTick(outbox, websiteFile);
     publishStorage(s);
@@ -1156,7 +1236,7 @@ bool start() {
   sessionMutex = xSemaphoreCreateMutex();
   storageQ = xQueueCreate(6, sizeof(StorageJob));
   completionQ = xQueueCreate(8, sizeof(Completion));
-  pageQ = xQueueCreate(1, sizeof(RecordPage));
+  pageQ = xQueueCreate(1, sizeof(uint32_t));
   pairingQ = xQueueCreate(1, sizeof(PairingReply *));
   if (!website::init() || !logMutex || !indexMutex || !viewMutex || !provisionMutex || !sessionMutex ||
       !storageQ || !completionQ || !pageQ || !pairingQ)
@@ -1190,6 +1270,18 @@ bool status(GatewayStatus &out) {
   if (!viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
   out = view;
   out.storage = storageView;
+  xSemaphoreGive(viewMutex);
+  return true;
+}
+bool status(NetworkStatus &out) {
+  if (!viewMutex || xSemaphoreTake(viewMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+  out.configured = view.configured;
+  out.network = view.network;
+  out.gateway = view.gateway;
+  out.population = view.population;
+  out.generationTag = view.generationTag;
+  out.frequencyKhz = view.frequencyKhz;
+  memcpy(out.region, view.region, sizeof(out.region));
   xSemaphoreGive(viewMutex);
   return true;
 }
@@ -1273,6 +1365,8 @@ uint32_t consume(uint32_t upTo, const char *&error) {
 uint32_t queuePairing(JobType type, std::unique_ptr<PairingJob> request, const char *&error) {
   error = nullptr;
   if (!request) { error = "pairing_out_of_memory"; return 0; }
+  HeapTurn turn(heapAdmission(), HeapUser::Pairing);
+  if (!waitForTurn(turn, kTurnWaitMs)) { error = "gateway_busy_retry_in_a_few_seconds"; return 0; }
   StorageJob job;
   job.type = type;
   job.id = nextCommand.fetch_add(1);
@@ -1282,6 +1376,7 @@ uint32_t queuePairing(JobType type, std::unique_ptr<PairingJob> request, const c
     error = "storage_queue_full";
     return 0;
   }
+  turn.handOver();  // The storage task ends it after the job.
   return job.id;
 }
 
@@ -1339,14 +1434,19 @@ void wakeWebsiteStorage() {
   xQueueSend(storageQ, &job, 0);
 }
 
-bool records(uint32_t after, RecordPage &out) {
-  if (!storageQ || !pageQ) return false;
-  xQueueReset(pageQ);
+const RecordPage *records(uint32_t after) {
+  if (!storageQ || !pageQ) return nullptr;
   StorageJob job;
   job.type = JobType::READ;
+  job.id = pageTickets.issue();
   job.value = after;
-  if (xQueueSend(storageQ, &job, 0) != pdTRUE) return false;
-  return xQueueReceive(pageQ, &out, pdMS_TO_TICKS(5000)) == pdTRUE;
+  if (xQueueSend(storageQ, &job, 0) != pdTRUE) return nullptr;
+  const TickType_t start = xTaskGetTickCount(), limit = pdMS_TO_TICKS(5000);
+  const bool ready = pageTickets.answered([&](uint32_t &ticket) {
+    const TickType_t spent = xTaskGetTickCount() - start;
+    return spent < limit && xQueueReceive(pageQ, &ticket, limit - spent) == pdTRUE;
+  });
+  return ready ? &recordPage : nullptr;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
 const char *clientCommit() { return "8da957ce3559611b13aa9241a086476d99b5a55a"; }

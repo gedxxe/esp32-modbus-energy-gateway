@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -111,11 +112,20 @@ def images(gateway_build, client_project):
         yield role, parts
 
 
+def check_gateway_version(source):
+    header = (ROOT / "firmware/include/adaptive/website_contract.h").read_text(encoding="utf-8")
+    version = re.search(r'kVersion\[\] = "([^"]+)"', header).group(1)
+    require(json.loads((source / "gateway.json").read_text(encoding="utf-8"))["version"] == version and
+            f"Flash Gateway ({version} " in (source / "index.html").read_text(encoding="utf-8"),
+            f"flasher/ does not name the Gateway version {version}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client-project", required=True, type=Path, help="pinned Client firmware/ directory")
     args = parser.parse_args()
     source = ROOT / "flasher"
+    check_gateway_version(source)
     target = ROOT / ".build" / "flasher-site"
     gateway_build = ROOT / "firmware" / ".pio" / "build" / "heltec_v3_adaptive"
     plans = dict(images(gateway_build, args.client_project.resolve()))

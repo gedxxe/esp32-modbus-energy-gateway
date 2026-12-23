@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![PlatformIO](assets/badges/platformio.svg) ![Protocol](assets/badges/protocol.svg) ![Board](assets/badges/board.svg)
 
 # Reproducible dependency baseline
@@ -24,6 +22,8 @@ No node_modules, `.pio`, toolchain archives, reference cache, production credent
 The CI workflow provides current build and native-test evidence. Compiled release files are generated artifacts and are intentionally excluded from Git; do not treat an old release manifest as evidence for a newer source commit. Runtime heap/stack watermarks, flash power-fail behavior and RF performance need the hardware acceptance procedure.
 
 ## TLS buffers and custom sdkconfig
+
+The Adaptive uplink uses the ESP-IDF HTTPS client and its public CA bundle. For a server signed by a private CA, provision the long-lived root via `website-ca`. The serving platform and database are deployment choices as long as the HTTPS endpoint in the downloaded credential implements the Gateway API. See [uplink commissioning](COMMISSIONING.md#adaptive-gateway-uplink).
 
 Build the dashboard with `npm ci && npm run build` in `dashboard/`. From the repository root, run the two Adaptive builds and their configuration checks in sequence.
 

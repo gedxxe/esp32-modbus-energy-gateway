@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![PlatformIO](assets/badges/platformio.svg) ![Protocol](assets/badges/protocol.svg) ![Board](assets/badges/board.svg)
 
 # Observed protocol v1 limitations (wire format unchanged)

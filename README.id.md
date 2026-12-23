@@ -2,7 +2,7 @@
 
 Firmware gateway untuk **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, SX1262 onboard, 902–928 MHz) yang menerima data power meter dan flow meter gas dari [firmware Client Energy Station](https://github.com/gedxxe/esp32-modbus-energy) yang berjalan di board Heltec yang sama.
 
-Gateway menyediakan dashboard lokal melalui **access point Wi-Fi**. Pada LoraExperimental v0.2.0, build Adaptive dapat bergabung ke Wi-Fi pabrik sebagai station dan mengirim record Client yang terhubung dengan kartu di situs web Midea. Outbox durable dan unduhan CSV tetap tersedia saat offline.
+Gateway menyediakan dashboard lokal melalui **access point Wi-Fi**. Build Adaptive dapat terhubung ke jaringan Wi-Fi 2,4 GHz sebagai station dan mengirim record Client yang sudah terikat ke kartu melalui endpoint API Gateway HTTPS dalam file kredensial yang diunduh. Outbox durable dan unduhan CSV tetap tersedia saat offline.
 
 ## Dua stack radio, satu pemilik per image
 
@@ -14,7 +14,7 @@ Gateway menyediakan dashboard lokal melalui **access point Wi-Fi**. Pada LoraExp
 
 Gateway Adaptive mengautentikasi seluruh pertukaran Beacon/Request/Grant/DATA/ACK (AES-CCM, tanda tangan P-256, kredensial AL08 terikat profil), mendukung satu Client (point-to-point) atau hingga 128 Client terdaftar (point-to-multipoint), men-decode record aplikasi Client 17/25/29/32 byte dengan codec Client itu sendiri, dan hanya meng-ACK checkpoint daya atau record gas per jam setelah record ditulis dan dibaca ulang dari flash. Dashboard menampilkan Client yang terhubung, data yang diterima beserta waktu capture Client (WIB) dan umur penerimaan di gateway, serta gauge flow meter dengan geometri yang sama dengan firmware Client.
 
-[Catatan engineering Adaptive v0.2.0](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md)
+[Catatan engineering Adaptive v0.2.0](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md) · [Hardware](docs/HARDWARE.md) · [Protokol wire v1](docs/NODE_COMPATIBILITY.md) · [Peta memori](docs/id/MEMORY.md)
 
 ## Build dan uji
 
@@ -39,12 +39,14 @@ python3 tools/test_client_gateway_compatibility.py --client-repo <esp32-modbus-e
 ## Cara pakai Gateway Adaptive
 
 1. Buka [flasher USB](https://gedxxe.github.io/esp32-modbus-energy-gateway/) di Chrome atau Edge desktop. Flash Gateway, lalu flash setiap Client dengan firmware Client yang sama.
-2. Sambungkan ke Wi-Fi `Midea-Gateway-XXXX` (terbuka saat setup pertama) dan buka http://192.168.4.1. Di **Provisioning → Akses gateway**, atur password Wi-Fi dan kode akses yang tetap. Di **Provisioning**, pilih **Buat jaringan**, atur profil RF dan kapasitas, lalu pilih **Tambah Client** dan unduh filenya. Reboot Gateway untuk mengaktifkan jaringan.
+2. Sambungkan ke access point lokal Gateway (terbuka saat penyiapan awal) dan buka alamat dashboard yang ditampilkan di terminal serial saat boot. Di **Provisioning → Akses gateway**, atur password Wi-Fi dan kode akses yang tetap. Di **Provisioning**, pilih **Buat jaringan**, atur profil RF dan kapasitas, lalu pilih **Tambah Client** dan unduh filenya. Reboot Gateway untuk mengaktifkan jaringan.
 3. Di panel LoRa Client, unggah file tersebut, pilih Adaptive-LoRa, simpan dan reboot. Hapus file unduhan. Biarkan kedua board menyala. Untuk jaringan baru dengan profil Indonesia, tunggu sekitar 61 menit setelah board terakhir menyala, atau tekan "Lewati tunggu" di dashboard masing-masing jika radio itu tidak memancar dalam satu jam terakhir. Reboot melanjutkan sisa waktu tunggu, tidak mengulang dari awal.
 
 Untuk memasangkan Client lain nanti, pilih **Tambah Client** lagi. Cara menjalankan flasher lokal dan opsi CSV lanjutan ada di [panduan commissioning](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md#12-browser-flash-and-pairing).
 
-Untuk mengaktifkan pengiriman ke situs web, buka **Situs web**, unggah `gateway_credentials.json` dari kartu Gateway, masukkan pengaturan Wi-Fi pabrik, lalu tunggu sinkronisasi pertama. Di **Provisioning**, pilih kartu yang tersedia saat menambah Client, atau hubungkan kartu ke Client yang sudah dipasangkan setelah koneksi kembali.
+Untuk mengaktifkan pengiriman ke situs web, unggah `gateway_credentials.json` yang telah diunduh melalui tab **Situs web**. Untuk WPA2-Personal, isi SSID dan kata sandi di pengaturan Wi-Fi pada tab tersebut. Untuk WPA2-Enterprise dengan PEAP/MSCHAPv2, jalankan perintah serial `wifi-enterprise` dan masukkan nama jaringan saat diminta mengisi SSID.
+
+Gateway memakai bundel CA publik bawaan secara default. Jika endpoint memakai CA privat, pasang sertifikat root CA berumur panjang dengan `website-ca`. Sertifikat server yang berumur pendek tetap disajikan oleh server. Setelah sinkronisasi pertama, pilih kartu yang tersedia saat menambah Client di **Provisioning**, atau hubungkan kartu ke Client yang sudah dipasangkan. Lihat [panduan penyiapan uplink Adaptive Gateway](docs/COMMISSIONING.md#adaptive-gateway-uplink).
 
 ## Batasan penting
 

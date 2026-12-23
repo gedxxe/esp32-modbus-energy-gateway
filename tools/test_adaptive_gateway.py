@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Native tests of the Adaptive Gateway application layer.
 
-Compiles tests/adaptive/test_gateway_core.cpp with the production headers in
+Compiles the tests in tests/adaptive with the production headers in
 firmware/include/adaptive, the vendored Client codec (StationContract) and the
 vendored Adaptive-LoRa security/config sources, for both scheduler selectors.
 Requires a POSIX g++ 9+ (WSL on Windows) and Mbed TLS 3.6.6 sources.
@@ -40,6 +40,11 @@ def main():
     subprocess.run(["g++", *cxx_flags(args.sanitize), *includes,
                     str(ROOT / "tests/adaptive/test_airtime_ledger.cpp"), "-o", str(ledger)], check=True)
     subprocess.run([str(ledger)], check=True)
+    # Fixed seeds. For others: BINARY FIRST COUNT [SLOTS DAYS]
+    faults = build / f"outbox-faults{'-san' if args.sanitize else ''}"
+    subprocess.run(["g++", *cxx_flags(args.sanitize), "-O2", "-DADAPTIVE_LORA_SCHEDULER=1", *includes,
+                    str(ROOT / "tests/adaptive/test_outbox_faults.cpp"), "-o", str(faults)], check=True)
+    subprocess.run([str(faults)], check=True)
     for rule in (1, 0):
         binary = build / f"gateway-core-s{rule}{'-san' if args.sanitize else ''}"
         cmd = ["g++", *cxx_flags(args.sanitize), f"-DADAPTIVE_LORA_SCHEDULER={rule}", *includes,

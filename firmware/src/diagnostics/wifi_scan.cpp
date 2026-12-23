@@ -4,8 +4,13 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 
+// Bench diagnostic only. Scan another SSID with
+// build_flags = ... -D GATEWAY_SCAN_SSID=\"Name\"
+#ifndef GATEWAY_SCAN_SSID
+#define GATEWAY_SCAN_SSID "Midea"
+#endif
 namespace {
-constexpr char kSsid[] = "Midea";
+constexpr char kSsid[] = GATEWAY_SCAN_SSID;
 constexpr unsigned kScanCount = 3;
 constexpr int kUnknownPmf = -1;
 constexpr size_t kInformationElements = 36;  // MAC header and beacon fixed fields

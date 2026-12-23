@@ -1,15 +1,26 @@
 # Gateway development status
 
-Updated: 2026-11-10. This file describes the source, not the status of installed hardware.
+This file records the source baseline and available verification evidence.
 
-## Current gateway baseline
+## Adaptive gateway baseline
+
+- The Heltec WiFi LoRa 32 V3.4 builds run either Energy Station wire v1 (`heltec_v3`) or Adaptive-LoRa wire v7 (`heltec_v3_adaptive` and `heltec_v3_adaptive_rotation`).
+- Adaptive builds keep the local AP and dashboard active while the station joins a 2.4 GHz WPA2-Personal network or a WPA2-Enterprise PEAP/MSCHAPv2 network. Set the Personal SSID under **Website → Factory Wi-Fi** or enter the Enterprise SSID at the `wifi-enterprise` prompt.
+- The Adaptive durable outbox forwards to the compatible HTTPS Gateway API endpoint in the downloaded Gateway credential. The Gateway uses its public CA bundle by default. For private HTTPS, install the long-lived root CA with `website-ca` and leave the short-lived leaf on the server. Follow the [uplink commissioning guide](docs/COMMISSIONING.md#adaptive-gateway-uplink).
+
+## Gateway stability rework, v0.3.1 (2026-12-23, branch `LoraExperimentalv0.3.1`)
+
+- Heap use, retry rules, outbox recovery, 802.1X failure counting and the network clock were reworked. The rules are in [the Adaptive Gateway notes](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md#forwarding-rules-audit-fix-2026-12-16).
+- Evidence: host tests, and in CI the linked images with their stack, flash layout and memory checks. The final image ran for four minutes on one bench board without a Client ([values](docs/VERIFICATION.md)). `main` publishes the Adaptive image in the browser flasher.
+- Open: records of a Client over LoRa to the website, the time a storage pass takes while records are moved, the DHCP time server on the site network, power cuts and 24 hours of operation. See the [board checks](docs/BOARD_CHECKS.md).
+
+## Historical wire-v1 baseline (2026-11-10)
 
 - Gateway `main`: `8f95c0e542bb4a198256cf235ce86c9bb8824efd` (merged PR #6, 2026-11-07).
-- PlatformIO target (2026-12-14): `heltec_wifi_lora_32_V3` (Heltec WiFi LoRa 32 V3.4, ESP32-S3, onboard SX1262); environments `heltec_v3`, `heltec_v3_adaptive`, `heltec_v3_adaptive_rotation`. The earlier ESP32-C3 + Ra-01SH target is retired (`backup-main`).
+- PlatformIO target: ESP32-C3 + Ra-01SH, preserved on `backup-main` after the Heltec retarget.
 - LoRa: Energy Station v1, per-node HMAC keys, session/replay checks, ACK scheduling, CAD before POLL, and bounded queues.
 - Storage: local config/sequence banks, up to 64 immutable checkpoint records, and 64 retained node/session sequence entries.
-- Dashboard: local ESP32 Wi-Fi AP + HTTP server. No gateway Wi-Fi STA, PostgreSQL uplink, or Midea website API is implemented.
-- The current build does not target the proposed Heltec ESP32-S3 SX1262 V3 gateway.
+- Dashboard: local ESP32 Wi-Fi AP and HTTP server. Station Wi-Fi and the website uplink arrived in later Adaptive firmware.
 
 ## Client reference
 
@@ -26,12 +37,11 @@ https://github.com/gedxxe/esp32-modbus-energy-gateway/actions/runs/42379551625
 
 This confirms the configured software checks for that commit, not a physical gateway test.
 
-Open work:
+Open work for this baseline:
 1. Test compatibility against the newest client source without changing LoRa v1 wire semantics.
 2. Measure ACK backlog with the configured client intervals and actual number of nodes.
 3. Validate gateway/node communication, restart handling, archive storage, and radio behavior with physical devices.
 4. Plan capacity/recovery for 64 archive records and 64 sequence ledger entries before long-term use.
-5. Implement Heltec board support and website uplink only as separately reviewed changes; neither exists in this baseline.
 
 Documentation cleanup is separate from firmware fixes. Do not merge a wording-only change with radio, storage, or board modifications.
 

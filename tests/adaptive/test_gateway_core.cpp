@@ -9,14 +9,24 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "adaptive/clock_policy.h"
+#include "adaptive/enterprise_profile.h"
 #include "adaptive/gateway_provisioning.h"
+#include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
 #include "core/access_settings.h"
 #include "adaptive/pairing.h"
+#include "adaptive/node_identity.h"
 #include "adaptive/outbox.h"
+#include "adaptive/record_page.h"
 #include "adaptive/station_sink.h"
+#include "adaptive/synced_file.h"
+#include "adaptive/uplink_policy.h"
 #include "adaptive/website_contract.h"
+#include "adaptive/website_error.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
+#include "web/chunk_writer.h"
 #include "web/serial_line.h"
 
 using namespace gw::adaptive;
@@ -243,6 +253,619 @@ struct Harness {
     return StationSink::deliver(&sink, p);
   }
 };
+
+// The RAM index keeps no sequence number per slot; it derives the number from
+// the high-water mark. Compare it with a reference that stores the numbers.
+static void outboxIndexTests() {
+  CHECK(sizeof(Outbox) <= 34 * 1024);
+  constexpr size_t slots = 16;
+  static Outbox box;
+  uint32_t random = 0x2545F491;
+  const auto next = [&](uint32_t limit) {
+    random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+    return random % limit;
+  };
+  for (unsigned round = 0; round < 40; ++round) {
+    MemoryFile f;
+    CHECK(box.begin(f, slots) == nullptr);
+    std::map<uint32_t, StoredRecord> kept;  // sequence -> record still in its slot
+    uint32_t hour = 0;
+    for (unsigned step = 0; step < 200; ++step) {
+      const unsigned action = next(10);
+      if (action < 6) {
+        const auto r = stored(uint16_t(2 + next(3)), bytes(gas(DAY + hour / 24, uint8_t(hour % 24), hour)));
+        ++hour;
+        f.failWrite = next(12) == 0;
+        const Admit result = box.admit(r);
+        if (f.failWrite && result == Admit::IO_ERROR) { f.failWrite = false; continue; }
+        f.failWrite = false;
+        CHECK(result == Admit::STORED || result == Admit::FULL || result == Admit::NOT_ADMITTED);
+        if (result != Admit::STORED) continue;
+        const uint32_t seq = box.lastSequence();
+        kept[seq] = r;
+        if (seq > slots) kept.erase(seq - uint32_t(slots));
+      } else if (action < 9) {
+        const uint32_t span = box.lastSequence() - box.consumed();
+        CHECK(box.consume(box.consumed() + (span ? next(span + 1) : 0)));
+      } else CHECK(box.begin(f, slots) == nullptr);  // reboot
+      size_t open = 0;
+      for (const auto &k : kept) {
+        open += k.first > box.consumed();
+        app::Record decoded;
+        CHECK(app::decode(k.second.bytes, k.second.length, decoded));
+        CHECK(box.lookup(recordKey(k.second.client, k.second.generation, decoded),
+                         crc32(k.second.bytes, k.second.length)) == Lookup::SAME);
+      }
+      CHECK(box.unconsumed() == open && box.stored() == kept.size());
+      CHECK(box.oldestRetained() == (kept.empty() ? 0 : kept.begin()->first));
+    }
+  }
+  // A damaged slot of the active range is not indexed, and a slot that still
+  // holds the previous lap is not mistaken for the current number.
+  MemoryFile f;
+  CHECK(box.begin(f, slots) == nullptr);
+  for (uint32_t i = 0; i < 20; ++i) {
+    CHECK(box.admit(stored(2, bytes(gas(DAY, uint8_t(i), i)))) == Admit::STORED);
+    if (i < 12) CHECK(box.consume(i + 1));
+  }
+  uint8_t old[kSlotBytes];
+  encodeSlot([&] { auto r = stored(2, bytes(gas(DAY, 2, 2))); r.sequence = 3; return r; }(), old);
+  memcpy(f.data.data() + 2 * kSlotBytes, old, sizeof(old));  // slot 2 should hold 19
+  f.data[5 * kSlotBytes + 30] ^= 1;                          // slot 5 holds 6, consumed
+  CHECK(box.begin(f, slots) == nullptr && box.lastSequence() == 20 && box.consumed() == 12);
+  StoredRecord r;
+  CHECK(box.inspect(19, r) == SlotRead::Damaged && box.inspect(20, r) == SlotRead::Valid && r.sequence == 20);
+  CHECK(box.unconsumed() == 7 && box.oldestRetained() == 5);
+  // Without the high-water file the mark grows while the scan runs.
+  f.last = 0;
+  CHECK(box.begin(f, slots) == nullptr && box.lastSequence() == 20 && box.unconsumed() == 7 && box.oldestRetained() == 5);
+}
+
+// Every write is one step; after `left` steps the power is gone.
+struct PowerFile final : OutboxFile {
+  MemoryFile inner;
+  unsigned left = UINT32_MAX;
+  bool torn = false;
+  bool step() { if (!left) return false; --left; return true; }
+  FileStatus open(size_t &size) override { return inner.open(size); }
+  // Creation in four writes; the file keeps what was written before the cut.
+  bool create(size_t n) override {
+    if (!step()) return false;
+    inner.create(0);
+    for (unsigned part = 1; part <= 4; ++part) {
+      if (!step()) return false;
+      inner.data.assign(n * part / 4, 0);
+    }
+    return true;
+  }
+  bool removeUnused() override {
+    if (inner.cursorExists || inner.last || !inner.metadata.empty() || !step()) return false;
+    inner.exists = false;
+    inner.data.clear();
+    return true;
+  }
+  bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override {
+    if (step()) return inner.write(o, b, n);
+    if (torn) { torn = false; inner.write(o, b, n / 2); }
+    return false;
+  }
+  FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return step() && inner.writeCursor(v); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return inner.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return step() && inner.writeState(i, b, n); }
+  FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
+  bool writeLast(uint32_t v) override { return step() && inner.writeLast(v); }
+};
+static app::Record gasNumber(uint32_t n) { return gas(DAY + n / 24, uint8_t(n % 24), n); }
+
+// The file system takes the bytes but cannot commit them.
+static bool commits = true;
+struct RingFile final : OutboxFile {
+  static constexpr const char *path = "outbox-commit-test.tmp";
+  MemoryFile rest;
+  SyncedFile ring{[](FILE *) { return commits; }};
+  ~RingFile() override { ring.close(); std::remove(path); }
+  FileStatus open(size_t &size) override {
+    if (!ring && !ring.open(path, "w+b")) return FileStatus::Error;
+    size = ring.size();
+    return size ? FileStatus::Present : FileStatus::Missing;
+  }
+  bool create(size_t n) override { const std::vector<uint8_t> zero(n); return ring.write(0, zero.data(), n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return ring.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return ring.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return rest.writeState(i, b, n); }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return rest.writeLast(v); }
+};
+static void failedCommitTests() {
+  RingFile file;
+  static Outbox box;
+  CHECK(box.begin(file, 16) == nullptr);
+  const auto record = stored(2, bytes(gasNumber(1)));
+  commits = false;
+  CHECK(box.admit(record) == Admit::IO_ERROR && !box.unsent());  // so the node keeps it
+  uint8_t slot[kSlotBytes];
+  CHECK(file.ring.read(0, slot, sizeof(slot)) && slot[0] == 'G');  // a readback alone would have passed
+  CHECK(!file.ring.write(16 * kSlotBytes, slot, 1) && file.ring.size() == 16 * kSlotBytes);
+  commits = true;
+  CHECK(box.admit(record) == Admit::STORED && box.unsent() == 1);
+  CHECK(!file.ring.read(100 * kSlotBytes, slot, sizeof(slot)));
+  file.ring.close();
+  CHECK(!file.ring && !file.ring.write(0, slot, 1) && !file.ring.read(0, slot, 1));
+}
+
+// Storage pass of the firmware, reduced to nodes that cannot deliver.
+static uint32_t storagePass(Outbox &box, uint16_t stuckNode, uint16_t lastStuckNode = 0) {
+  uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
+  bool leading = true;
+  for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence() && (leading || seq == release + 1); ++seq) {
+    SlotState state;
+    CHECK(box.readState(seq, state));
+    release = Outbox::contiguousRelease(release, seq, state.retired);
+    StoredRecord r;
+    if (state.retired != Retired::None || !leading) continue;
+    CHECK(box.read(seq, r));
+    leading = (r.client == stuckNode || (r.client > stuckNode && r.client <= lastStuckNode)) && count < website::kWindow;
+    if (leading) stuck[count++] = seq;
+  }
+  CHECK(box.consume(release));
+  if (!box.crowdedByFinished()) return 0;
+  for (uint32_t i = 0; i < count; ++i) CHECK(box.relocate(stuck[i]) == Admit::STORED);
+  return count;
+}
+
+static void stuckNodeTests() {
+  static Outbox box;
+  static MemoryFile f;
+  CHECK(box.begin(f) == nullptr);
+  // Node 2 has no binding; node 3 delivers at once.
+  uint32_t kept = 0, refused = 0, moves = 0;
+  for (uint32_t n = 0; n < 5000; ++n) {
+    if (n % 3 == 0) {
+      auto r = stored(2, bytes(gasNumber(n)));
+      r.session = n; r.identityTag = 0xCAFE0000 + n;
+      const Admit a = box.admit(r);
+      CHECK(a == (kept < kOutboxSlots / 2 ? Admit::STORED : Admit::NOT_ADMITTED));
+      if (a == Admit::STORED) {
+        ++kept;
+        if (n == 0) { SlotState s; s.attachment = 0x1234; CHECK(box.updateState(box.lastSequence(), s)); }
+      }
+    } else {
+      const Admit a = box.admit(stored(3, bytes(gasNumber(n))));
+      if (a != Admit::STORED) { ++refused; continue; }
+      SlotState s; s.retired = Retired::Accepted;
+      CHECK(box.updateState(box.lastSequence(), s));
+    }
+    while (const uint32_t count = storagePass(box, 2)) moves += count;
+    if (n % 1000 == 999) CHECK(box.begin(f) == nullptr);  // reboot
+  }
+  CHECK(refused == 0 && kept == kOutboxSlots / 2 && box.unsent() == kept && moves > 0);
+  std::map<uint32_t, StoredRecord> found;
+  for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+    SlotState s; StoredRecord r;
+    CHECK(box.readState(seq, s) && box.read(seq, r));
+    if (s.retired != Retired::None) continue;
+    CHECK(r.client == 2 && r.identityTag == 0xCAFE0000 + r.session && s.attachment == (r.session ? 0u : 0x1234u));
+    const auto expected = bytes(gasNumber(r.session));
+    CHECK(r.length == expected.size() && !memcmp(r.bytes, expected.data(), r.length));
+    found[r.session] = r;
+  }
+  CHECK(found.size() == kept);
+
+  // Several nodes that cannot deliver do not shut out a healthy one.
+  static MemoryFile many;
+  CHECK(box.begin(many) == nullptr);
+  for (uint32_t n = 0; n < 3000; ++n) box.admit(stored(uint16_t(10 + n % 3), bytes(gasNumber(n / 3))));
+  CHECK(box.admit(stored(10, bytes(gasNumber(2000)))) == Admit::NOT_ADMITTED);
+  CHECK(box.admit(stored(3, bytes(gasNumber(0)))) == Admit::STORED);
+
+  // Power loss before each write, and halfway through a slot write.
+  for (unsigned torn = 0; torn < 2; ++torn) {
+    for (unsigned at = 0; at < 6; ++at) {
+      PowerFile p;
+      CHECK(box.begin(p, 16) == nullptr);
+      auto r = stored(2, bytes(gasNumber(7)));
+      r.identityTag = 77;
+      CHECK(box.admit(r) == Admit::STORED);
+      SlotState s; s.attachment = 99;
+      CHECK(box.updateState(1, s));
+      CHECK(box.admit(stored(3, bytes(gasNumber(8)))) == Admit::STORED);
+      p.left = at; p.torn = torn;
+      const Admit moved = box.relocate(1);
+      CHECK((moved == Admit::STORED) == (at >= 4));
+      p.left = UINT32_MAX;
+      for (unsigned again = 0; again < 2; ++again) {
+        CHECK(box.begin(p, 16) == nullptr);
+        unsigned copies = 0;
+        for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+          StoredRecord c; SlotState cs;
+          CHECK(box.readState(seq, cs));
+          if (cs.retired != Retired::None || !box.read(seq, c) || c.client != 2) continue;
+          ++copies;
+          CHECK(cs.attachment == 99 && c.identityTag == 77 && c.session == r.session && c.uptimeS == r.uptimeS &&
+                c.generation == r.generation && !memcmp(c.bytes, r.bytes, sizeof(r.bytes)));
+        }
+        CHECK(copies >= 1 && copies <= 2 && (!again || copies == 1));
+        // The next pass finishes the move without a further copy.
+        SlotState first;
+        if (box.readState(1, first) && first.retired == Retired::None) CHECK(box.relocate(1) == Admit::STORED);
+      }
+      CHECK(box.lastSequence() == 3);
+      CHECK(box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
+      CHECK(box.readState(box.lastSequence(), s) && !s.attachment);
+    }
+    PowerFile p;  // interrupted before the slot: the next record takes the number
+    CHECK(box.begin(p, 16) == nullptr && box.admit(stored(2, bytes(gasNumber(7)))) == Admit::STORED);
+    SlotState s; s.attachment = 99;
+    CHECK(box.updateState(1, s));
+    p.left = 1; p.torn = torn;
+    CHECK(box.relocate(1) == Admit::IO_ERROR);
+    p.left = UINT32_MAX;
+    CHECK(box.begin(p, 16) == nullptr && box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
+    CHECK(box.readState(2, s) && !s.attachment);
+  }
+}
+
+// Records that cannot leave are moved again and again. Two nodes that fill
+// their share must not turn each record of a healthy node into many writes.
+static void moveCostTests() {
+  static Outbox box;
+  for (uint16_t blocked = 1; blocked <= 2; ++blocked) {
+    MemoryFile f;
+    CHECK(box.begin(f, 256) == nullptr);
+    uint32_t delivered = 0, refused = 0, moves = 0;
+    for (uint32_t n = 0; n < 3000; ++n) {
+      const auto content = bytes(gasNumber(n));
+      for (uint16_t node = 2; node < 2 + blocked; ++node) box.admit(stored(node, content));
+      if (box.admit(stored(9, content)) == Admit::STORED) {
+        SlotState s; s.retired = Retired::Accepted;
+        CHECK(box.updateState(box.lastSequence(), s));
+        delivered += n >= 1000;
+      } else ++refused;
+      while (const uint32_t count = storagePass(box, 2, uint16_t(1 + blocked))) moves += n >= 1000 ? count : 0;
+    }
+    CHECK(!refused && delivered == 2000 && box.unsent() >= 128u * blocked - 64);
+    CHECK(moves <= (blocked == 1 ? 2 : 7) * delivered);
+  }
+}
+
+// A move that failed after the copy was written is finished by the next pass.
+// The hold belongs to that copy, not to a record stored in the meantime.
+static void interruptedMoveTests() {
+  static Outbox box;
+  MemoryFile f;
+  CHECK(box.begin(f, 16) == nullptr);
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+  website::ForwardingHolds holds;
+  holds.deferRecord(1, 2, 0);
+  f.failMetadata = true;
+  uint32_t copy = 0;
+  CHECK(box.relocate(1, &copy) == Admit::IO_ERROR);
+  f.failMetadata = false;
+  CHECK(box.admit(stored(3, bytes(gasNumber(1)))) == Admit::STORED);
+  CHECK(box.relocate(1, &copy) == Admit::STORED && copy == 2 && box.lastSequence() == 3);
+  holds.moved(1, copy);
+  CHECK(holds.until(2) && !holds.until(3));
+}
+
+static void damagedStateTests() {
+  static Outbox box;
+  PowerFile p;
+  CHECK(box.begin(p, 16) == nullptr);
+  for (uint32_t n = 0; n < 3; ++n) CHECK(box.admit(stored(uint16_t(2 + n), bytes(gasNumber(n)))) == Admit::STORED);
+  SlotState s;
+  s.retired = Retired::Accepted;
+  CHECK(box.updateState(1, s) && box.updateState(3, s));
+  p.inner.metadata[4] ^= 1;  // row of record 1
+  CHECK(box.begin(p, 16) == nullptr);
+  CHECK(box.inspectState(1, s) == SlotRead::Damaged && box.inspectState(3, s) == SlotRead::Valid);
+  CHECK(!box.noteDamagedState(1) && !box.noteDamagedState(1) && box.inspectState(1, s) == SlotRead::Damaged);
+  CHECK(box.noteDamagedState(1) && box.inspectState(1, s) == SlotRead::Valid && s.retired == Retired::None);
+  StoredRecord r;
+  CHECK(box.read(1, r) && box.readState(3, s) && s.retired == Retired::Accepted);
+  // The row is damaged between the answer of the website and the completion.
+  {
+    PowerFile q;
+    CHECK(box.begin(q, 16) == nullptr);
+    for (uint32_t n = 0; n < 4; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+    s = {};
+    s.attachment = 0x77;
+    for (uint32_t seq = 1; seq <= 3; ++seq) {
+      CHECK(box.updateState(seq, s));
+      q.inner.metadata[(seq - 1) * kOutboxStateBytes + 4] ^= 1;
+      CHECK(box.inspectState(seq, s) == SlotRead::Damaged);
+      s.attachment = 0x77;
+    }
+    unsigned saved = 0;
+    CHECK(!website::writeResult(box, 1, Retired::Rejected, false, [&] { ++saved; return false; }));
+    CHECK(box.inspectState(1, s) == SlotRead::Damaged);  // the diagnostics come first
+    CHECK(website::writeResult(box, 1, Retired::Accepted, false, [&] { ++saved; return true; }) && saved == 2);
+    CHECK(website::writeResult(box, 2, Retired::Rejected, false, [] { return true; }));
+    CHECK(website::writeResult(box, 3, Retired::None, true, [] { return true; }));
+    CHECK(box.readState(1, s) && s.retired == Retired::Accepted);
+    CHECK(box.readState(2, s) && s.retired == Retired::Rejected);
+    CHECK(box.readState(3, s) && s.retired == Retired::None && s.profileMismatch);
+    CHECK(box.consume(2) && box.consumed() == 2);  // the cursor passes them and the next record is there
+    StoredRecord next;
+    CHECK(box.read(4, next) && box.readState(4, s) && s.retired == Retired::None);
+    q.left = 0;  // no write possible: reported, and repeated later
+    CHECK(!website::writeResult(box, 4, Retired::Accepted, false, [] { return true; }));
+    q.left = UINT32_MAX;
+    CHECK(website::writeResult(box, 4, Retired::Accepted, false, [] { return true; }));
+  }
+  CHECK(box.begin(p, 16) == nullptr);
+  // A failed file access is reported as such and nothing is written.
+  struct Unreadable final : OutboxFile {
+    PowerFile &f; bool fail = false;
+    explicit Unreadable(PowerFile &file) : f(file) {}
+    FileStatus open(size_t &n) override { return f.open(n); }
+    bool create(size_t n) override { return f.create(n); }
+    bool read(size_t o, uint8_t *b, size_t n) override { return f.read(o, b, n); }
+    bool write(size_t o, const uint8_t *b, size_t n) override { return f.write(o, b, n); }
+    FileStatus readCursor(uint32_t &v) override { return f.readCursor(v); }
+    bool writeCursor(uint32_t v) override { return f.writeCursor(v); }
+    bool readState(size_t i, uint8_t *b, size_t n) override { return !fail && f.readState(i, b, n); }
+    bool writeState(size_t i, const uint8_t *b, size_t n) override { return f.writeState(i, b, n); }
+    FileStatus readLast(uint32_t &v) override { return f.readLast(v); }
+    bool writeLast(uint32_t v) override { return f.writeLast(v); }
+  } unreadable(p);
+  CHECK(box.begin(unreadable, 16) == nullptr);
+  unreadable.fail = true;
+  CHECK(box.inspectState(1, s) == SlotRead::IoError);
+  CHECK(!website::writeResult(box, 1, Retired::Accepted, false, [] { return true; }));
+  unreadable.fail = false;
+  CHECK(box.readState(1, s) && s.retired == Retired::None);
+
+  // A slot that stays unreadable is given up after a day without a restart.
+  PowerFile d;
+  CHECK(box.begin(d, 16) == nullptr);
+  for (uint32_t n = 0; n < 3; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+  d.inner.data[30] ^= 1;
+  SlotState first, second;
+  constexpr uint64_t day = Outbox::kDamagedSeconds;
+  for (uint64_t now = 1000; now < 1000 + day; now += 600)
+    CHECK(box.inspect(1, r) == SlotRead::Damaged && box.noteDamaged(1, first, now) && first.retired == Retired::None);
+  // A slot that starts to fail later gets its own full day.
+  d.inner.data[kSlotBytes + 30] ^= 1;
+  CHECK(box.noteDamaged(2, second, 1000 + day - 10) && box.noteDamaged(2, second, 1000 + day) &&
+        box.noteDamaged(2, second, 1000 + day) && second.failedReads == 3 && second.retired == Retired::None);
+  CHECK(box.noteDamaged(2, second, 1000 + 2 * day - 10) && second.retired == Retired::Lost);
+  CHECK(box.noteDamaged(1, first, 1000 + 2 * day) && first.retired == Retired::Lost);
+  CHECK(box.readState(1, s) && s.retired == Retired::Lost && !s.failedOnTwoBoots);
+  // One good read in between starts again.
+  SlotState third;
+  CHECK(box.noteDamaged(3, third, 5000));
+  third = {};
+  CHECK(box.updateState(3, third));
+  for (unsigned i = 0; i < 3; ++i) CHECK(box.noteDamaged(3, third, 5000 + 2 * day));
+  CHECK(third.failedReads == 3 && third.retired == Retired::None);
+}
+
+// The file system takes a state row, but the commit fails: the open file shows
+// the row and a power loss takes it back. The next commit covers all rows.
+struct UncommittedRows final : OutboxFile {
+  MemoryFile rest;
+  std::vector<uint8_t> committed;
+  bool commits = true;
+  void powerLoss() { rest.metadata = committed; commits = true; }
+  FileStatus open(size_t &size) override { return rest.open(size); }
+  bool create(size_t n) override { return rest.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return rest.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return rest.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override {
+    rest.writeState(i, b, n);
+    if (commits) committed = rest.metadata;
+    return commits;
+  }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return rest.writeLast(v); }
+};
+// The identity is saved after attachUntagged() succeeded and the step is then
+// never repeated, so success must mean that the rows survive a power loss.
+static void uncommittedIdentityTests() {
+  constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
+  static Outbox box;
+  UncommittedRows f;
+  CHECK(box.begin(f, 16) == nullptr);
+  for (unsigned n = 1; n <= 3; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+  uint32_t attached = 0;
+  f.commits = false;
+  for (unsigned n = 0; n < 5; ++n) CHECK(!box.attachUntagged(2, generation, tag, attached));
+  f.commits = true;
+  CHECK(box.attachUntagged(2, generation, tag, attached));
+  f.powerLoss();
+  CHECK(box.begin(f, 16) == nullptr);
+  for (uint32_t seq = 1; seq <= 3; ++seq) {
+    SlotState s;
+    CHECK(box.readState(seq, s) && s.attachment == tag);
+  }
+}
+
+// A slot is written, but its append number is not. The next record gets the same
+// number. If its slot cannot be written, the earlier slot must not be left with
+// the state row of the later record.
+struct FailingAppend final : OutboxFile {
+  MemoryFile rest;
+  bool failSlot = false, failLast = false, hideLast = false;  // hideLast: written, but reported as failed
+  FileStatus open(size_t &size) override { return rest.open(size); }
+  bool create(size_t n) override { return rest.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return rest.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return !(failSlot && b[0]) && rest.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return rest.writeState(i, b, n); }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return !failLast && rest.writeLast(v) && !hideLast; }
+};
+static void reusedNumberTests() {
+  static Outbox box;
+  for (unsigned run = 0; run < 4; ++run) {
+    const bool moveFirst = run & 1;
+    bool FailingAppend::*const fault = run & 2 ? &FailingAppend::hideLast : &FailingAppend::failLast;
+    FailingAppend f;
+    CHECK(box.begin(f, 16) == nullptr);
+    CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+    SlotState s;
+    s.attachment = 0x77;
+    CHECK(box.updateState(1, s));
+    const auto other = stored(3, bytes(gasNumber(2)));
+    f.*fault = true;
+    CHECK((moveFirst ? box.relocate(1) : box.admit(other)) == Admit::IO_ERROR);
+    f.*fault = false;
+    f.failSlot = true;
+    CHECK((moveFirst ? box.admit(other) : box.relocate(1)) == Admit::IO_ERROR);
+    f.failSlot = false;
+    CHECK(box.begin(f, 16) == nullptr);  // power loss
+    for (uint32_t seq = 1; seq <= box.lastSequence(); ++seq) {
+      StoredRecord r;
+      CHECK(box.read(seq, r) && box.readState(seq, s) && s.attachment == (r.client == 2 ? 0x77u : 0u));
+    }
+    CHECK(box.unsent() >= 1 && box.admit(other) != Admit::IO_ERROR);
+  }
+  // Without a power loss the record of the failed append is stored once, and it
+  // gets the first identity like the records before it.
+  FailingAppend f;
+  CHECK(box.begin(f, 16) == nullptr);
+  f.failLast = true;
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::IO_ERROR && !box.unsent());
+  uint32_t attached = 0;
+  CHECK(!box.attachUntagged(2, 0xA1B2C3D4, 0x55, attached));
+  f.failLast = false;
+  CHECK(box.attachUntagged(2, 0xA1B2C3D4, 0x55, attached) && attached == 1);
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::ALREADY && box.unsent() == 1);
+}
+
+static void firstIdentityTests() {
+  using website::quarantineReason;
+  constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
+  static Outbox box;
+  {
+    // Offline: the step fails, so the identity is not saved and it is repeated.
+    uint32_t attached = 99;
+    CHECK(!box.online() && !box.attachUntagged(2, generation, tag, attached) && !attached);
+  }
+  for (unsigned cut = 0; cut < 4; ++cut) {
+    PowerFile p;
+    CHECK(box.begin(p, 16) == nullptr);
+    // Two records before the first status, one of another node, one of an older
+    // credential, and one that an operator attached to another card.
+    CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(2)))) == Admit::STORED);
+    CHECK(box.admit(stored(3, bytes(gasNumber(1)))) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(3)), generation ^ 0x100)) == Admit::STORED);
+    CHECK(box.admit(stored(2, bytes(gasNumber(4)))) == Admit::STORED);
+    SlotState s;
+    s.attachment = 0x99;
+    CHECK(box.updateState(5, s));
+    StoredRecord r;
+    CHECK(box.read(1, r) && box.readState(1, s) && quarantineReason(r, s, generation, tag));
+    p.left = cut;
+    uint32_t attached = 99, repeated = 99;
+    CHECK(box.attachUntagged(2, generation, tag, attached) == (cut >= 2) && attached == std::min(cut, 2u));
+    p.left = UINT32_MAX;
+    CHECK(box.begin(p, 16) == nullptr && box.attachUntagged(2, generation, tag, repeated));  // after the restart
+    CHECK(attached + repeated == 2);  // each record is reported once
+    for (uint32_t seq = 1; seq <= 5; ++seq) {
+      CHECK(box.read(seq, r) && box.readState(seq, s));
+      CHECK(s.attachment == (seq <= 2 ? tag : seq == 5 ? 0x99u : 0u) && !r.identityTag);
+      CHECK((quarantineReason(r, s, generation, tag) == nullptr) == (seq <= 2));
+    }
+    // Another card is bound: the records stay quarantined as before.
+    CHECK(box.read(1, r) && box.readState(1, s) && quarantineReason(r, s, generation, tag + 1));
+  }
+}
+
+// Power loss at every write between the radio ACK and the website receipt. A
+// record reported as stored is still there, or its delivery was recorded.
+static void powerLossTests() {
+  static Outbox box;
+  for (unsigned torn = 0; torn < 2; ++torn) {
+    for (unsigned cut = 0; cut < 160; ++cut) {
+      PowerFile p;
+      CHECK(box.begin(p, 8) == nullptr);
+      p.left = cut;
+      p.torn = torn;
+      std::map<uint32_t, bool> acknowledged;  // gas number -> website receipt was given
+      const auto pass = [&] {
+        for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+          SlotState s;
+          StoredRecord r;
+          if (!box.readState(seq, s) || s.retired != Retired::None || !box.read(seq, r)) continue;
+          app::Record a;
+          CHECK(app::decode(r.bytes, r.length, a));
+          acknowledged[uint32_t(a.gas.total)] = true;
+          s.retired = Retired::Accepted;
+          box.updateState(seq, s);
+        }
+        uint32_t release = box.consumed();
+        for (uint32_t seq = release + 1; seq <= box.lastSequence(); ++seq) {
+          SlotState s;
+          if (box.readState(seq, s)) release = Outbox::contiguousRelease(release, seq, s.retired);
+        }
+        box.consume(release);
+      };
+      for (uint32_t n = 0; n < 30; ++n) {
+        if (box.admit(stored(uint16_t(2 + n % 3), bytes(gasNumber(n)))) == Admit::STORED) acknowledged[n];
+        if (n % 3 == 2) pass();
+        if (!p.left) break;
+      }
+      p.left = UINT32_MAX;
+      CHECK(box.begin(p, 8) == nullptr);
+      pass();
+      for (const auto &a : acknowledged) CHECK(a.second);
+      CHECK(box.unsent() == 0 && box.admit(stored(2, bytes(gasNumber(99)))) == Admit::STORED);
+    }
+  }
+}
+
+static void outboxStartTests() {
+  static Outbox box;
+  const auto record = stored(2, bytes(gasNumber(1)));
+  // Power loss at each step of the creation, also during the repair itself.
+  for (unsigned first = 0; first < 5; ++first) {
+    for (unsigned second = 0; second < 7; ++second) {
+      PowerFile p;
+      p.left = first;
+      const char *error = box.begin(p, 16);
+      CHECK(error && Outbox::retryable(error) && !box.online());
+      p.left = second;
+      error = box.begin(p, 16);
+      CHECK(!error || !box.online());
+      p.left = UINT32_MAX;
+      CHECK(box.begin(p, 16) == nullptr && box.admit(record) == Admit::STORED);
+    }
+  }
+  // Any sign of earlier use keeps the file and the error.
+  for (unsigned sign = 0; sign < 4; ++sign) {
+    PowerFile p;
+    p.inner.create(5 * kSlotBytes);
+    if (sign == 0) p.inner.cursorExists = true;
+    if (sign == 1) p.inner.last = 3;
+    if (sign == 2) p.inner.metadata.resize(16);
+    if (sign == 3) p.inner.data[4 * kSlotBytes] = 'G';
+    const auto before = p.inner.data;
+    CHECK(!strcmp(box.begin(p, 16), "outbox_size_mismatch") && p.inner.data == before && p.inner.exists);
+  }
+  PowerFile large;
+  large.inner.create(17 * kSlotBytes);
+  CHECK(!strcmp(box.begin(large, 16), "outbox_size_mismatch") && !Outbox::retryable("outbox_size_mismatch"));
+  CHECK(!Outbox::retryable("outbox_active_range_invalid") && !Outbox::retryable("outbox_missing_with_sequence"));
+  // One failed open, then a normal attempt in the same boot.
+  MemoryFile f;
+  CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::STORED);
+  f.failOpen = true;
+  CHECK(Outbox::retryable(box.begin(f, 16)) && box.admit(record) == Admit::OFFLINE);
+  f.failOpen = false;
+  CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::ALREADY);
+}
 
 static void sinkTests() {
   static Harness h;
@@ -514,9 +1137,9 @@ static void websiteTests() {
   StoredRecord first{}, next{}, other{};
   first.client = next.client = 2; first.sequence = 1; next.sequence = 2;
   other.client = 3; other.sequence = 3;
-  holds.holdRecord(first.sequence, 100, 68);
+  holds.deferRecord(first.sequence, 2, 100, 68);
   CHECK(!holds.ready(first, 167) && holds.ready(first, 168) && holds.ready(next, 100));
-  holds.holdRecord(next.sequence, 100, UINT32_MAX);
+  holds.deferRecord(next.sequence, 2, 100);
   CHECK(!holds.ready(next, 159) && holds.ready(next, 160));
   holds.holdNode(2);
   CHECK(!holds.ready(first, 200) && !holds.ready(next, 200) && holds.ready(other, 100));
@@ -529,17 +1152,17 @@ static void websiteTests() {
   // and a cursor advance clears every hold at or below it.
   ForwardingHolds bounded;
   const uint32_t cap = uint32_t(ForwardingHolds::kRecordHolds);
-  for (uint32_t seq = 1; seq <= cap; ++seq) bounded.holdRecord(seq, 1000, 100 + seq);
+  for (uint32_t seq = 1; seq <= cap; ++seq) bounded.deferRecord(seq, 2, 1000, 100 + seq);
   CHECK(bounded.until(1) == 1101 && bounded.until(cap) == 1100 + cap);
-  bounded.holdRecord(cap + 1, 1000, 500);
+  bounded.deferRecord(cap + 1, 2, 1000, 500);
   CHECK(bounded.until(1) == 0 && bounded.until(2) == 1102 && bounded.until(cap + 1) == 1500);
-  bounded.holdRecord(2, 1000, 50);
-  CHECK(bounded.until(2) == 1050);
+  bounded.deferRecord(2, 2, 1000);  // second refusal: the delay doubles
+  CHECK(bounded.until(2) == 1120);
   bounded.releasedThrough(1, 10);
   CHECK(bounded.until(2) == 0 && bounded.until(10) == 0 && bounded.until(11) == 1111);
   bounded.released(11);
   CHECK(bounded.until(11) == 0 && bounded.until(cap + 1) == 1500);
-  bounded.holdRecord(0, 1000, 10);
+  bounded.deferRecord(0, 2, 1000, 10);
   CHECK(bounded.until(0) == 0);
   uint32_t delay = 0;
   Backoff backoff;
@@ -686,6 +1309,531 @@ static void websiteDurableTests() {
   CHECK(box.admit(stored(3, first)) == Admit::STORED && box.lastSequence() == 5);
 }
 
+// Forwarding against a simulated server: the storage task's window, the order,
+// the verdict and the shared backoff.
+struct ForwardingRun {
+  website::ForwardingHolds holds;
+  website::RefusalStreak streak;
+  website::Backoff retry;
+  unsigned requests = 0;
+  uint64_t uptime = website::ForwardingHolds::kSettled;  // at second 0 of the run; 0 for a fresh start
+  std::vector<StoredRecord> waiting;
+  std::vector<uint32_t> accepted, rejected;
+  template <typename Server>
+  void run(uint64_t from, uint64_t until, Server server) {
+    using namespace website;
+    for (uint64_t second = from; second < until; ++second) {
+      const uint64_t now = uptime + second;
+      if (!retry.ready(now)) continue;
+      ForwardingWindow window;
+      window.begin(holds.round());
+      uint8_t order[kWindow];
+      for (const auto &r : waiting) if (holds.ready(r, now)) window.offer(r);
+      if (!window.count) continue;
+      holds.order(window.rows, window.count, order);
+      const StoredRecord r = window.rows[order[0]];
+      ++requests;
+      const std::pair<int, const char *> answer = server(r);
+      const Delivery action = delivery(answer.first, answer.second, answer.first == 201 ? "event" : "", "event");
+      const Verdict v = judge(holds, streak, r, action, answer.first, UINT32_MAX, now);
+      if (v.retire != Retired::None) {
+        (v.retire == Retired::Accepted ? accepted : rejected).push_back(r.sequence);
+        for (size_t i = 0; i < waiting.size(); ++i)
+          if (waiting[i].sequence == r.sequence) { waiting.erase(waiting.begin() + long(i)); break; }
+        retry.reset();
+      } else if (v.wait) retry.retry(now, v.minimum);
+    }
+  }
+  void add(uint32_t sequence, uint16_t client) {
+    StoredRecord r; r.sequence = sequence; r.client = client;
+    waiting.push_back(r);
+  }
+};
+
+static void bindingRowsTests() {
+  using namespace website;
+  using Action = BindingRows::Action;
+  {
+    BindingRows rows;  // bad row of a known node: only that node keeps its old binding
+    CHECK(rows.row(2, true) == Action::Store && rows.row(3, false) == Action::KeepPrevious);
+    CHECK(rows.row(4, true) == Action::Store && rows.row(4, true) == Action::Skip && rows.skipped() == 2);
+    CHECK(!rows.keepsMissing(3) && !rows.keepsMissing(5));  // 5 was unbound on the website
+  }
+  for (uint16_t node : {uint16_t(0), uint16_t(1), uint16_t(kLastNode + 1)}) {
+    BindingRows rows;  // the row could belong to any node that is missing
+    CHECK(rows.row(2, true) == Action::Store && rows.row(node, false) == Action::Skip);
+    CHECK(!rows.keepsMissing(2) && rows.keepsMissing(5) && !rows.keepsMissing(0) && !rows.keepsMissing(1));
+  }
+  // The parser reports a row that is too long and continues with the next one.
+  struct Reader { const std::string &s; size_t at; int read() { return at < s.size() ? uint8_t(s[at++]) : -1; } };
+  const std::string wire = "{\"bindings\":[{\"a\":1},{\"b\":\"" + std::string(kSyncRowMax, 'Z') +
+                           "\"},{\"c\":3}],\"candidates\":[]}";
+  Reader reader{wire, 0};
+  static char row[kSyncRowMax];
+  bool unavailable = false, tail = false;
+  std::vector<size_t> lengths;
+  CHECK(readSync(reader, row, [&](bool bound, const char *, size_t n) { CHECK(bound); lengths.push_back(n); return true; },
+                 [](const char *, const char *, size_t) {}, unavailable, tail));
+  CHECK(lengths == (std::vector<size_t>{7, 0, 7}) && !unavailable && !tail);
+}
+
+// One shared page, a storage task that serves requests in order and may be
+// slow, and an answer box that holds the latest ticket.
+static void pageTicketTests() {
+  struct Job { uint32_t ticket, after; };
+  struct Storage {
+    std::vector<Job> jobs;
+    RecordPage page;
+    std::vector<uint32_t> box;
+    void serve() {  // one request
+      page.oldest = jobs.front().after;
+      box = {jobs.front().ticket};
+      jobs.erase(jobs.begin());
+    }
+  };
+  {
+    // Request A times out and B follows. The answer to A arrives first.
+    Storage s;
+    PageTickets tickets;
+    s.jobs.push_back({tickets.issue(), 100});
+    CHECK(!tickets.answered([](uint32_t &) { return false; }));  // the storage task does not answer
+    s.jobs.push_back({tickets.issue(), 200});
+    CHECK(tickets.answered([&](uint32_t &t) { s.serve(); t = s.box[0]; return true; }));
+    CHECK(s.page.oldest == 200 && s.jobs.empty());  // no request is left that could write the page
+    // The answer to A was already waiting when B was sent.
+    s.jobs.push_back({tickets.issue(), 300});
+    s.serve();
+    const uint32_t old = s.box[0];
+    s.jobs.push_back({tickets.issue(), 400});
+    bool first = true;
+    CHECK(tickets.answered([&](uint32_t &t) {
+      if (first) { first = false; t = old; return true; }
+      s.serve(); t = s.box[0]; return true;
+    }));
+    CHECK(s.page.oldest == 400 && s.jobs.empty());
+    // Only the late answer comes: the page must not be read.
+    s.jobs.push_back({tickets.issue(), 500});
+    s.serve();
+    s.jobs.push_back({tickets.issue(), 600});
+    first = true;
+    CHECK(!tickets.answered([&](uint32_t &t) { if (!first) return false; first = false; t = s.box[0]; return true; }));
+  }
+  {
+    // Any speed of the storage task: a page is read only when it belongs to
+    // the request and nothing is left to write it.
+    Storage s;
+    PageTickets tickets;
+    unsigned shown = 0, refused = 0;
+    uint32_t seed = 1;
+    for (uint32_t after = 1; after <= 5000; ++after) {
+      if (s.jobs.size() < 6) {
+        s.jobs.push_back({tickets.issue(), after});
+        seed = seed * 1103515245u + 12345u;
+        unsigned steps = (seed >> 16) % 5;
+        const bool ready = tickets.answered([&](uint32_t &t) {
+          if (!s.box.empty()) { t = s.box[0]; s.box.clear(); return true; }
+          if (!steps || s.jobs.empty()) return false;
+          --steps;
+          s.serve(); t = s.box[0]; s.box.clear();
+          return true;
+        });
+        if (ready) { ++shown; CHECK(s.page.oldest == after && s.jobs.empty()); }
+        else ++refused;
+      }
+      if (after % 3 == 0 && !s.jobs.empty()) s.serve();  // while no page is being read
+    }
+    CHECK(shown > 1000 && refused > 100);
+  }
+}
+
+static void publishedIdentityTests() {
+  using namespace website;
+  static ReportedIdentity entry;
+  constexpr uint32_t generation = 0xA1B2C3D4;
+  const auto fails = [](const void *, size_t) { return false; };
+  const auto works = [](const void *, size_t) { return true; };
+  const auto is = [&](uint32_t g, uint32_t f, bool seen) {
+    const IdentityState s = entry.state();
+    return s.generation == g && s.fingerprint == f && s.loaded == seen;
+  };
+  // A first save that fails publishes nothing.
+  CHECK(is(0, 0, false) && !rememberIdentity(entry, generation, 0x11, fails) && is(0, 0, false));
+  entry.publish({0, 0, true});  // flash holds no identity
+  CHECK(is(0, 0, true) && !rememberIdentity(entry, generation, 0x11, fails) && is(0, 0, true));
+  // Other tasks do not see the new value while it is being written.
+  CHECK(rememberIdentity(entry, generation, 0x11, [&](const void *, size_t) { return is(0, 0, true); }));
+  CHECK(is(generation, 0x11, true));
+  // A failed change leaves the published identity as it was, and can be repeated.
+  CHECK(!rememberIdentity(entry, generation, 0x22, fails) && is(generation, 0x11, true));
+  CHECK(!rememberIdentity(entry, generation + 1, 0x11, fails) && is(generation, 0x11, true));
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, works) && is(generation + 1, 0x22, true));
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, fails));  // unchanged: nothing is written
+  CHECK(entry.holds(generation + 1, 0x22) && !entry.holds(generation, 0x22) && !entry.holds(generation + 1, 0x11));
+  entry.seen.store(false);  // as at each start: old values are not valid data
+  CHECK(!entry.holds(generation + 1, 0x22) && !entry.state().loaded);
+  unsigned writes = 0;
+  CHECK(rememberIdentity(entry, generation + 1, 0x22, [&](const void *, size_t) { ++writes; return true; }) && writes == 1);
+}
+
+static void backlogTests() {
+  website::Backlog b;
+  CHECK(!b.filling() && !b.oldestAge(1796145327u) && !b.ready());
+  b.capacity = kOutboxSlots;
+  b.unsent = b.used = 511;
+  CHECK(!b.filling());
+  // The warning comes long before the first refusal at half of the ring.
+  b.unsent = b.used = 512;
+  CHECK(b.filling() && b.unsent < kOutboxSlots / 2);
+  b.unsent = 10; b.used = 1792;  // finished records behind one that cannot leave
+  CHECK(b.filling());
+  b.quarantined = 1; b.unbound = 2; b.nodeHeld = 3; b.delayed = 1;
+  CHECK(b.ready() == 3);
+  b.waiting(4, 5000); b.waiting(5, 4000); b.waiting(6, 6000);
+  CHECK(b.oldestNode == 5 && b.oldestAge(4600) == 600 && b.oldestAge(3000) == 0 && b.oldestAge(0) == 0);
+}
+
+static void retryScopeTests() {
+  using namespace website;
+  constexpr uint64_t start = ForwardingHolds::kSettled;
+  // Contract section 10.1, plus the codes it does not name.
+  struct Case { int status; const char *code; const char *receipt; Retired retire; bool wait, nodeHeld; uint32_t held; };
+  for (const Case &c : std::initializer_list<Case>{
+      {201, "", "event", Retired::Accepted, false, false, 0}, {200, "", "event", Retired::Accepted, false, false, 0},
+      {200, "", "", Retired::None, true, false, 0}, {201, "", "other", Retired::None, true, false, 0},
+      {400, "INVALID_IOT_EVENT", "", Retired::Rejected, false, false, 0},
+      {409, "EVENT_CONFLICT", "", Retired::Rejected, false, false, 0},
+      {425, "IOT_EVENT_TOO_EARLY", "", Retired::None, false, false, 60},
+      {403, "", "", Retired::None, false, true, 0}, {403, "ANY", "", Retired::None, false, true, 0},
+      {404, "", "", Retired::None, false, true, 0}, {503, "IOT_GAS_NOT_READY", "", Retired::None, false, true, 0},
+      {401, "", "", Retired::None, true, false, 0}, {408, "", "", Retired::None, true, false, 0},
+      {429, "", "", Retired::None, true, false, 0}, {500, "", "", Retired::None, true, false, 0},
+      {502, "", "", Retired::None, true, false, 0}, {503, "", "", Retired::None, true, false, 0},
+      {0, "", "", Retired::None, true, false, 0}, {-1, "", "", Retired::None, true, false, 0},
+      {302, "", "", Retired::None, true, false, 0},
+      {400, "", "", Retired::None, false, false, 60}, {400, "OTHER", "", Retired::None, false, false, 60},
+      {409, "OTHER", "", Retired::None, false, false, 60}, {413, "", "", Retired::None, false, false, 60},
+      {422, "", "", Retired::None, false, false, 60}, {425, "", "", Retired::None, false, false, 60}}) {
+    ForwardingHolds holds;
+    StoredRecord r; r.sequence = 5; r.client = 2;
+    RefusalStreak streak;
+    const Verdict v = judge(holds, streak, r, delivery(c.status, c.code, c.receipt, "event"), c.status, UINT32_MAX, start);
+    CHECK(v.retire == c.retire && v.wait == c.wait && holds.nodeHeld(2) == c.nodeHeld);
+    CHECK(holds.until(5) == (c.held ? start + c.held : 0));
+  }
+  {
+    // Retry-After is honoured for the path and for the record.
+    ForwardingHolds holds;
+    StoredRecord r; r.sequence = 5; r.client = 2;
+    RefusalStreak streak;
+    CHECK(judge(holds, streak, r, Delivery::Retry, 429, 120, 0).minimum == 120);
+    judge(holds, streak, r, Delivery::Retry, 422, 300, 1000);
+    CHECK(holds.until(5) == 1300);
+    // The delay doubles up to its limit and the record is never given up.
+    ForwardingHolds growing;
+    for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {
+      CHECK(judge(growing, streak, r, Delivery::Retry, 422, UINT32_MAX, 1000).retire == Retired::None);
+      CHECK(growing.until(5) == 1000 + expected);
+    }
+  }
+  // Node 2 has many records the server cannot take; node 3 is behind them.
+  for (int status : {422, 500, 503}) {
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 20; ++i) run.add(i, 2);
+    for (uint32_t i = 21; i <= 24; ++i) run.add(i, 3);
+    run.run(0, 600, [&](const StoredRecord &r) { return std::make_pair(r.client == 2 ? status : 201, ""); });
+    CHECK(run.accepted == (std::vector<uint32_t>{21, 22, 23, 24}) && run.rejected.empty() && run.waiting.size() == 20);
+  }
+  {
+    // One such record does not stop the other records of its own node.
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 20; ++i) run.add(i, 2);
+    run.run(0, 600, [](const StoredRecord &r) { return std::make_pair(r.sequence == 1 ? 500 : 201, ""); });
+    CHECK(run.accepted.size() == 19 && run.waiting.size() == 1 && run.waiting[0].sequence == 1);
+    // The server is repaired: the held record leaves as well.
+    run.run(600, 1600, [](const StoredRecord &) { return std::make_pair(201, ""); });
+    CHECK(run.waiting.empty());
+  }
+}
+
+// A day with refused records at the front, one attempt every 3 s at most.
+// Node 3 gets one good record per hour; node 2 has 20 good ones behind the bad.
+static void refusedFrontTests() {
+  using namespace website;
+  for (const auto &answer : {std::make_pair(425, "IOT_EVENT_TOO_EARLY"), std::make_pair(422, ""),
+                             std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(500, "")}) {
+    for (uint32_t bad : {3, 6, 8, 12, 20, 33, 100}) {
+      ForwardingRun run;
+      for (uint32_t i = 1; i <= bad + 20; ++i) run.add(i, 2);
+      uint64_t added = 0, longest = 0;
+      for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+        const uint32_t next = bad + 21 + uint32_t(now / 3600);
+        if (now && now % 3600 == 0) { run.add(next - 1, 3); added = now; }
+        run.run(now, now + 1, [&](const StoredRecord &r) { return r.sequence <= bad ? answer : std::make_pair(201, ""); });
+        bool open = false;
+        for (const auto &r : run.waiting) open |= r.client == 3;
+        if (open) longest = std::max(longest, now - added);
+      }
+      CHECK(run.accepted.size() == 43 && longest <= 300 && run.requests <= 650);
+      // 400 INVALID_IOT_EVENT is final for five records of the node in a row;
+      // the others wait until one of its records is accepted.
+      CHECK(run.waiting.size() + run.rejected.size() == bad);
+      if (answer.first != 400) { CHECK(run.rejected.empty()); continue; }
+      CHECK(run.rejected.size() >= std::min(bad, 5u) && (bad > 5 || run.rejected.size() == bad));
+      // The node goes on with one good record per hour: all bad ones leave.
+      for (uint32_t hour = 24; hour < 4 * 24 && run.rejected.size() < bad; ++hour) {
+        run.add(1000 + hour, 2);
+        run.run(hour * 3600, (hour + 1) * 3600,
+                [&](const StoredRecord &r) { return r.sequence <= bad ? answer : std::make_pair(201, ""); });
+      }
+      CHECK(run.rejected.size() == bad && run.waiting.empty());
+    }
+  }
+}
+
+// Several nodes with refused records at the front; node 100 is healthy and gets
+// one record per hour.
+static void refusingNodesTests() {
+  using namespace website;
+  for (const auto &answer : {std::make_pair(425, "IOT_EVENT_TOO_EARLY"), std::make_pair(422, ""),
+                             std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(500, "")}) {
+    for (uint32_t nodes : {2, 3, 10}) {
+      for (uint32_t each : {33, 100}) {
+        ForwardingRun run;
+        for (uint32_t i = 0; i < nodes * each; ++i) run.add(i + 1, uint16_t(2 + i % nodes));
+        uint64_t added = 0, longest = 0;
+        for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+          if (now && now % 3600 == 0) { run.add(nodes * each + uint32_t(now / 3600), 100); added = now; }
+          run.run(now, now + 1, [&](const StoredRecord &r) { return r.client == 100 ? std::make_pair(201, "") : answer; });
+          if (!run.waiting.empty() && run.waiting.back().client == 100) longest = std::max(longest, now - added);
+        }
+        CHECK(run.accepted.size() == 23 && longest <= 300 && run.requests <= 650);
+      }
+    }
+  }
+}
+
+// Refusing nodes with 40 kept records each. Healthy nodes get one record per
+// hour, and each node has an accepted live reading every ten minutes. `outage`
+// is the time of a single timeout for the first healthy node, 0 for none.
+struct FleetResult { unsigned refused = 0; size_t left = 0; uint64_t longest = 0; };
+static FleetResult fleetDay(uint32_t refusing, uint32_t healthy, std::pair<int, const char *> answer, uint64_t outage) {
+  ForwardingRun run;
+  for (uint32_t i = 0; i < refusing * 40; ++i) run.add(i + 1, uint16_t(2 + i % refusing));
+  uint32_t sequence = refusing * 40;
+  std::map<uint32_t, uint64_t> added;
+  FleetResult result;
+  const uint64_t spacing = 600 / (refusing + healthy);
+  uint64_t nextLive = 0;
+  for (uint64_t now = 0; now < 24 * 3600; now += 3) {
+    if (now && now % 3600 == 0)
+      for (uint32_t n = 0; n < healthy; ++n) { run.add(++sequence, uint16_t(100 + n)); added[sequence] = now; }
+    // An accepted live reading shows that the path works.
+    if (now >= nextLive && run.retry.ready(run.uptime + now)) { run.retry.reset(); nextLive = now + spacing; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.client < 100) { ++result.refused; return answer; }
+      if (outage && now >= outage && r.client == 100) { outage = 0; return std::make_pair(-1, ""); }
+      result.longest = std::max(result.longest, now - added[r.sequence]);
+      return std::make_pair(201, "");
+    });
+  }
+  for (const auto &r : run.waiting) result.left += r.client >= 100;
+  return result;
+}
+static void refusalPauseTests() {
+  using namespace website;
+  struct Case { uint32_t refusing, healthy; std::pair<int, const char *> answer; uint64_t outage; };
+  for (const Case &c : std::initializer_list<Case>{{1, 3, {400, "INVALID_IOT_EVENT"}, 0},
+                                                   {3, 10, {400, "INVALID_IOT_EVENT"}, 0},
+                                                   {1, 3, {422, ""}, 0},
+                                                   {3, 3, {425, "IOT_EVENT_TOO_EARLY"}, 0},
+                                                   // One timeout must not put a healthy node behind the refusing ones.
+                                                   {1, 3, {400, "INVALID_IOT_EVENT"}, 7200},
+                                                   {10, 3, {422, ""}, 7200}}) {
+    const FleetResult day = fleetDay(c.refusing, c.healthy, c.answer, c.outage);
+    CHECK(day.refused && day.refused <= 600 && day.longest <= 300 && !day.left);
+  }
+  ForwardingHolds holds;
+  RefusalStreak streak;
+  const auto record = [](uint32_t sequence, uint16_t client) {
+    StoredRecord r; r.sequence = sequence; r.client = client; return r;
+  };
+  const auto answer = [&](const StoredRecord &r, int status, uint64_t now) {
+    return judge(holds, streak, r, delivery(status, "", status == 201 ? "event" : "", "event"), status, UINT32_MAX, now);
+  };
+  for (uint32_t i = 1; i <= 5; ++i) CHECK(!answer(record(i, 2), 422, 1000).wait);
+  CHECK(holds.ready(record(20, 2), 1000));  // five different records may be refused without a pause
+  CHECK(!answer(record(6, 2), 422, 1000).wait);  // never a wait for all nodes
+  CHECK(!holds.ready(record(20, 2), 1001) && holds.ready(record(20, 2), 1002) && holds.ready(record(21, 3), 1000));
+  answer(record(7, 2), 422, 1002);
+  CHECK(!holds.ready(record(20, 2), 1005) && holds.ready(record(20, 2), 1006));  // 2 s, then 4 s
+  // A path error slows all down and does not pause its node. An acceptance of
+  // another node ends no pause.
+  CHECK(answer(record(22, 3), 0, 1003).wait && holds.ready(record(22, 3), 1003));
+  CHECK(answer(record(22, 3), 201, 1003).retire == Retired::Accepted && !holds.ready(record(20, 2), 1005));
+  CHECK(answer(record(23, 2), 201, 1003).retire == Retired::Accepted && holds.ready(record(20, 2), 1003));
+  // New credentials end it as well; the next refusal starts at 2 s again.
+  for (uint32_t i = 30; i < 38; ++i) answer(record(i, 2), 422, 2000);
+  CHECK(!holds.ready(record(20, 2), 2002));
+  holds.endPause();
+  CHECK(holds.ready(record(20, 2), 2000));
+}
+
+// Three nodes with 100 records each that are always refused. Node 100 gets one
+// record per hour. After six hours either all its records are too early for ten
+// minutes, or one record is refused for good. How long do its good ones wait?
+struct GoodRecords { uint64_t longest = 0; size_t left = 0; unsigned sent = 0; };
+static GoodRecords besideRefusedNodes(bool oneForGood, uint32_t healthy) {
+  constexpr uint64_t hour = 3600, at = 6 * hour, disturbed = at + 600, end = 48 * hour;
+  ForwardingRun run;
+  uint32_t sequence = 0, poison = 0;
+  std::map<uint32_t, uint64_t> added;
+  for (uint32_t i = 0; i < 300; ++i) run.add(++sequence, uint16_t(2 + i % 3));
+  GoodRecords result;
+  uint64_t nextLive = 0;
+  for (uint64_t now = 0; now < end; now += 6) {
+    if (now && now % hour == 0 && now < end - 2 * hour) {
+      for (uint32_t n = 0; n < healthy; ++n) {
+        run.add(++sequence, uint16_t(100 + n));
+        added[sequence] = now;
+        if (oneForGood && !poison && now >= at) poison = sequence;
+      }
+    }
+    if (now >= nextLive && run.retry.ready(run.uptime + now)) { run.retry.reset(); nextLive = now + 60; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.client < 100 || r.sequence == poison) return std::make_pair(400, "INVALID_IOT_EVENT");
+      if (!oneForGood && r.client == 100 && now >= at && now < disturbed) return std::make_pair(425, "IOT_EVENT_TOO_EARLY");
+      // Time during which the website itself refused the record does not count.
+      const uint64_t from = !oneForGood && now >= disturbed ? std::max(added[r.sequence], disturbed) : added[r.sequence];
+      if (now > from) result.longest = std::max(result.longest, now - from);
+      ++result.sent;
+      return std::make_pair(201, "");
+    });
+  }
+  for (const auto &r : run.waiting) result.left += r.client >= 100 && r.sequence != poison;
+  return result;
+}
+
+// Node 2 has 40 records that are always refused and 40 good ones behind them,
+// `spacing` numbers apart, as when other nodes store records in between.
+static size_t goodBehindRefused(uint32_t spacing) {
+  constexpr uint32_t bad = 40, good = 40;
+  ForwardingRun run;
+  for (uint32_t i = 0; i < bad + good; ++i) run.add(1 + i * spacing, 2);
+  for (uint64_t now = 0; now < 2 * 24 * 3600 && run.accepted.size() < good; now += 6)
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      return r.sequence <= bad * spacing ? std::make_pair(422, "") : std::make_pair(201, "");
+    });
+  return run.accepted.size();
+}
+
+static void turnByNodeTests() {
+  using namespace website;
+  for (bool oneForGood : {false, true}) {
+    for (uint32_t healthy : {1, 5}) {
+      const GoodRecords r = besideRefusedNodes(oneForGood, healthy);
+      CHECK(!r.left && r.longest <= 1800 && r.sent == 45 * healthy - oneForGood);
+    }
+  }
+  for (uint32_t spacing : {1, 10, 16, 32}) CHECK(goodBehindRefused(spacing) == 40);
+
+  // The place in the round for every record that can wait at the same time. The
+  // last refused record can be long gone; the numbers can pass 16 bits.
+  for (uint32_t consumed : {0u, 64000u, 200000u}) {
+    for (uint32_t tried : {consumed + 1, consumed + 700, consumed + uint32_t(kOutboxSlots), consumed + 70000}) {
+      Round round;
+      ForwardingHolds holds;
+      StoredRecord r;
+      r.client = 2;
+      r.sequence = tried;
+      holds.notAccepted(r, true);
+      round = holds.round();
+      std::map<uint64_t, uint32_t> places;
+      for (uint32_t i = 1; i <= kOutboxSlots; ++i) { r.sequence = consumed + i; places[round.turn(r)] = r.sequence; }
+      CHECK(places.size() == kOutboxSlots);  // no two records share a place
+      unsigned jumps = 0;
+      uint32_t previous = places.begin()->second;
+      for (const auto &p : places) { jumps += p.second < previous; previous = p.second; }
+      CHECK(jumps <= 1);  // in the order of their numbers, starting anywhere
+      if (tried < consumed + kOutboxSlots) CHECK(places.begin()->second == tried + 1 && previous == tried);
+    }
+  }
+}
+
+// The website wrongly refuses every record of node 2 and takes those of node 3.
+static void refusedNodeTests() {
+  using namespace website;
+  ForwardingRun run;
+  for (uint32_t i = 1; i <= 100; ++i) run.add(i, 2);
+  bool wrong = true;
+  const auto server = [&](const StoredRecord &r) {
+    return wrong && r.client == 2 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  };
+  for (uint32_t hour = 0; hour < 24; ++hour) {
+    run.add(101 + hour, 3);
+    run.run(hour * 3600, (hour + 1) * 3600, server);
+  }
+  CHECK(run.rejected.size() == 5 && run.accepted.size() == 24 && run.waiting.size() == 95);
+  wrong = false;  // repaired: all that was kept is delivered
+  run.run(24 * 3600, 26 * 3600, server);
+  CHECK(run.waiting.empty() && run.accepted.size() == 119);
+}
+
+// Ten starts in a row, 50 minutes each. The counts are in RAM, so each start
+// begins with none; the website wrongly refuses node 2.
+static void restartLoopTests() {
+  using namespace website;
+  const auto server = [](const StoredRecord &r) {
+    return r.client == 2 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  };
+  std::vector<StoredRecord> kept;
+  uint32_t sequence = 100;
+  { ForwardingRun first; for (uint32_t i = 1; i <= 100; ++i) first.add(i, 2); kept = first.waiting; }
+  for (unsigned boot = 0; boot < 10; ++boot) {
+    ForwardingRun run;
+    run.uptime = 0;
+    run.waiting = kept;
+    for (unsigned i = 0; i < 5; ++i) run.add(++sequence, 3);
+    run.run(0, 3000, server);
+    CHECK(run.rejected.empty() && run.accepted.size() == 5 && run.waiting.size() == 100);
+    kept = run.waiting;
+  }
+  // The Gateway stays on: the normal rule applies after the first hour.
+  ForwardingRun run;
+  run.uptime = 0;
+  run.waiting = kept;
+  run.run(0, ForwardingHolds::kSettled, server);
+  CHECK(run.rejected.empty());
+  for (uint32_t hour = 1; hour < 24; ++hour) {
+    run.add(++sequence, 3);
+    run.run(hour * 3600, (hour + 1) * 3600, server);
+  }
+  CHECK(run.rejected.size() == 5 && run.waiting.size() == 95 && run.accepted.size() == 23);
+}
+
+static void refusalStreakTests() {
+  using namespace website;
+  // A server that answers 400 INVALID_IOT_EVENT, or an unknown 4xx, to everything.
+  for (const auto &answer : {std::make_pair(400, "INVALID_IOT_EVENT"), std::make_pair(409, "EVENT_CONFLICT"),
+                             std::make_pair(422, "")}) {
+    ForwardingRun run;
+    for (uint32_t i = 1; i <= 100; ++i) run.add(i, uint16_t(2 + i % 4));
+    run.run(0, 24 * 3600, [&](const StoredRecord &) { return answer; });
+    CHECK(run.waiting.size() >= 95 && run.accepted.empty());
+    CHECK(run.requests < 320);  // the shared backoff limits the load of a day
+    // The server works again and takes all that is left.
+    const size_t left = run.waiting.size();
+    run.run(24 * 3600, 26 * 3600, [](const StoredRecord &) { return std::make_pair(201, ""); });
+    CHECK(run.waiting.empty() && run.accepted.size() == left);
+  }
+  // Single invalid records between valid ones are still released as rejected.
+  ForwardingRun run;
+  for (uint32_t i = 1; i <= 100; ++i) run.add(i, 2);
+  run.run(0, 600, [](const StoredRecord &r) {
+    return r.sequence % 10 == 0 ? std::make_pair(400, "INVALID_IOT_EVENT") : std::make_pair(201, "");
+  });
+  CHECK(run.rejected.size() == 10 && run.accepted.size() == 90 && run.waiting.empty());
+}
+
 static void websiteSyncTests() {
   using namespace gw::adaptive::website;
   constexpr TlsHeapBudget tls{16 * 1024 + 384, 4 * 1024 + 384, 32 * 1024, 12 * 1024};
@@ -701,10 +1849,22 @@ static void websiteSyncTests() {
   CHECK(tls.admits({67648, 34804, 0}));  // v0.2.2 bench, AP+STA, before TLS.
   CHECK(!tls.admits({66303, 34804, 0}));
   CHECK(tls.admits({tls.minimumFree(), benchLargest, benchSecond}));
+  // Limits of the firmware. The idle range after 802.1X (57.6 KB) must pass.
+  CHECK(kSyncBudget.minimumFree() == 50176 && kUploadBudget.minimumFree() == 50176);
+  CHECK(kSyncBudget.admits({50176, 17396, 0}) && !kSyncBudget.admits({50175, 34804, 34804}));
+  CHECK(!kSyncBudget.admits({65536, 17395, 17395}) && kUploadBudget.admits({65536, 12276, 0}));
+  CHECK(!kUploadBudget.admits({65536, 12275, 12275}) && kSyncBudget.admits({57600, 17396, 0}));
   HeapBlocks blocks;
   for (size_t bytes : {benchSecond, benchLargest, size_t(1024), benchLargest}) blocks.add(bytes);
   CHECK(blocks.largest == benchLargest && blocks.second == benchLargest &&
         blocks.free == 2 * benchLargest + benchSecond + 1024);
+  CHECK(blocks.usable == 2 * benchLargest + benchSecond && layoutAdmits(blocks));
+  HeapBlocks pieces;  // 50 KB free in small pieces next to one 20 KB block
+  for (unsigned i = 0; i < 30; ++i) pieces.add(1024);
+  pieces.add(20 * 1024);
+  CHECK(kSyncBudget.admits({pieces.free + 4096, pieces.largest, 0}) && !layoutAdmits(pieces));
+  pieces.add(6 * 1024);
+  CHECK(layoutAdmits(pieces));
   char counters[80];
   CHECK(syncCounters(counters, 0, 0));
   CHECK(!strcmp(counters, ",\"quota_not_admitted\":0,\"quarantined_records\":0"));
@@ -796,17 +1956,525 @@ static void serialLineTests() {
   for (unsigned i = 0; i < 8; ++i) CHECK(!input.data()[i]);
 }
 
+// A login or an exchange that did not start for lack of memory must not
+// lengthen the delay that network and account failures build up.
+static void heapRefusalTests() {
+  using namespace website;
+  ExchangePacing pacing, untouched;
+  uint64_t now = 100;
+  for (unsigned i = 0; i < 20; ++i) {
+    pacing.refused(now);
+    CHECK(!pacing.ready(now + ExchangePacing::kHeapWait - 1) && pacing.ready(now + ExchangePacing::kHeapWait));
+    now += ExchangePacing::kHeapWait;
+  }
+  pacing.failed(now);
+  untouched.failed(now);
+  CHECK(!pacing.ready(now + 1) && pacing.ready(now + 2) && untouched.ready(now + 2));  // first backoff step
+  for (unsigned i = 0; i < 4; ++i) pacing.failed(now);  // 4, 8, 16, 32 s
+  pacing.refused(now);
+  CHECK(!pacing.ready(now + 31) && pacing.ready(now + 32));  // a refusal does not shorten it either
+  pacing.opened();
+  CHECK(pacing.ready(now + ExchangePacing::kHeapWait));
+  pacing.failed(now);
+  CHECK(pacing.ready(now + ExchangePacing::kHeapWait));
+
+  enterprise::Retry login;
+  for (unsigned i = 0; i < 20; ++i) {
+    CHECK(login.defer(now) == enterprise::Retry::kHeapWait);
+    CHECK(!login.due(now + enterprise::Retry::kHeapWait - 1) && login.due(now + enterprise::Retry::kHeapWait));
+  }
+  CHECK(!login.locked() && !login.authFailures());
+  CHECK(login.fail(now, false, 0) == enterprise::Retry::kFirstDelay);
+}
+
+static void uplinkPolicyTests() {
+  using namespace website;
+  using P = UplinkPhase;
+  // A profile change in any phase: a held turn always ends in the teardown.
+  for (P phase : {P::Fallback, P::Prepare, P::Connecting, P::Online, P::Cleanup, P::Learning}) {
+    CHECK(!holdsTurn(phase) || needsTeardown(phase));
+    CHECK(needsTeardown(phase) == (phase != P::Fallback && phase != P::Prepare));
+  }
+  CHECK(holdsTurn(P::Learning) && holdsTurn(P::Connecting) && !holdsTurn(P::Online));
+  // The interface keeps its address, but the event of the lost connection never
+  // came: the next answer of the driver ends the connection.
+  using D = DriverAnswer;
+  using L = StationLink;
+  for (D answer : {D::None, D::Unknown, D::Connected, D::NotConnected})
+    for (uint64_t age : {uint64_t(0), uint64_t(kDriverAnswerSeconds), uint64_t(UINT32_MAX) + 1}) {
+      CHECK(stationLink(false, true, answer, age) == L::Down && stationLink(true, false, answer, age) == L::Down);
+      CHECK((stationLink(true, true, answer, age) == L::Ask) == (answer == D::None || age != 0));
+    }
+  CHECK(stationLink(true, true, D::Connected, kDriverAnswerSeconds - 1) == L::Up);
+  CHECK(stationLink(true, true, D::NotConnected, kDriverAnswerSeconds - 1) == L::Down);
+  CHECK(stationLink(true, true, D::Unknown, 0) == L::Up);  // no connection is dropped for a driver error
+  {
+    // The timeout after it is no login failure: the tunnel record was cleared
+    // when the connection went online, and the station had been associated.
+    enterprise::LoginResult lost;
+    lost.linkUp = true;
+    CHECK(!enterprise::countsAgainstAccount(lost));
+  }
+  // A refusal never leaves the fallback network.
+  for (unsigned i = 0; i < 8; ++i) {
+    const bool inUse = i & 1, turn = i & 2, heap = i & 4;
+    const LoginStep step = loginStep(inUse, turn, heap);
+    CHECK((step == LoginStep::Stay) == (!turn || !heap));
+    CHECK((step == LoginStep::Prepare) == (inUse && turn && heap));
+  }
+  // The login follows the same rule as a sync, and only for the block size.
+  BlockWait login;
+  CHECK(login.admits(HeapVerdict::Ready, 0) && !login.admits(HeapVerdict::Short, 0));
+  CHECK(!login.due(10000));
+  CHECK(!login.admits(HeapVerdict::BlockTooSmall, 100) && !login.admits(HeapVerdict::BlockTooSmall, 699));
+  CHECK(login.admits(HeapVerdict::BlockTooSmall, 700) && !login.admits(HeapVerdict::Short, 700));
+  CHECK(login.admits(HeapVerdict::BlockTooSmall, 701));  // checked again after leaving the fallback network
+  login.started(701);
+  CHECK(!login.admits(HeapVerdict::BlockTooSmall, 760) && login.admits(HeapVerdict::BlockTooSmall, 761));
+}
+
+static void blockWaitTests() {
+  using namespace website;
+  // A Gateway whose largest block stays at 16,372 bytes after a boot: the usual
+  // limit never lets a sync start, although an upload would be admitted.
+  const HeapBlocks heap{60000, 16372, 9000, 40000};
+  CHECK(!kSyncBudget.admits(heap) && kUploadBudget.admits(heap) && layoutAdmits(heap));
+  BlockWait rescue;
+  std::vector<uint64_t> starts;
+  for (uint64_t now = 100; now < 100 + 900; now += ExchangePacing::kHeapWait) {
+    if (!kSyncBudget.admits(heap) && rescue.due(now)) { rescue.started(now); starts.push_back(now); }
+    else if (!kSyncBudget.admits(heap)) rescue.blocked(now);
+  }
+  CHECK(starts.size() == 5 && starts.front() == 700);
+  for (size_t i = 1; i < starts.size(); ++i) CHECK(starts[i] - starts[i - 1] == BlockWait::kEvery);
+  // A completed sync ends the period; a new one takes the full time again.
+  rescue.completed();
+  CHECK(!rescue.due(5000));
+  rescue.blocked(5000);
+  rescue.blocked(5300);
+  CHECK(!rescue.due(5599) && rescue.due(5600));
+  // Blocked since the very first second.
+  BlockWait early;
+  early.blocked(0);
+  CHECK(!early.due(599) && early.due(600));
+}
+
+static void heapAdmissionTests() {
+  HeapAdmission admission;
+  CHECK(admission.enter(HeapUser::Website) && admission.owner() == HeapUser::Website);
+  for (const auto other : {HeapUser::Website, HeapUser::RadiusLogin, HeapUser::Pairing, HeapUser::Provisioning, HeapUser::None})
+    CHECK(!admission.enter(other));
+  CHECK(!admission.leave(HeapUser::Pairing) && !admission.leave(HeapUser::None) && admission.owner() == HeapUser::Website);
+  CHECK(admission.leave(HeapUser::Website) && !admission.leave(HeapUser::Website));
+  {
+    HeapTurn first(admission, HeapUser::Pairing), second(admission, HeapUser::Website);
+    CHECK(first.enter() && first.enter() && first.held() && !second.enter() && !second.held());
+    second.leave();  // Never held: must not end the turn of the first.
+    CHECK(admission.owner() == HeapUser::Pairing);
+    first.leave();
+    CHECK(second.enter() && admission.owner() == HeapUser::Website);
+  }
+  CHECK(admission.owner() == HeapUser::None);  // end of scope
+  {
+    HeapTurn sender(admission, HeapUser::Provisioning);
+    CHECK(sender.enter());
+    sender.handOver();
+  }
+  CHECK(admission.owner() == HeapUser::Provisioning);  // the job of another task still runs
+  HeapTurn next(admission, HeapUser::RadiusLogin);
+  CHECK(!next.enter() && admission.leave(HeapUser::Provisioning) && next.enter());
+}
+
+static void chunkWriterTests() {
+  struct Sink { std::string all; size_t largest = 0, calls = 0, failAt = 0; } sink;
+  const auto send = [](void *context, const char *bytes, size_t size) {
+    auto &s = *static_cast<Sink *>(context);
+    if (s.failAt && ++s.calls >= s.failAt) return false;
+    s.all.append(bytes, size);
+    if (size > s.largest) s.largest = size;
+    return true;
+  };
+  const auto json = [](gw::ChunkWriter &w, const std::string &s) {
+    w.write(reinterpret_cast<const uint8_t *>(s.data()), s.size());
+  };
+  char buffer[16];
+  {
+    gw::ChunkWriter out(buffer, sizeof(buffer), send, &sink);
+    std::string expected = "{", section;
+    out.text("{");
+    for (unsigned i = 0; i < 30; ++i) {
+      section = "\"key" + std::to_string(i) + "\":{\"nested\":[" + std::to_string(i) + "],\"s\":\"}{\"}";
+      if (i) { out.text(","); expected += ","; }
+      out.beginSection();
+      json(out, "{" + section + "}");
+      out.endSection();
+      expected += section;
+    }
+    out.text(",\"clients\":[]}");
+    expected += ",\"clients\":[]}";
+    CHECK(out.flush() && out.ok() && sink.all == expected && sink.largest <= sizeof(buffer));
+  }
+  sink = {};
+  gw::ChunkWriter empty(buffer, sizeof(buffer), send, &sink);
+  empty.beginSection(); json(empty, "{}"); empty.endSection();
+  CHECK(empty.flush() && sink.all.empty());
+  sink.failAt = 2;
+  gw::ChunkWriter failing(buffer, sizeof(buffer), send, &sink);
+  json(failing, std::string(200, 'x'));
+  CHECK(!failing.ok() && !failing.flush() && sink.all.size() == 16 && sink.calls == 2);  // nothing after a failure
+}
+
+static void heapTraceTests() {
+  HeapTrace trace;
+  const HeapSample before{60000, 28000, 31732}, after{59000, 27000, 31732};
+  CHECK(trace.note(HeapOp::Upload, before, after, 30000));  // the first result of a class
+  CHECK(!trace.note(HeapOp::Upload, before, after, 29500) && trace.row(HeapOp::Upload).worstMinimum == 30000);
+  CHECK(trace.note(HeapOp::Upload, before, after, 28900) && trace.row(HeapOp::Upload).worstMinimum == 28900);
+  CHECK(trace.note(HeapOp::Upload, before, {59000, 27000, 17396}, 40000));  // a block that stays split
+  CHECK(!trace.note(HeapOp::Upload, before, {59000, 27000, 17396}, 40000));
+  const auto &row = trace.row(HeapOp::Upload);
+  CHECK(row.count == 5 && row.minimum == 40000 && row.worstMinimum == 28900 && row.worstLargest == 17396);
+  CHECK(trace.note(HeapOp::Status, before, after, HeapTrace::kUnmeasured));
+  CHECK(trace.row(HeapOp::Status).minimum == HeapTrace::kUnmeasured && trace.row(HeapOp::Status).worstMinimum == 59000);
+  CHECK(!trace.row(HeapOp::Logs).count && !trace.note(HeapOp::Count, before, after, 1));
+}
+
+static void loginFailureTests() {
+  using namespace enterprise;
+  // tunnel, link up, rejected, key exchange -> counts
+  const struct { LoginResult result; bool counts; const char *name; } cases[] = {
+      {{false, false, false, false}, false, "RADIUS silent, timeout"},
+      {{false, false, true, false}, false, "RADIUS down or TLS out of memory, reason 23"},
+      {{false, true, true, false}, false, "deauthentication without a new login"},
+      {{true, false, true, false}, true, "password rejected"},
+      {{true, false, false, false}, true, "rejected, but reported as another reason or a timeout"},
+      {{true, false, false, true}, false, "login accepted, key exchange lost"},
+      {{true, true, false, false}, false, "link up, no address or beacon lost"},
+      {{true, true, true, false}, true, "re-authentication rejected"},
+  };
+  for (const auto &c : cases) {
+    CHECK(countsAgainstAccount(c.result) == c.counts);
+    if (countsAgainstAccount(c.result) != c.counts) std::printf("  case: %s\n", c.name);
+  }
+  Retry retry;
+  uint64_t now = 0;
+  for (unsigned i = 0; i < 10; ++i) now += retry.fail(now, countsAgainstAccount({false, false, true, false}), i);
+  CHECK(!retry.locked() && !retry.authFailures() && retry.due(now));
+  for (unsigned i = 0; i < 3; ++i) {
+    CHECK(!retry.locked());
+    now += retry.fail(now, countsAgainstAccount({true, false, i != 1, false}), i);
+  }
+  CHECK(retry.locked() && !retry.due(now + 100000000));
+}
+
+static void clockPolicyTests() {
+  using namespace website;
+  using S = ClockSource;
+  const int64_t build = civilDays(2026, 12, 21) * kDay;
+  ClockFloor floor{build, 0};
+  // Before the floor, on it, normal, and absurdly far ahead.
+  CHECK(!acceptsNetworkTime(0, floor) && !acceptsNetworkTime(build - 1, floor) && acceptsNetworkTime(build, floor));
+  CHECK(acceptsNetworkTime(build + 200 * kDay, floor) && !acceptsNetworkTime(build + kClockHorizon + 1, floor));
+  // Going backwards: allowed until a server has confirmed the date, then not.
+  const int64_t now = build + 100 * kDay;
+  CHECK(acceptsNetworkTime(now - 50 * kDay, floor));
+  CHECK(!floor.verify(now + 2 * kDay, now) && !floor.verify(now - 2 * kDay, now) && floor.value() == build);
+  CHECK(floor.verify(now - 5, now) && floor.value() == now - 5 - kDay);
+  CHECK(!acceptsNetworkTime(now - 50 * kDay, floor) && acceptsNetworkTime(now - 3600, floor));
+  CHECK(!floor.verify(now - 10 * kDay, now - 10 * kDay) && floor.value() == now - 5 - kDay);  // never lowered
+  CHECK(acceptsNetworkTime(build + kClockHorizon, floor));  // the horizon follows the build, not the floor
+
+  const auto is = [](const NtpPlan &p, S a, S b, S c) { return p.slots[0] == a && p.slots[1] == b && p.slots[2] == c; };
+  CHECK(is(planNtp(false, false, 0), S::Pool, S::PoolBackup, S::None));  // as before this change
+  CHECK(is(planNtp(false, true, 0), S::Dhcp, S::Pool, S::PoolBackup));
+  CHECK(is(planNtp(true, true, 0), S::SavedHost, S::Dhcp, S::Pool));
+  CHECK(is(planNtp(true, true, sourceBit(S::SavedHost)), S::Dhcp, S::Pool, S::PoolBackup));
+  CHECK(is(planNtp(false, true, sourceBit(S::Dhcp)), S::Pool, S::PoolBackup, S::None));
+  // Every source refused: ask all of them again instead of none.
+  CHECK(is(planNtp(true, true, 0xff), S::SavedHost, S::Dhcp, S::Pool));
+
+  const auto parse = [](const char *s) { return parseServerTime(s, strlen(s)); };
+  CHECK(parse("\"2026-12-22T15:04:05.678Z\"") == civilDays(2026, 12, 22) * kDay + 15 * 3600 + 4 * 60 + 5);
+  CHECK(parse("2026-12-22T15:04:05Z") == parse("\"2026-12-22T15:04:05.678Z\""));
+  for (const char *bad : {"", "\"", "null", "1798000000", "2026-12-22", "2026-13-22T15:04:05Z", "2026-12-22 15:04:05Z",
+                          "2026-12-22T15:04:05+07:00", "2026-12-22T15:04:05", "2026-12-22T15:04:05."})
+    CHECK(parse(bad) == 0);
+}
+
+// Record 1 of node 2 always gets the same answer. Records of the same node wait
+// behind it, and nodes 2 and 3 store a new one every hour.
+struct OneRefused {
+  uint64_t longest = 0, ended = 0;  // of the others; when record 1 was given up
+  unsigned left = 0, requests = 0;  // others not delivered; requests for record 1
+  bool repaired = false;            // record 1 arrived after the website took it
+};
+static OneRefused oneRefused(int status, const char *code, uint64_t uptime) {
+  constexpr uint64_t hour = 3600, end = 24 * hour;
+  ForwardingRun run;
+  run.uptime = uptime;
+  std::map<uint32_t, uint64_t> added;
+  uint32_t sequence = 0;
+  while (sequence < 41) { run.add(++sequence, 2); added[sequence] = 0; }
+  OneRefused result;
+  for (uint64_t now = 0; now < end; ++now) {
+    if (now % 60 == 0) run.holds.synced();
+    if (now % hour == 0 && now < end - hour)
+      for (uint16_t node : {uint16_t(2), uint16_t(3)}) { run.add(++sequence, node); added[sequence] = now; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.sequence == 1) { ++result.requests; return std::make_pair(status, code); }
+      result.longest = std::max(result.longest, now - added[r.sequence]);
+      return std::make_pair(201, "");
+    });
+    if (!result.ended && !run.rejected.empty()) result.ended = now;
+  }
+  for (const auto &r : run.waiting) result.left += r.sequence != 1;
+  CHECK(run.rejected.size() <= 1 && run.accepted.size() + run.rejected.size() + run.waiting.size() == sequence);
+  run.holds.synced();
+  run.run(end, end + website::ForwardingHolds::kLongestHold + 1, [](const StoredRecord &) { return std::make_pair(201, ""); });
+  result.repaired = run.waiting.empty() && run.accepted.back() == 1;
+  return result;
+}
+
+static void oneRefusedRecordTests() {
+  const struct { int status; const char *code; bool final; } answers[] = {
+      {400, "INVALID_IOT_EVENT", true}, {409, "EVENT_CONFLICT", true}, {400, "INVALID_INPUT", false},
+      {409, "ALREADY_EXISTS", false}, {413, "", false}, {422, "", false}, {425, "IOT_EVENT_TOO_EARLY", false},
+      {403, "DEVICE_BINDING_MISMATCH", false}, {404, "", false}, {503, "IOT_GAS_NOT_READY", false},
+      {500, "", false}, {503, "SERVICE_UNAVAILABLE", false}, {200, "", false}, {0, "", false}};
+  for (const auto &a : answers) {
+    for (uint64_t uptime : {uint64_t(0), uint64_t(website::ForwardingHolds::kSettled)}) {
+      const OneRefused r = oneRefused(a.status, a.code, uptime);
+      const bool node = website::delivery(a.status, a.code, "", "event") == website::Delivery::HoldNode;
+      CHECK(!r.left && r.longest <= 300);  // the others never wait longer than one backoff
+      CHECK(r.requests <= (node ? 24 * 60 : 24 * 20));
+      if (a.final) CHECK(r.ended && uptime + r.ended >= website::ForwardingHolds::kSettled && r.ended <= 3700);
+      else CHECK(!r.ended && r.repaired);  // kept, and sent once the website takes it
+    }
+  }
+}
+
+// Node 3 has one record that the website never takes and cannot refuse
+// properly. Node 2 has a refused record and good ones behind it. No other node
+// sends anything, so no accepted record puts node 3 back.
+static void failingBesideRefusedTests() {
+  for (const auto &failure : {std::make_pair(500, ""), std::make_pair(0, "")}) {
+    for (const auto &refusal : {std::make_pair(400, "INVALID_INPUT"), std::make_pair(425, "IOT_EVENT_TOO_EARLY")}) {
+      ForwardingRun run;
+      run.add(1, 3);
+      for (uint32_t sequence = 2; sequence <= 12; ++sequence) run.add(sequence, 2);
+      run.run(0, 24 * 3600, [&](const StoredRecord &r) {
+        return r.sequence == 1 ? failure : r.sequence == 2 ? refusal : std::make_pair(201, "");
+      });
+      CHECK(run.accepted.size() == 10 && run.rejected.empty());
+    }
+  }
+}
+
+// The website does not know node 2, which is tried again after each sync, and
+// refuses every record of nodes 3 and 4. Node 5 has one refused record and good
+// ones behind it. The attempts of node 2 must not give node 3 every turn.
+static void turnsBesideUnknownNodeTests() {
+  ForwardingRun run;
+  for (uint32_t sequence = 1; sequence <= 400; ++sequence) run.add(sequence, uint16_t(2 + sequence % 3));
+  for (uint64_t at = 0; at < 6 * 3600; at += 60) {
+    if (at == 3600)  // the pause has its full length
+      for (uint32_t sequence = 401; sequence <= 406; ++sequence) run.add(sequence, 5);
+    run.run(at, at + 60, [](const StoredRecord &r) {
+      return r.client == 2 ? std::make_pair(404, "") : r.client < 5 || r.sequence == 401 ? std::make_pair(422, "") : std::make_pair(201, "");
+    });
+    run.holds.synced();
+  }
+  CHECK(run.accepted.size() == 5 && run.rejected.empty());
+}
+
+// Four nodes have a backlog, and the first record of each never gets a proper
+// answer. It must not cost an attempt, and with it a timeout, after each good
+// record of its node.
+static void deadRecordInBacklogTests() {
+  for (const int status : {500, 0, -1, 200}) {
+    ForwardingRun run;
+    for (uint32_t sequence = 1; sequence <= 400; ++sequence) run.add(sequence, uint16_t(2 + sequence % 4));
+    run.run(0, 7200, [&](const StoredRecord &r) { return r.sequence <= 4 ? std::make_pair(status, "") : std::make_pair(201, ""); });
+    CHECK(run.accepted.size() == 396 && run.requests <= 396 + 100);
+  }
+}
+
+// After an outage the ring is full, because the nodes also send their backlog.
+// The website takes every record except the oldest ones, which node 2 sent. No
+// other node can store a record that would be accepted next, so the records of
+// node 2 must make room by themselves.
+static void fullRingTests() {
+  using namespace website;
+  static Outbox box;
+  const struct { int status; const char *code; uint32_t bad; uint16_t nodes; } cases[] = {
+      {500, "", 1, 1}, {0, "", 1, 1}, {400, "INVALID_INPUT", 1, 1}, {400, "INVALID_INPUT", 100, 1}, {425, "IOT_EVENT_TOO_EARLY", 100, 1},
+      {500, "", 100, 1}, {500, "", 100, 8}, {0, "", 100, 8}};
+  for (const auto &c : cases) {
+    MemoryFile f;
+    CHECK(box.begin(f, 256) == nullptr);
+    uint32_t number = 0;
+    while (number < 192) {
+      const uint16_t node = number < c.bad ? uint16_t(2 + number % c.nodes) : uint16_t(100 + number % 8);
+      CHECK(box.admit(stored(node, bytes(gasNumber(number++)))) == Admit::STORED);
+    }
+    ForwardingHolds holds;
+    RefusalStreak streak;
+    Backoff retry;
+    unsigned kept = 0;
+    bool intact = true;
+    for (uint64_t now = 0; now < 7200; ++now) {
+      ForwardingWindow window;
+      window.begin(holds.round());
+      uint32_t stuck[kWindow];
+      uint8_t stuckCount = 0;
+      bool leading = true;
+      for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+        SlotState state;
+        StoredRecord r;
+        intact &= box.readState(seq, state) && box.read(seq, r);
+        if (state.retired != Retired::None) continue;
+        leading = leading && stuckCount < kWindow && holds.waits(r, now);
+        if (leading) stuck[stuckCount++] = seq;
+        if (holds.ready(r, now)) window.offer(r);
+      }
+      if (box.crowdedByFinished())
+        for (uint32_t i = 0, copy = 0; i < stuckCount && box.relocate(stuck[i], &copy) == Admit::STORED; ++i)
+          holds.moved(stuck[i], copy);
+      if (window.count && retry.ready(now)) {
+        const StoredRecord r = window.rows[0];
+        const bool taken = r.client >= 100;
+        const int answer = taken ? 201 : c.status;
+        const Verdict v = judge(holds, streak, r, delivery(answer, taken ? "" : c.code, taken ? "event" : "", "event"),
+                                answer, UINT32_MAX, now);
+        if (v.wait) retry.retry(now, v.minimum);
+        else retry.reset();
+        SlotState state;
+        state.retired = v.retire;
+        if (v.retire != Retired::None) intact &= box.updateState(r.sequence, state);
+      }
+      uint32_t release = box.consumed();
+      for (uint32_t seq = release + 1; seq <= box.lastSequence(); ++seq) {
+        SlotState state;
+        intact &= box.readState(seq, state);
+        release = Outbox::contiguousRelease(release, seq, state.retired);
+      }
+      intact &= box.consume(release);
+      if (now % 2 == 0) kept += box.admit(stored(100, bytes(gasNumber(number++)))) == Admit::STORED;
+    }
+    CHECK(intact && kept >= 3300 && box.unsent() <= c.bad + 2);
+  }
+}
+
+// The website route is switched off for hours, then on.
+static void routeSwitchedOffTests() {
+  using namespace website;
+  constexpr uint64_t hour = 3600, on = 12 * hour + 17;
+  Backoff sync;
+  unsigned syncs = 0;
+  uint64_t synced = 0;
+  for (uint64_t now = 0; !synced; ++now) {
+    if (!sync.ready(now)) continue;
+    ++syncs;
+    if (now >= on) synced = now;
+    else sync.retry(now);
+  }
+  // It can also be switched off between two syncs: then the uploads get the answer.
+  ForwardingRun run;
+  uint32_t sequence = 0;
+  while (sequence < 50) { ++sequence; run.add(sequence, uint16_t(2 + sequence % 2)); }
+  for (uint64_t at = 0; at < 12 * hour; at += hour) {
+    run.add(++sequence, 2);
+    run.add(++sequence, 3);
+    run.run(at, at + hour, [](const StoredRecord &) { return std::make_pair(503, "IOT_GATEWAY_NOT_CONFIGURED"); });
+  }
+  CHECK(syncs <= 12 * 13 && synced - on <= 300);
+  CHECK(run.requests <= 12 * 13);
+  CHECK(run.waiting.size() == sequence && run.accepted.empty() && run.rejected.empty());
+  const auto working = [](const StoredRecord &) { return std::make_pair(201, ""); };
+  run.run(12 * hour, 12 * hour + 301, working);
+  CHECK(!run.accepted.empty());  // starts by itself
+  run.run(12 * hour + 301, 12 * hour + 1300, working);
+  CHECK(run.waiting.empty() && run.accepted.size() == sequence && run.rejected.empty());
+}
+
+static void websiteErrorTests() {
+  using namespace website;
+  char stored[48], line[48];
+  const auto shown = [&](const char *text) {
+    memset(stored, 'x', sizeof(stored));
+    memset(line, 'x', sizeof(line));
+    snprintf(stored, sizeof(stored), "%s", text);
+    serialErrorText(line, stored);
+    return std::string(line);
+  };
+  requestError(stored, sizeof(stored), "sync", 503);
+  serialErrorText(line, stored);
+  CHECK(!strcmp(line, "sync HTTP 503"));
+  requestError(stored, sizeof(stored), "telemetry", 0);
+  serialErrorText(line, stored);
+  CHECK(!strcmp(line, "telemetry connection failed"));
+  CHECK(shown("").empty() && shown("website_refuses_every_record") == "website_refuses_every_record");
+  CHECK(shown("a\" b=\"c\\\r\nOUTPUT: d") == "a? b??c???OUTPUT? d");
+  CHECK(shown("https://192.0.2.1/x") == "https???192.0.2.1?x");
+  CHECK(shown("\xC3\xA9\x7F\t%s") == "?????s");
+  // An array without an end, and a shorter target.
+  memset(stored, 'e', sizeof(stored));
+  serialErrorText(line, stored);
+  CHECK(std::string(line) == std::string(47, 'e'));
+  char small[5];
+  serialErrorText(small, stored);
+  CHECK(!strcmp(small, "eeee"));
+}
+
 int main() {
   codecContract();
   outboxTests();
+  outboxIndexTests();
+  stuckNodeTests();
+  outboxStartTests();
+  failedCommitTests();
+  moveCostTests();
+  interruptedMoveTests();
+  damagedStateTests();
+  firstIdentityTests();
+  uncommittedIdentityTests();
+  reusedNumberTests();
+  powerLossTests();
   sinkTests();
   provisioningTests();
   accessTests();
   europeTests();
   websiteTests();
   websiteDurableTests();
+  bindingRowsTests();
+  backlogTests();
+  publishedIdentityTests();
+  pageTicketTests();
+  retryScopeTests();
+  refusalStreakTests();
+  refusedFrontTests();
+  refusingNodesTests();
+  refusedNodeTests();
+  refusalPauseTests();
+  restartLoopTests();
+  turnByNodeTests();
   websiteSyncTests();
   serialLineTests();
+  oneRefusedRecordTests();
+  failingBesideRefusedTests();
+  turnsBesideUnknownNodeTests();
+  deadRecordInBacklogTests();
+  fullRingTests();
+  routeSwitchedOffTests();
+  websiteErrorTests();
+  heapRefusalTests();
+  uplinkPolicyTests();
+  blockWaitTests();
+  heapAdmissionTests();
+  chunkWriterTests();
+  heapTraceTests();
+  loginFailureTests();
+  clockPolicyTests();
   std::printf("%s: %d/%d gateway core checks\n", failures ? "FAIL" : "PASS", checks - failures, checks);
   return failures ? 1 : 0;
 }

@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![PlatformIO](assets/badges/platformio.svg) ![C++17](assets/badges/cplusplus.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 # Gateway verification and reproducible evidence
@@ -41,6 +39,25 @@ For VS Code, open **`firmware/`** and click **PROJECT TASKS → heltec_v3 → Bu
 The native tests compile the **gateway firmware's** codec/HMAC, per-node replay and session validation, archived day reconstruction and CRC, scheduler fairness/ACK reserve, CAD deferral policy, downlink sequence reservations across power cycles, queue capacity and four-node identity separation. The independent public wire vector is cross-checked against Python SHA256. The dashboard tests verify authentication, missing/stale kWh semantics and embedded gzip parity. CI also parses generated SVG images, wiring netlists and PlatformIO package versions.
 
 The current gateway firmware is compiled for **`heltec_wifi_lora_32_V3`** using pinned pioarduino **55.03.311**, RadioLib **7.8.1**, ArduinoJson **7.3.1**. After the build, the actual partition/image map and source+flash ZIP SHA256 are checked. The ZIP intentionally excludes ELF debugging data. See [CI workflow](../.github/workflows/ci.yml) and [GitHub Actions](https://github.com/gedxxe/esp32-modbus-energy-gateway/actions) for the **exact commit's** results.
+
+</details>
+
+<details>
+<summary><b>Measured on a bench board, 2026-12-23</b></summary>
+
+One Heltec V3.4 on a desk, image built from `75e559e` (v0.3.1), 26 minutes, values from the serial output. The numbers refer to the [board checks](BOARD_CHECKS.md).
+
+| Check | Measured | Result |
+|---|---|---|
+| Update of the application only, from v0.3.0 | 802.1X profile, certificate, LoRa network and outbox kept; no restart | Passed |
+| 29, idle heap with 802.1X | 80,096 bytes free, largest block 31,732 | Passed; the limits are 50,176 and 17,396 |
+| Lowest free heap | 42,552 bytes, in a sync | Recorded; v0.3.0 on this board: 27,716 |
+| Stack never used | radio 5,980; storage 2,004; website 3,780; web server 8,036; main loop 5,036 bytes | Recorded |
+| 32, records leave | The Gateway reported `sync_error`; the serial output of this image does not give the reason | **Not proven** |
+
+The image of the last commit, `c2beb7f`, ran for four minutes on the same board, with the stored data of the first run and without a Client. It started once, opened the outbox without a storage error and logged in with 802.1X and the saved certificate. The heap was 79,720 to 80,004 bytes free with a largest block of 31,732, and 42,460 bytes at the lowest. Unused stack: radio 6,036; storage 1,996; website 3,780; web server 8,028; main loop 5,036 bytes. The website answered 503, because the Gateway route is not switched on there.
+
+These runs say nothing about uploads, a Modbus meter, radio range or 24 hours of operation. The [memory map](MEMORY.md#measured-on-a-bench-board) compares the heap with the calculated values.
 
 </details>
 

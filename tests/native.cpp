@@ -3,6 +3,7 @@
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
 #include "../firmware/include/adaptive/enterprise_profile.h"
+#include "adaptive/website_endpoint.h"
 #include "storage/sequences.h"
 #include "storage/archive.h"
 #include <map>
@@ -1039,6 +1040,8 @@ void enterpriseProfileAndRetry() {
   strcpy(profile.login.identity, "identity@example.test");
   strcpy(profile.login.username, "public-fixture");
   strcpy(profile.login.password, "fixture-only");
+  CHECK(!profile.valid());  // the SSID is part of the profile, never assumed
+  strcpy(profile.ssid, "Example Corp WiFi");
   CHECK(profile.valid());
   CHECK(!ready(profile.ca[0], true));
   strcpy(profile.ca, "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n");
@@ -1058,6 +1061,29 @@ void enterpriseProfileAndRetry() {
   CHECK(!profile.valid());
   CHECK(!hostname("radius.example.test.", 20));
 
+  // SSID rules: 1 to 32 printable bytes, NUL-terminated.
+  CHECK(ssidText("x", 2) && ssidText("Example Corp WiFi", kSsidCapacity));
+  CHECK(!ssidText("", kSsidCapacity));
+  char longSsid[kSsidCapacity + 1];
+  memset(longSsid, 'a', 33); longSsid[33] = 0;
+  CHECK(!ssidText(longSsid, sizeof(longSsid)));
+  CHECK(!ssidText("bad\tname", kSsidCapacity));
+
+  // A v1 record (no SSID field) upgrades to version 2 with the only SSID v1
+  // firmware joined; other fields stay byte-identical.
+  Profile v1;
+  v1.version = 1;
+  strcpy(v1.login.identity, "identity@example.test");
+  strcpy(v1.login.username, "public-fixture");
+  strcpy(v1.login.password, "fixture-only");
+  Profile stored;
+  memcpy(static_cast<void *>(&stored), &v1, kV1Bytes);  // a v1 record is read as raw bytes
+  CHECK(stored.version == 1 && !stored.valid());
+  CHECK(stored.upgradeV1() && stored.version == 2 && !strcmp(stored.ssid, kV1Ssid));
+  CHECK(!strcmp(stored.login.username, "public-fixture"));
+  CHECK(!stored.upgradeV1());  // already version 2
+  CHECK(sizeof(Profile) == kV1Bytes + kSsidCapacity);
+
   Retry retry;
   CHECK(retry.due(0));
   CHECK(retry.fail(0, false, 7) == 37);
@@ -1074,6 +1100,35 @@ void enterpriseProfileAndRetry() {
   CHECK(!retry.locked() && retry.authFailures() == 0);
   const auto cappedMinimum = retry.fail(0, false, 0);
   CHECK(cappedMinimum < retry.fail(0, false, 15));
+}
+
+void websiteEndpoint() {
+  using gw::adaptive::website::endpointAuthority;
+  using gw::adaptive::website::validEndpoint;
+  CHECK(validEndpoint("https://server.example/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:8443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:1/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:65535/api/iot-gateway"));
+  CHECK(validEndpoint("https://192.0.2.10:8443/api/iot-gateway"));
+  CHECK(validEndpoint("https://server.example:80/api/iot-gateway"));
+  size_t authorityLength;
+  const char *authority = endpointAuthority("https://server.example:80/api/iot-gateway", authorityLength);
+  CHECK(authority && std::string(authority, authorityLength) == "server.example:80");
+  CHECK(!validEndpoint("https://server.example:0/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:65536/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:123456/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:08443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:abc/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443:443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443"));
+  CHECK(!validEndpoint("https://server.example.:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example-:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example@server.example:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://[::1]:8443/api/iot-gateway"));
+  CHECK(!validEndpoint("https://server.example:8443/api/iot-gateway?test=1"));
+  CHECK(!validEndpoint("https://server.example:8443/api/iot-gateway#test"));
 }
 
 int main(int argc, char **argv) {
@@ -1120,5 +1175,6 @@ int main(int argc, char **argv) {
   fourNodePtmp();
   retainedLastValidReading();
   enterpriseProfileAndRetry();
+  websiteEndpoint();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

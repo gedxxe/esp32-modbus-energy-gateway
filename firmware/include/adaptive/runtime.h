@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "adaptive/outbox.h"
+#include "adaptive/record_page.h"
 #include "adaptive/station_sink.h"
 
 namespace gw { namespace adaptive {
@@ -77,20 +78,18 @@ struct GatewayStatus {
   bool psram = false;       // Always false on the Heltec V3.4 (ESP32-S3FN8 has no PSRAM).
 };
 
+// The part of GatewayStatus that the website and storage tasks need.
+struct NetworkStatus {
+  bool configured = false;
+  uint16_t network = 0, gateway = 0, population = 0;
+  uint32_t generationTag = 0, frequencyKhz = 0;
+  char region[sizeof(GatewayStatus::region)] = {};
+};
+
 struct CommandResult {
   uint32_t id = 0;
   bool done = false, ok = false;
   char message[96] = {};
-};
-
-constexpr size_t kRecordPage = 16;
-struct RecordPage {
-  bool ok = false;
-  uint32_t lastSequence = 0, consumed = 0, oldest = 0;
-  size_t count = 0;
-  StoredRecord records[kRecordPage];
-  uint32_t identityTags[kRecordPage]{};
-  const char *quarantineReasons[kRecordPage]{};
 };
 
 // Starts the storage owner and the radio worker. Call after Wi-Fi is up so the
@@ -98,9 +97,12 @@ struct RecordPage {
 bool start();
 void wakeWebsiteStorage();
 bool status(GatewayStatus &out);
+bool status(NetworkStatus &out);
 // Copies one registry position under the snapshot lock.
 bool client(uint16_t position, ClientState &out);
 // Copies the CSV (bounded) and queues verification + NVS write. Returns the id.
+// The caller holds the HeapUser::Provisioning turn and hands it over when the
+// id is not zero; the storage task ends it.
 uint32_t provision(const char *csv, size_t size, const char *&error);
 uint32_t createNetwork(const PairingSettings &settings, bool confirmed, const char *&error);
 enum class PairingAction : uint8_t { INVENTORY, ADD, UNASSIGN, DOWNLOAD, BIND, WEBSITE_FILE };
@@ -116,8 +118,10 @@ uint32_t saveAccess(const char *ap, const char *code, const char *&error);
 // frame was sent in this boot. Returns the command id.
 uint32_t waiveAirtime(const char *&error);
 bool lastResult(CommandResult &out);
-// Records with sequence > after, oldest first, at most kRecordPage.
-bool records(uint32_t after, RecordPage &out);
+// Records with sequence > after, oldest first, at most kRecordPage. Web server
+// task only. The page stays unchanged until the next call; null after 5 s
+// without an answer.
+const RecordPage *records(uint32_t after);
 const char *upstreamCommit();
 const char *clientCommit();
 

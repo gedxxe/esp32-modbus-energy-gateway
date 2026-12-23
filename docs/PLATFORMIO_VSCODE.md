@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="190" /></p>
-
 ![PlatformIO](assets/badges/platformio.svg) ![Heltec V3.4](assets/badges/board.svg) ![C++17](assets/badges/cplusplus.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 # Open this Heltec V3.4 gateway in PlatformIO / VS Code

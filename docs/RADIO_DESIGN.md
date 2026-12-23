@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
@@ -20,7 +18,7 @@ Power meter -- Modbus RTU / RS485 --> ESP32-S3 node
           --> Heltec V3.4 gateway (HMAC, replay checks, receiver)
           --> last-valid snapshot / checkpoint archive
           --> local HTTP API
-          --> Midea Engineering dashboard
+          --> local Gateway dashboard
 ```
 
 The selected meter produces a total active energy value in kWh. The radio protocol v1 carries the fully scaled engineering value, flags, profile identifier, meter inventory identifier, source UTC when valid, sample age, checkpoint day and revision. The gateway checks the packet authentication tag, source address, session, replay window and payload fields before updating its in-memory snapshot. No second PT/CT scaling is done at the receiver. The latest received telemetry and the most recent **valid** kWh reading are independent: an invalid newer packet must not erase the most recent good measurement. The displayed value is always accompanied by an age/freshness indicator and is never silently presented as a new sample.

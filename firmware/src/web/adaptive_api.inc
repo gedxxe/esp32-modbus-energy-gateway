@@ -3,8 +3,6 @@
 // Handlers copy published snapshots and enqueue bounded commands only. Large
 // responses are streamed one Client or record at a time in small chunks.
 
-constexpr size_t kChunk = 2048;
-
 void setNumber(JsonObject o, const char *key, double value) {
   if (std::isfinite(value)) o[key] = value;
   else o[key] = nullptr;  // A missing measurement is never a numeric zero.
@@ -12,12 +10,11 @@ void setNumber(JsonObject o, const char *key, double value) {
 uint64_t ageMs(uint64_t nowUs, uint64_t atUs) { return nowUs >= atUs ? (nowUs - atUs) / 1000 : 0; }
 
 esp_err_t sendDoc(httpd_req_t *req, JsonDocument &doc, bool comma) {
-  static char buffer[kChunk];  // httpd runs one handler at a time (single server task).
-  size_t n = 0;
-  if (comma) buffer[n++] = ',';
-  const size_t written = serializeJson(doc, buffer + n, sizeof(buffer) - n);
-  if (!written || written >= sizeof(buffer) - n) return ESP_FAIL;
-  return httpd_resp_send_chunk(req, buffer, n + written);
+  if (doc.overflowed()) return ESP_FAIL;  // Memory was short: never send an incomplete object.
+  ChunkWriter out = chunks(req);
+  if (comma) out.text(",");
+  serializeJson(doc, out);
+  return out.flush() ? ESP_OK : ESP_FAIL;
 }
 esp_err_t sendRaw(httpd_req_t *req, const char *text) { return httpd_resp_send_chunk(req, text, strlen(text)); }
 void streamHeaders(httpd_req_t *req) {
@@ -132,6 +129,20 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   adaptive::lastResult(r);
   const uint64_t now = uint64_t(esp_timer_get_time());
   streamHeaders(req);
+  adaptive::HeapSpan span(adaptive::HeapOp::Status);
+  // One section at a time: the document never holds the whole status.
+  ChunkWriter out = chunks(req);
+  bool first = true;
+  const auto emit = [&](JsonDocument &section) {
+    if (section.overflowed()) return false;
+    out.text(first ? "{" : ",");
+    first = false;
+    out.beginSection();
+    serializeJson(section, out);
+    out.endSection();
+    section.clear();
+    return out.ok();
+  };
   JsonDocument d;
   d["stack"] = "adaptive";
   d["board"] = board::name;
@@ -151,6 +162,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   d["accessConfigured"] = accessStored;  // false: open AP, first setup
   d["uptimeMs"] = now / 1000;
   d["gaugeMaxDefault"] = fort::flow_meter::DEFAULT_GAUGE_MAX;
+  if (!emit(d)) return ESP_FAIL;
   adaptive::website::View site;
   adaptive::website::view(site);
   JsonObject web = d["website"].to<JsonObject>();
@@ -158,12 +170,15 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   web["wifiConfigured"] = site.wifiConfigured;
   web["staConnected"] = site.staConnected;
   web["clockReady"] = site.clockReady;
+  web["clockSource"] = site.clockSource;
   web["online"] = site.online;
   web["lastSync"] = site.lastSync;
   web["lastForward"] = site.lastForward;
   web["state"] = site.state;
   web["lastError"] = site.error;
   web["heapSkips"] = site.heapSkips;
+  web["syncRescues"] = site.syncRescues;
+  web["skippedBindings"] = site.skippedBindings;
   web["stackMin"] = site.stackMin;
   JsonObject tls = web["tls"].to<JsonObject>();
   if (site.tls.freeBefore != adaptive::website::kHeapUnmeasured) {
@@ -187,10 +202,25 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
     web["pinnedNode"] = site.pinnedNode;
     web["pinnedReason"] = site.pinnedReason;
   }
+  JsonObject backlog = web["backlog"].to<JsonObject>();
+  backlog["unsent"] = site.backlog.unsent;
+  backlog["used"] = site.backlog.used;
+  backlog["capacity"] = site.backlog.capacity;
+  backlog["ready"] = site.backlog.ready();
+  backlog["quarantined"] = site.backlog.quarantined;
+  backlog["unbound"] = site.backlog.unbound;
+  backlog["nodeHeld"] = site.backlog.nodeHeld;
+  backlog["delayed"] = site.backlog.delayed;
+  backlog["filling"] = site.backlog.filling();
+  if (const uint32_t age = site.backlog.oldestAge(adaptive::website::trustedUtc())) {
+    backlog["oldestNode"] = site.backlog.oldestNode;
+    backlog["oldestAgeS"] = age;
+  }
   web["candidatesUnavailable"] = site.candidatesUnavailable;
   web["candidatesTruncated"] = site.candidatesTruncated;
   web["settingsPending"] = site.settingsPending;
   web["settingsResult"] = site.settingsResult;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject c = d["config"].to<JsonObject>();
   c["configured"] = s.configured; c["profileBound"] = s.profileBound; c["network"] = s.network;
   c["gateway"] = s.gateway; c["population"] = s.population;
@@ -203,6 +233,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   c["syncWord"] = adaptive_lora::phy::privateSyncWord; c["preamble"] = adaptive_lora::phy::preambleSymbols;
   c["dataSfMin"] = adaptive_lora::phy::dataSf; c["dataSfMax"] = adaptive_lora::phy::maxDataSf;
   c["codingRate"] = adaptive_lora::phy::codingRateDenominator;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject l = d["link"].to<JsonObject>();
   const auto &k = s.link;
   l["frame"] = k.frame; l["session"] = k.session; l["rxPackets"] = k.rxPackets; l["authenticated"] = k.authenticated;
@@ -218,6 +249,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   l["worstCryptoRxUs"] = k.worstCryptoRxUs; l["retunes"] = k.retunes; l["unreachable"] = k.unreachable;
   l["firstUnreachable"] = k.firstUnreachable; l["lastDataSf"] = k.lastDataSf; l["logDropped"] = k.logDropped;
   if (k.bitmapSeen) { l["bitmapFrame"] = k.bitmapFrame; l["bitmapAccepted"] = k.bitmapAccepted; l["bitmapRound"] = k.bitmapRound; }
+  if (!emit(d)) return ESP_FAIL;
   JsonObject a = d["sink"].to<JsonObject>();
   const auto &q = s.sink;
   a["offers"] = q.offers; a["acknowledged"] = q.acknowledged; a["refused"] = q.refused; a["queued"] = q.queued;
@@ -234,6 +266,7 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   o["fsTotal"] = st.fsTotal; o["stackMin"] = st.stackMin;
   o["pairingStackMin"] = st.pairingStackMin; o["pairingHeapBefore"] = st.pairingHeapBefore;
   o["pairingHeapMin"] = st.pairingHeapMin; o["pairingKeygenMs"] = st.pairingKeygenMs;
+  if (!emit(d)) return ESP_FAIL;
   JsonObject m = d["resources"].to<JsonObject>();
   m["freeInternal"] = s.freeInternal; m["largestInternal"] = s.largestInternal; m["minimumInternal"] = s.minimumInternal;
   m["radioStackMin"] = s.radioStackMin; m["httpStackMin"] = uxTaskGetStackHighWaterMark(nullptr);
@@ -260,13 +293,9 @@ esp_err_t adaptiveStatus(httpd_req_t *req) {
   air["refused"] = s.airtime.refused; air["framesDeferred"] = s.airtime.framesDeferred;
   JsonObject res = d["result"].to<JsonObject>();
   res["id"] = r.id; res["done"] = r.done; res["ok"] = r.ok; res["message"] = r.message;
-  // Stream: the object without its closing brace, then each Client.
-  String head;
-  serializeJson(d, head);
-  head.remove(head.length() - 1);
-  head += ",\"clients\":[";
-  if (httpd_resp_send_chunk(req, head.c_str(), head.length()) != ESP_OK) return ESP_FAIL;
-  head = String();
+  if (!emit(d)) return ESP_FAIL;
+  out.text(",\"clients\":[");
+  if (!out.flush()) return ESP_FAIL;
   adaptive::ClientState client;
   for (uint16_t i = 0; i < s.population && i < adaptive::kRegistryLimit; ++i) {
     if (!adaptive::client(i, client)) break;
@@ -285,9 +314,11 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
       httpd_query_key_value(query, "after", value, sizeof(value)) == ESP_OK)
     after = strtoul(value, nullptr, 10);
-  static adaptive::RecordPage page;
-  if (!adaptive::records(after, page)) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
+  const adaptive::RecordPage *found = adaptive::records(after);
+  if (!found) return text(req, 503, "Gateway storage is busy; wait a few seconds and try again");
+  const adaptive::RecordPage &page = *found;
   streamHeaders(req);
+  adaptive::HeapSpan span(adaptive::HeapOp::Records);
   char head[160];
   snprintf(head, sizeof(head), "{\"online\":%s,\"lastSequence\":%lu,\"consumed\":%lu,\"oldest\":%lu,\"records\":[",
            page.ok ? "true" : "false", (unsigned long)page.lastSequence, (unsigned long)page.consumed,
@@ -483,6 +514,12 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
       strncmp(type, "application/json", 16))
     return text(req, 400, "JSON required");
+  // A provisioning file exists three times for a moment: body, parsed document
+  // and the copy for the storage task. Other commands stay below this size.
+  constexpr size_t kSmallCommand = 1024;
+  adaptive::HeapTurn turn(adaptive::heapAdmission(), adaptive::HeapUser::Provisioning);
+  if (req->content_len > kSmallCommand && !adaptive::waitForTurn(turn, adaptive::kTurnWaitMs))
+    return text(req, 503, "Gateway is busy; wait a few seconds and try again");
   char *body = static_cast<char *>(malloc(req->content_len + 1));
   if (!body) return text(req, 503, "Insufficient memory");
   size_t pos = 0;
@@ -504,9 +541,13 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
   const char *kind = d["type"] | "";
   const char *error = nullptr;
   uint32_t id = 0;
+  if (strcmp(kind, "provision")) turn.leave();
   if (!strcmp(kind, "provision")) {
+    if (!adaptive::waitForTurn(turn, adaptive::kTurnWaitMs))
+      return text(req, 503, "Gateway is busy; wait a few seconds and try again");
     const char *csv = d["csv"] | "";
     id = adaptive::provision(csv, strlen(csv), error);
+    if (id) turn.handOver();
   } else if (!strcmp(kind, "create_network")) {
     if (!d["profile"].is<uint8_t>() || !d["frequency"].is<uint32_t>() || !d["power"].is<int8_t>() ||
         !d["antenna"].is<int16_t>() || !d["feeder"].is<uint16_t>() || !d["filter"].is<bool>() ||
@@ -520,7 +561,7 @@ esp_err_t adaptiveCommand(httpd_req_t *req) {
     s.network = d["network"] | uint16_t(0);
     const bool confirmed = !strcmp(d["confirmation"] | "", "CONFIRM");
     id = adaptive::createNetwork(s, confirmed, error);
-    if (!id) return text(req, 400, error ? error : "Command rejected");
+    if (!id) return text(req, error && strstr(error, "busy") ? 503 : 400, error ? error : "Command rejected");
   } else if (!strcmp(kind, "add_client")) {
     return pairingCommand(req, adaptive::PairingAction::ADD, d);
   } else if (!strcmp(kind, "unassign_client")) {
@@ -658,20 +699,32 @@ void adaptiveSerialStatus() {
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
   adaptive::website::View site;
   adaptive::website::view(site);
+  char websiteError[sizeof(site.error)];
+  adaptive::website::serialErrorText(websiteError, site.error);
   const auto httpTask = xTaskGetHandle("httpd");
   Serial.printf("OUTPUT: uptime_s=%lu boots=%lu largest=%lu station=%d psk_configured=%d clock=%d website=%s "
                 "site_sync=%lu site_forward=%lu radio_rx=%lu radio_frames=%lu "
-                "radio_stack_min=%u storage_stack_min=%u website_stack_min=%u http_stack_min=%u loop_stack_min=%u\n",
+                "radio_stack_min=%u storage_stack_min=%u website_stack_min=%u http_stack_min=%u loop_stack_min=%u "
+                "website_error=\"%s\"\n",
                 static_cast<unsigned long>(millis() / 1000), static_cast<unsigned long>(s.bootCount),
                 static_cast<unsigned long>(s.largestInternal), int(site.staConnected), int(site.wifiConfigured),
                 int(site.clockReady), site.state,
                 static_cast<unsigned long>(site.lastSync), static_cast<unsigned long>(site.lastForward),
                 static_cast<unsigned long>(s.link.rxPackets), static_cast<unsigned long>(s.link.frame),
                 unsigned(s.radioStackMin), unsigned(s.storage.stackMin), unsigned(site.stackMin),
-                httpTask ? unsigned(uxTaskGetStackHighWaterMark(httpTask)) : 0, unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+                httpTask ? unsigned(uxTaskGetStackHighWaterMark(httpTask)) : 0, unsigned(uxTaskGetStackHighWaterMark(nullptr)),
+                websiteError);
   const auto measured = [](uint32_t bytes) {
     return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
   };
+  const auto &backlog = site.backlog;
+  Serial.printf("OUTPUT: outbox_unsent=%lu outbox_used=%lu/%lu ready=%lu quarantined=%lu unbound=%lu node_held=%lu "
+                "delayed=%lu oldest_node=%u oldest_age_s=%lu filling=%d\n",
+                (unsigned long)backlog.unsent, (unsigned long)backlog.used, (unsigned long)backlog.capacity,
+                (unsigned long)backlog.ready(), (unsigned long)backlog.quarantined, (unsigned long)backlog.unbound,
+                (unsigned long)backlog.nodeHeld, (unsigned long)backlog.delayed, unsigned(backlog.oldestNode),
+                (unsigned long)backlog.oldestAge(adaptive::website::trustedUtc()), int(backlog.filling()));
+  Serial.printf("OUTPUT: clock_source=%s clock_refusals=%lu\n", site.clockSource, (unsigned long)site.clockRefusals);
   Serial.printf("OUTPUT: firmware=\"%s\" website_tls_free_before_bytes=%ld website_tls_largest_before_bytes=%ld "
                 "website_tls_exchange_min_bytes=%ld website_tls_open_alloc=%lu website_tls_open_connect_dns=%lu "
                 "website_tls_open_certificate=%lu website_tls_open_timeout=%lu website_tls_last_mbedtls=%ld\n",

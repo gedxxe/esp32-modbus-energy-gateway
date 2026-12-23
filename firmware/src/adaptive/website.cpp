@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include "adaptive/website.h"
+#include "adaptive/clock_policy.h"
+#include "adaptive/heap_admission.h"
+#include "adaptive/heap_trace.h"
+#include "adaptive/node_identity.h"
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
+#include "adaptive/website_endpoint.h"
+#include "adaptive/website_error.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 
@@ -32,6 +38,7 @@
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <utility>
 #include <sys/time.h>
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
@@ -42,15 +49,10 @@ namespace gw::adaptive::website {
 namespace {
 constexpr char kNamespace[] = "gw_website", kPartition[] = "gw_nvs";
 constexpr char kCredentials[] = "credentials", kWifi[] = "wifi", kCache[] = "bindings";
-constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca";
+constexpr char kEnterprise[] = "enterprise1", kWebsiteCa[] = "website_ca", kNtpHost[] = "ntp_host";
 constexpr uint32_t kDefaultPoll = 60, kSaneUtc = 1704067200;
 constexpr char kBindingFile[] = "/alora/website.cache", kBindingTemp[] = "/alora/website.tmp";
 constexpr uint32_t kHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-// 12 KiB is left for the other tasks. Bench (v0.2.2, Heltec V3.4, AP+STA):
-// 67.6-69.2 KB free before TLS, so a 16 KiB reserve (70,400 B) never admitted.
-constexpr TlsHeapBudget kTlsBudget{
-    tls::kInBufferBytes, tls::kOutBufferBytes, tls::kHandshakeBytes, 12 * 1024};
-constexpr size_t kHeapReserve = kTlsBudget.reserve;
 constexpr uint32_t kIoTimeoutMs = 3500, kExchangeMs = 10000;
 std::atomic_flag heapMonitor = ATOMIC_FLAG_INIT;
 
@@ -63,13 +65,6 @@ uint64_t seconds() { return uint64_t(esp_timer_get_time()) / 1000000; }
 constexpr int buildMonth(const char *d) {
   return d[0] == 'J' ? (d[1] == 'a' ? 1 : d[2] == 'n' ? 6 : 7) : d[0] == 'F' ? 2 : d[0] == 'M' ? (d[2] == 'r' ? 3 : 5) :
          d[0] == 'A' ? (d[1] == 'p' ? 4 : 8) : d[0] == 'S' ? 9 : d[0] == 'O' ? 10 : d[0] == 'N' ? 11 : 12;
-}
-constexpr int64_t civilDays(int y, int m, int d) {  // days since 1970-01-01
-  y -= m <= 2;
-  const int era = (y >= 0 ? y : y - 399) / 400;
-  const int yoe = y - era * 400;
-  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  return int64_t(era) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
 }
 constexpr int digit(char c) { return c == ' ' ? 0 : c - '0'; }
 static_assert(civilDays(1970, 1, 1) == 0 && civilDays(2000, 3, 1) == 11017 && civilDays(2026, 12, 20) == 20807,
@@ -85,7 +80,11 @@ constexpr time_t kBuildFloor = time_t(
                buildMonth(__DATE__), digit(__DATE__[4]) * 10 + digit(__DATE__[5])) - 1) * 86400);
 static_assert(kBuildFloor > kSaneUtc, "build time floor");
 std::atomic<bool> clockTrusted{false};
+// Written by the website task, read by the lwIP task for each answer.
+std::atomic<uint32_t> clockFloor{uint32_t(kBuildFloor)};
+std::atomic<bool> clockAnswered{false}, clockRefused{false};
 std::atomic<bool> learnRequest{false};
+char learnSsid[enterprise::kSsidCapacity]{};  // written before learnRequest is set
 
 void applyClockFloor() {
   if (time(nullptr) >= kBuildFloor) return;
@@ -195,7 +194,8 @@ struct Forward {
   const char *state = nullptr;
 };
 struct SettingsUpdate {
-  enum class Kind { Credentials, Psk, Enterprise, WebsiteCa } kind = Kind::Credentials;
+  enum class Kind { Credentials, Psk, Enterprise, WebsiteCa, NtpHost } kind = Kind::Credentials;
+  char ntpHost[kNtpHostCapacity]{};  // empty removes the setting
   Credentials credentials;
   WifiSettings wifi;
   std::unique_ptr<enterprise::Profile> enterprise;
@@ -215,13 +215,14 @@ struct Lock {
   ~Lock() { xSemaphoreGive(mutex); }
 };
 View published;
-Backoff tlsRetry;  // Website task only. Shared by every HTTPS operation.
+ExchangePacing pacing;  // Website task only. Shared by every HTTPS operation.
 Credentials credentials;
 WifiSettings wifi;
 std::unique_ptr<enterprise::Profile> nextEnterprise;
 std::unique_ptr<char[]> nextWebsiteCa, websiteCa;  // website task owns the active CA.
 bool nextWebsiteCaInvalid = false;
-uint32_t enterpriseRevision = 0, websiteCaRevision = 0;
+uint32_t enterpriseRevision = 0, websiteCaRevision = 0, ntpRevision = 0;
+char ntpHost[kNtpHostCapacity]{};
 uint32_t activeScope = 0;
 uint32_t configRevision = 0, wifiRevision = 0, revision = 1, completedSyncRevision = 0;
 std::unique_ptr<SettingsUpdate> settingsUpdate;
@@ -246,7 +247,7 @@ PendingCache pendingCache;
 bool cachePending = false, cacheFailed = false;
 uint32_t pendingRevision = 0;
 Forward forwards[kLastNode + 1]{};
-IntentRef intents[kLastNode + 1]{};
+RTC_DATA_ATTR IntentRef intents[kLastNode + 1]{};  // RTC slow, see bindings.
 uint16_t wantBindNode = 0;
 BindingJob bindingReply;
 // The storage owner publishes a small window. There is at most one pending
@@ -264,6 +265,7 @@ struct Completion {
 Completion completion;
 uint32_t inFlight = 0;
 ForwardingHolds holds;
+RefusalStreak refusals;  // Website task only.
 uint32_t quotaRefusals[kLastNode + 1]{};
 struct QuarantineCount { uint32_t count = 0, tag = 0; };
 RTC_DATA_ATTR QuarantineCount quarantine[kLastNode + 1]{};  // RTC slow, see bindings.
@@ -275,14 +277,10 @@ struct QuarantineJob {
 };
 QuarantineJob quarantineJob;
 
-struct ReportedIdentity {
-  std::atomic<uint32_t> generation{0}, fingerprint{0};
-  std::atomic<bool> seen{false};
-};
 // RTC slow, see bindings.
 RTC_DATA_ATTR ReportedIdentity reports[kLastNode + 1]{};
+// What flash holds, once `seen` is set. Written by the storage owner only.
 RTC_DATA_ATTR ReportedIdentity verifiedIdentity[kLastNode + 1]{};
-RTC_DATA_ATTR IdentityState identities[kLastNode + 1]{};  // Storage owner only.
 uint16_t identityNext = 2;
 struct DeliveryDiagnostics {
   uint32_t rejected = 0, lastRejectedSequence = 0, retiredLost = 0, lostThrough = 0;
@@ -382,6 +380,10 @@ class BindingStage {
   size_t offset_ = 0;
 };
 
+// Storage task only: loadBindingIndex() and resolveQuarantine() use it in turn.
+// Neither calls the other, and neither keeps a value in it between two calls.
+Card storageCard;
+
 bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   File file = LittleFS.open(path, "r");
   const size_t size = file ? file.size() : 0;
@@ -396,7 +398,7 @@ bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   // Storage owner only (single caller task): keep the card buffers off its
   // 8 KB stack, which LittleFS::open also needs.
   static uint8_t bytes[kPackedCardMax];
-  static Card card;
+  Card &card = storageCard;
   for (size_t pos = kCacheHeader; pos < end;) {
     const size_t want = std::min(sizeof(bytes), end - pos);
     if (!file.seek(pos) || file.read(bytes, want) != want) return false;
@@ -452,6 +454,8 @@ void publishEnterprise(const enterprise::Profile *profile) {
   published.enterpriseConfigured = profile != nullptr;
   published.radiusCaConfigured = profile && profile->ca[0];
   published.enterpriseUsernameLength = profile ? strlen(profile->login.username) : 0;
+  memset(published.enterpriseSsid, 0, sizeof(published.enterpriseSsid));
+  if (profile) memcpy(published.enterpriseSsid, profile->ssid, sizeof(published.enterpriseSsid));
 }
 bool loadDiagnostics() {
   if (diagnosticsLoaded) return true;
@@ -510,8 +514,7 @@ void forwardState(uint16_t node, const char *state) {
 }
 void httpError(const char *operation, int status) {
   Lock lock;
-  if (status > 0) snprintf(published.error, sizeof(published.error), "%s HTTP %d", operation, status);
-  else snprintf(published.error, sizeof(published.error), "%s connection failed", operation);
+  requestError(published.error, sizeof(published.error), operation, status);
 }
 bool enqueueSettings(std::unique_ptr<SettingsUpdate> update) {
   if (!mutex || !update) return false;
@@ -524,6 +527,9 @@ bool enqueueSettings(std::unique_ptr<SettingsUpdate> update) {
 }
 
 struct Http {
+  explicit Http(HeapOp op) : op(op), before(sampleHeap()) {}
+  HeapOp op;
+  HeapSample before;
   esp_http_client_handle_t handle = nullptr;
   HeapLowWater lowWater;
   bool attempted = false;
@@ -531,6 +537,7 @@ struct Http {
     if (handle) esp_http_client_cleanup(handle);
     const uint32_t minimum = lowWater.finish();
     if (attempted) {
+      noteHeap(op, before, minimum);
       Lock lock;
       published.tls.exchangeMin = minimum;
     }
@@ -540,19 +547,19 @@ struct Http {
 HeapBlocks tlsHeap() {
   multi_heap_info_t info{};
   heap_caps_get_info(&info, kHeapCaps);
-  HeapBlocks heap{info.total_free_bytes, info.largest_free_block, 0};
-  if (kTlsBudget.admits(heap) || heap.free < kTlsBudget.minimumFree() || heap.largest < kTlsBudget.in) return heap;
-  // Account for separate allocations when IN and OUT cannot share the
-  // largest block. Most exchanges use the fast path above.
+  HeapBlocks heap;
+  heap.free = info.total_free_bytes;
+  heap.largest = info.largest_free_block;
+  return heap;
+}
+// Walks all blocks inside the allocator's lock: once per exchange, not in a loop.
+size_t usableHeap() {
   HeapBlocks blocks;
   heap_caps_walk(kHeapCaps, [](walker_heap_into_t, walker_block_info_t block, void *context) {
     if (!block.used) static_cast<HeapBlocks *>(context)->add(block.size);
     return true;
   }, &blocks);
-  heap.free = std::min(heap.free, blocks.free);
-  heap.largest = std::min(heap.largest, blocks.largest);
-  heap.second = blocks.second;
-  return heap;
+  return blocks.usable;
 }
 
 void dropCandidateCache() {
@@ -562,16 +569,18 @@ void dropCandidateCache() {
   published.candidatesTruncated = false;
 }
 
-bool ensureTlsHeap(HeapBlocks &heap) {
-  return tlsHeadroom([&] { heap = tlsHeap(); return kTlsBudget.admits(heap); }, dropCandidateCache);
+bool ensureTlsHeap(HeapBlocks &heap, const TlsHeapBudget &budget) {
+  return tlsHeadroom([&] { heap = tlsHeap(); return budget.admits(heap); }, dropCandidateCache);
 }
 
 void noteHeapSkip(const HeapBlocks &heap) {
-  Serial.printf("[Website] TLS skipped: internal free=%u largest=%u second=%u\n",
-                unsigned(heap.free), unsigned(heap.largest), unsigned(heap.second));
+  Serial.printf("[Website] TLS skipped: internal free=%u largest=%u usable=%u\n",
+                unsigned(heap.free), unsigned(heap.largest), unsigned(heap.usable));
   Lock lock;
   ++published.heapSkips;
 }
+
+bool certificateDate = false;  // Website task only: the last exchange failed on the validity dates.
 
 void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
   Lock lock;
@@ -587,6 +596,7 @@ void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
   } else if (flags || high == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ||
              error == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED || error == ESP_ERR_MBEDTLS_CERT_PARTLY_OK) {
     ++tls.openCertificate;
+    certificateDate = flags & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE);
   } else if (error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT || error == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT ||
              high == MBEDTLS_ERR_SSL_TIMEOUT || socketError == ETIMEDOUT) {
     ++tls.openTimeout;
@@ -594,6 +604,105 @@ void noteOpenFailure(esp_err_t error, int code, int flags, int socketError) {
     ++tls.openConnect;
   }
 }
+
+// Website task only. Keeps the lwIP client on the planned servers. A DHCP
+// answer replaces slot 0 and empties the others, so the slots are compared
+// with the plan and written again when they differ.
+class NetworkClock {
+ public:
+  void begin() {
+    // Before the first DHCP request; otherwise lwIP ignores its time servers.
+    esp_sntp_servermode_dhcp(true);
+  }
+  void setHost(const char *host) {
+    // lwIP reads the name later from its own task: never change the buffer in use.
+    active_ ^= 1;
+    strlcpy(hosts_[active_], host, sizeof(hosts_[active_]));
+    refused_ = 0;
+    checkAt_ = 0;
+  }
+  void connected() {
+    refused_ = 0;
+    checkAt_ = 0;
+    running_ = false;
+  }
+  // The clock was accepted, but the certificate check says the date is wrong.
+  void distrust() { if (source_ != ClockSource::None && source_ != ClockSource::Operator && !verified_) clockRefused.store(true); }
+  void verified(const char *serverTime, size_t size) {
+    const int64_t server = parseServerTime(serverTime, size), local = utc();
+    if (!server || !local) return;
+    if (floor_.verify(server, local)) clockFloor.store(uint32_t(floor_.value()));
+    verified_ = true;
+  }
+  void tick(uint64_t now) {
+    if (clockAnswered.exchange(false)) {
+      source_ = responder();
+      verified_ = false;
+      Serial.printf("[Clock] set from %s\n", clockSourceName(source_));
+      publish();
+    }
+    if (clockRefused.exchange(false)) {
+      const ClockSource source = responder();
+      refused_ |= sourceBit(source);
+      ++refusals_;
+      Serial.printf("[Clock] time from %s refused\n", clockSourceName(source));
+      publish();
+      running_ = false;
+      checkAt_ = now + 60;
+    }
+    if (now < checkAt_) return;
+    checkAt_ = now + 5;
+    const ip_addr_t *first = esp_sntp_getserver(0);
+    if (!esp_sntp_getservername(0) && first && !ip_addr_isany(first) &&
+        !(applied_.slots[0] == ClockSource::Dhcp && dhcpKnown_ && ip_addr_cmp(first, &dhcp_))) {
+      if (!dhcpKnown_ || !ip_addr_cmp(first, &dhcp_)) refused_ &= uint8_t(~sourceBit(ClockSource::Dhcp));
+      dhcp_ = *first;
+      dhcpKnown_ = true;
+      running_ = false;
+    }
+    // Slot 1 never holds only an address unless it is the DHCP server's.
+    const ClockSource second = applied_.slots[1];
+    if (second != ClockSource::None && second != ClockSource::Dhcp && !esp_sntp_getservername(1)) running_ = false;
+    const NtpPlan plan = planNtp(hosts_[active_][0], dhcpKnown_, refused_);
+    if (running_ && plan == applied_) return;
+    if (esp_sntp_enabled()) esp_sntp_stop();
+    for (uint8_t i = 0; i < kNtpSlots; ++i) {
+      switch (plan.slots[i]) {
+        case ClockSource::SavedHost: esp_sntp_setservername(i, hosts_[active_]); break;
+        case ClockSource::Dhcp: esp_sntp_setserver(i, &dhcp_); break;
+        case ClockSource::Pool: esp_sntp_setservername(i, "pool.ntp.org"); break;
+        case ClockSource::PoolBackup: esp_sntp_setservername(i, "time.google.com"); break;
+        default: esp_sntp_setservername(i, nullptr); break;
+      }
+    }
+    esp_sntp_init();
+    applied_ = plan;
+    running_ = true;
+  }
+
+ private:
+  // The slot that answered last has the newest bit of its history set.
+  ClockSource responder() const {
+    for (uint8_t i = 0; i < kNtpSlots; ++i)
+      if (applied_.slots[i] != ClockSource::None && (esp_sntp_getreachability(i) & 1)) return applied_.slots[i];
+    return applied_.slots[0];
+  }
+  void publish() {
+    Lock lock;
+    published.clockSource = clockSourceName(source_);
+    published.clockRefusals = refusals_;
+  }
+  char hosts_[2][kNtpHostCapacity]{};
+  uint8_t active_ = 0, refused_ = 0;
+  ip_addr_t dhcp_{};
+  bool dhcpKnown_ = false, running_ = false, verified_ = false;
+  NtpPlan applied_;
+  ClockFloor floor_{kBuildFloor, 0};
+  ClockSource source_ = ClockSource::None;
+  uint32_t refusals_ = 0;
+  uint64_t checkAt_ = 0;
+};
+NetworkClock networkClock;
 
 struct ResponseHeaders {
   uint32_t retryAfter = UINT32_MAX;
@@ -608,8 +717,24 @@ struct ResponseHeaders {
   }
 };
 
-int openPost(Http &http, const Credentials &config, const char *body, size_t length,
+// Returned instead of an HTTP status when the exchange was not started, or the
+// connection was not opened, because memory was short. No request was sent.
+constexpr int kNotStarted = -2;
+// The same, but an upload would have been admitted: only the block for a full
+// record is missing.
+constexpr int kBlockTooSmall = -3;
+
+// Failed allocations of the website task. TLS reports them only as a generic
+// error once the session is open.
+TaskHandle_t websiteTask = nullptr;
+std::atomic<uint32_t> failedAllocations{0};
+void IRAM_ATTR onFailedAllocation(size_t, uint32_t, const char *) {
+  if (xTaskGetCurrentTaskHandle() == websiteTask) failedAllocations.fetch_add(1);
+}
+
+int openPost(Http &http, const Credentials &config, const TlsHeapBudget &budget, const char *body, size_t length,
              int64_t deadline, int64_t &declared, ResponseHeaders &responseHeaders) {
+  const auto refuse = [] { pacing.refused(seconds()); return kNotStarted; };
   if (!length || length > kSyncRequestMax) return 0;
   esp_http_client_config_t options{};
   options.url = config.endpoint;
@@ -627,27 +752,38 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
   options.event_handler = ResponseHeaders::event;
   options.user_data = &responseHeaders;
   http.handle = esp_http_client_init(&options);
-  if (!http.handle) { tlsRetry.retry(seconds()); return 0; }
+  if (!http.handle) return refuse();
+  // ESP-IDF parses the TCP port separately from the TLS host. Preserve the
+  // explicit port in HTTP Host, including :80 which ESP-IDF omits by default.
+  size_t authorityLength;
+  const char *authority = endpointAuthority(config.endpoint, authorityLength);
+  if (authority && memchr(authority, ':', authorityLength)) {
+    char hostHeader[sizeof(config.endpoint)];
+    memcpy(hostHeader, authority, authorityLength);
+    hostHeader[authorityLength] = '\0';
+    if (esp_http_client_set_header(http.handle, "Host", hostHeader) != ESP_OK) return refuse();
+  }
   char authorization[sizeof(config.bearer) + 7];
   snprintf(authorization, sizeof(authorization), "Bearer %s", config.bearer);
   const bool headers = esp_http_client_set_header(http.handle, "Authorization", authorization) == ESP_OK &&
       esp_http_client_set_header(http.handle, "X-Gateway-Id", config.gateway) == ESP_OK &&
       esp_http_client_set_header(http.handle, "Content-Type", "application/json") == ESP_OK;
   gw::wipe(authorization, sizeof(authorization));
-  if (!headers) { tlsRetry.retry(seconds()); return 0; }
-  HeapBlocks heap;
-  if (!ensureTlsHeap(heap)) {
-    noteHeapSkip(heap);
-    tlsRetry.retry(seconds());
-    return 0;
-  }
+  if (!headers) return refuse();
   http.lowWater.start();
-  if (!ensureTlsHeap(heap)) {
+  HeapBlocks heap;
+  if (!ensureTlsHeap(heap, budget)) {
     noteHeapSkip(heap);
-    tlsRetry.retry(seconds());
-    return 0;
+    // Uploads need a smaller block than a sync and may still run.
+    return kUploadBudget.admits(heap) ? kBlockTooSmall : refuse();
+  }
+  heap.usable = usableHeap();
+  if (!layoutAdmits(heap)) {
+    noteHeapSkip(heap);
+    return refuse();
   }
   http.attempted = true;
+  const uint32_t failuresBefore = failedAllocations.load();
   const esp_err_t err = esp_http_client_open(http.handle, int(length));
   {
     Lock lock;
@@ -659,13 +795,18 @@ int openPost(Http &http, const Credentials &config, const char *body, size_t len
     const int socketError = esp_http_client_get_errno(http.handle);
     const esp_err_t detail = esp_http_client_get_and_clear_last_tls_error(http.handle, &tlsCode, &tlsFlags);
     noteOpenFailure(detail ? detail : err, tlsCode, tlsFlags, socketError);
-    tlsRetry.retry(seconds());
+    // Memory that ran out here says nothing about the server or the path.
+    const bool memory = failedAllocations.load() != failuresBefore;
+    if (memory) pacing.refused(seconds());
+    else pacing.failed(seconds());
+    if (std::exchange(certificateDate, false)) networkClock.distrust();
     Serial.printf("[Website] open failed: %s errno=%d tls=-0x%04x flags=0x%x internal free=%u min=%u\n",
                   esp_err_to_name(err), socketError, unsigned(-tlsCode), unsigned(tlsFlags),
                   unsigned(heap_caps_get_free_size(kHeapCaps)), unsigned(heap_caps_get_minimum_free_size(kHeapCaps)));
+    if (memory) return kNotStarted;
     return 0;
   }
-  tlsRetry.reset();
+  pacing.opened();
   for (size_t pos = 0; pos < length;) {
     if (esp_timer_get_time() >= deadline) return 0;
     const int n = esp_http_client_write(http.handle, body + pos, int(length - pos));
@@ -684,18 +825,19 @@ int readHttp(Http &http, int64_t deadline, char *out, size_t capacity) {
   return esp_http_client_read(http.handle, out, capacity);
 }
 
-int post(const Credentials &config, const char *body, size_t length, size_t *responseSize = nullptr,
+int post(const Credentials &config, HeapOp op, const char *body, size_t length, size_t *responseSize = nullptr,
          uint32_t *retryAfter = nullptr) {
   ResponseHeaders headers;
-  Http http;
+  Http http(op);
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   int64_t declared = 0;
-  const int code = openPost(http, config, body, length, deadline, declared, headers);
+  const int code = openPost(http, config, kUploadBudget, body, length, deadline, declared, headers);
   if (retryAfter) *retryAfter = headers.retryAfter;
-  if (!code || !responseSize) return code;
+  if (code <= 0 || !responseSize) return code;
   // Status-only node holds remain node holds even if their error body is large.
   if (code == 403 || code == 404) return code;
-  if (declared > int64_t(kIngestResponseMax)) return -1;
+  // The status of a refusal counts even if its body is too large to read.
+  if (declared > int64_t(kIngestResponseMax)) return code >= 400 ? code : -1;
   static_assert(sizeof(scratch.io) >= kIngestResponseMax);
   auto *response = reinterpret_cast<char *>(scratch.io);
   while (*responseSize < kIngestResponseMax) {
@@ -751,7 +893,7 @@ bool readCard(JsonObjectConst item, bool bound, Card &c) {
   return cardValid(c);
 }
 
-bool makeSync(const GatewayStatus &gateway, size_t &length) {
+bool makeSync(const NetworkStatus &gateway, size_t &length) {
   auto &body = scratch.transfer;
   {
     View diagnostics;
@@ -821,21 +963,26 @@ bool makeSync(const GatewayStatus &gateway, size_t &length) {
 
 void syncedLocked(uint32_t requestRevision);
 
-bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requestRevision, uint32_t &poll) {
+enum class SyncResult { Done, Failed, NotStarted, BlockTooSmall };
+
+SyncResult sync(const Credentials &config, const NetworkStatus &gateway, const TlsHeapBudget &budget,
+                uint32_t requestRevision, uint32_t &poll) {
   ResponseHeaders headers;
-  Http http;
+  Http http(HeapOp::Sync);
   int64_t declared = 0;
   const int64_t deadline = esp_timer_get_time() + int64_t(kExchangeMs) * 1000;
   size_t length;
   if (!makeSync(gateway, length)) {
     setState("sync_error", false, "sync_request_capacity");
-    return false;
+    return SyncResult::Failed;
   }
-  const int code = openPost(http, config, scratch.transfer, length, deadline, declared, headers);
+  const int code = openPost(http, config, budget, scratch.transfer, length, deadline, declared, headers);
+  if (code == kNotStarted) return SyncResult::NotStarted;
+  if (code == kBlockTooSmall) return SyncResult::BlockTooSmall;
   if (code != 200) {
     httpError("sync", code);
     setState("sync_error", false);
-    return false;
+    return SyncResult::Failed;
   }
   const uint32_t scope = credentialScope(config);
   BindingStage stage;
@@ -844,12 +991,29 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   put32(header + 8, gateway.generationTag);
   if (!stage.append(header, sizeof(header))) {
     setState("sync_error", false, "binding_cache_stage_failed");
-    return false;
+    return SyncResult::Failed;
   }
   uint32_t checksum = crc32(header, sizeof(header));
   Buffer available;
   bool unavailable = false, discardedTail = false, truncated = false, sawPoll = false;
   SyncInput input{http, deadline, {}, 0, 0, false};
+  static BindingRows rows;  // Website task only.
+  rows = {};
+  const auto storeBinding = [&](const Card &card) {
+    const size_t size = encodeCard(card, scratch.packed, sizeof(scratch.packed));
+    if (!size || !stage.append(scratch.packed, size)) return false;
+    checksum = crc32(scratch.packed, size, checksum);
+    return true;
+  };
+  // true also when there is no earlier binding to keep.
+  const auto keepPrevious = [&](uint16_t node) {
+    {
+      Lock lock;
+      if (activeScope != scope || bindings.generation != gateway.generationTag || !bindings.rows[node].length) return true;
+      if (!bindingLocked(gateway.generationTag, node, scratch.card)) return false;
+    }
+    return storeBinding(scratch.card);
+  };
   const bool parsed = readSync(input, scratch.transfer, [&](bool bound, const char *row, size_t length) {
     // Contract 10.2: a candidate problem never fails the sync. Drop the
     // list, report candidates_unavailable and keep parsing the bindings.
@@ -857,12 +1021,14 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
     if (!bound && unavailable) return true;
     auto &card = scratch.card;
     card = {};
+    uint16_t rowNode = 0;
     const auto decode = [&] {
       // The parser owns only the occupied prefix of transfer during this call.
       GuardedJson allocator(scratch.transfer + length, sizeof(scratch.transfer) - length);
       JsonDocument doc(&allocator);
       const auto error = deserializeJson(doc, row, length, DeserializationOption::NestingLimit(2));
       if (error) return error;
+      rowNode = doc["lora_node_id"] | uint16_t(0);
       return DeserializationError(readCard(doc.as<JsonObjectConst>(), bound, card)
           ? DeserializationError::Ok : DeserializationError::InvalidInput);
     };
@@ -873,11 +1039,19 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       dropCandidateCache();
       error = decode();
     }
-    if (error) return bound ? false : dropCandidates();
     auto &packed = scratch.packed;
-    const size_t size = encodeCard(card, packed, sizeof(packed));
-    if (!size) return bound ? false : dropCandidates();
-    if (!bound) {
+    const size_t size = error ? 0 : encodeCard(card, packed, sizeof(packed));
+    if (bound) {
+      // Short memory is no fault of the row: the sync is repeated.
+      if (error == DeserializationError::NoMemory) return false;
+      const auto action = rows.row(rowNode, size != 0);
+      if (action != BindingRows::Action::Store)
+        Serial.printf("[Website] binding row skipped: node=%u\n", unsigned(rowNode));
+      return action == BindingRows::Action::Store ? storeBinding(card) :
+             action == BindingRows::Action::Skip || keepPrevious(rowNode);
+    }
+    if (!size) return dropCandidates();
+    {
       const size_t budget = std::min(kMaxCandidates * kPackedCardMax,
           std::max(available.size + size, available.capacity * 2));
       // Leave additional space for mandatory binding parsing and file I/O.
@@ -886,9 +1060,6 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
           !available.add(packed, size, kMaxCandidates * kPackedCardMax)) return dropCandidates();
       return true;
     }
-    if (!stage.append(packed, size)) return false;
-    checksum = crc32(packed, size, checksum);
-    return true;
   }, [&](const char *key, const char *value, size_t length) {
     if (!strcmp(key, "\"poll_interval_s\"")) {
       GuardedJson allocator;
@@ -896,6 +1067,7 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       sawPoll = !deserializeJson(doc, value, length) && doc.is<uint32_t>();
       if (sawPoll) poll = std::clamp<uint32_t>(doc.as<uint32_t>(), 5, 3600);
     }
+    if (!strcmp(key, "\"server_time\"")) networkClock.verified(value, length);
     if (!strcmp(key, "\"candidates_truncated\"")) {
       if (length == 4 && !memcmp(value, "true", 4)) truncated = true;
       else if (length != 5 || memcmp(value, "false", 5)) unavailable = true;
@@ -911,23 +1083,29 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
       published.online = true;
       completedSyncRevision = requestRevision;
       strlcpy(published.state, "online", sizeof(published.state));
-      return true;  // Preserve the previous verified bindings and node holds.
+      return SyncResult::Done;  // Preserve the previous verified bindings and node holds.
     }
   }
+  bool kept = true;
+  for (uint16_t node = 2; parsed && kept && node <= kLastNode; ++node)
+    if (rows.keepsMissing(node)) kept = keepPrevious(node);
   uint8_t footer[kCacheFooter];
   put32(footer, checksum);
   const char *failure = !parsed ? "sync_response_invalid"
       : (!input.complete && !discardedTail) ? "sync_response_incomplete"
       : !sawPoll ? "sync_poll_interval_missing"
+      : !kept ? "binding_cache_read_failed"
       : !stage.append(footer, sizeof(footer)) || !stage.finish() ? "binding_cache_write_failed" : nullptr;
   if (failure) {
     Serial.printf("[Website] sync rejected: %s complete=%d discarded=%d poll=%d free=%u\n", failure,
                   int(input.complete), int(discardedTail), int(sawPoll), unsigned(heap_caps_get_free_size(kHeapCaps)));
     setState("sync_error", false, failure);
-    return false;
+    return SyncResult::Failed;
   }
   Lock lock;
-  if (revision != requestRevision || cachePending) return false;
+  published.skippedBindings = rows.skipped();
+  if (rows.skipped()) strlcpy(published.error, "binding_row_skipped", sizeof(published.error));
+  if (revision != requestRevision || cachePending) return SyncResult::Failed;
   pendingCache.scope = scope;
   pendingCache.changed = stage.changed;
   pendingCache.candidatesUnavailable = unavailable;
@@ -936,10 +1114,10 @@ bool sync(const Credentials &config, const GatewayStatus &gateway, uint32_t requ
   pendingRevision = requestRevision;
   cachePending = true;
   wakeWebsiteStorage();
-  return true;
+  return SyncResult::Done;
 }
 
-bool radioClient(const GatewayStatus &gateway, uint16_t id, ClientState &out) {
+bool radioClient(const NetworkStatus &gateway, uint16_t id, ClientState &out) {
   if (!nodeId(id) || id == gateway.gateway) return false;
   const uint16_t pos = uint16_t(id - 1 - (id > gateway.gateway));
   return client(pos, out) && out.id == id;
@@ -948,12 +1126,6 @@ bool radioClient(const GatewayStatus &gateway, uint16_t id, ClientState &out) {
 const char *fingerprint(const Card &card, const ClientState &c) {
   if (!c.reportsFingerprint || !c.deviceFingerprint) return "unreported";
   return card.fingerprint == c.deviceFingerprint ? "match" : "mismatch";
-}
-
-bool usableBinding(const GatewayStatus &gateway, uint16_t id, Card &card, ClientState &c) {
-  if (!radioClient(gateway, id, c)) return false;
-  Lock lock;
-  return !pendingLocked(id, gateway.generationTag) && bindingLocked(gateway.generationTag, id, card);
 }
 
 void syncedLocked(uint32_t requestRevision) {
@@ -975,7 +1147,7 @@ struct IngestReply {
 IngestReply ingest(const Credentials &config, const char *body, size_t size, const fort::iot::Event &event) {
   IngestReply reply;
   size_t response = 0;
-  reply.status = post(config, body, size, &response, &reply.retryAfter);
+  reply.status = post(config, HeapOp::Upload, body, size, &response, &reply.retryAfter);
   // The request has already been sent. Reuse its storage for JSON parsing.
   GuardedJson allocator(scratch.transfer, sizeof(scratch.transfer));
   JsonDocument doc(&allocator);
@@ -991,80 +1163,70 @@ IngestReply ingest(const Credentials &config, const char *body, size_t size, con
   return reply;
 }
 
-bool forwardDurable(const Credentials &config, const GatewayStatus &gateway, Backoff &retry) {
+bool forwardDurable(const Credentials &config, const NetworkStatus &gateway, Backoff &retry) {
   if (!retry.ready(seconds())) return false;
-  static StoredRecord records[kWindow];  // Website task only.
-  uint8_t count;
+  static StoredRecord record;  // Website task only.
+  auto &card = scratch.card;
   {
     Lock lock;
     if (completion.sequence || quarantineBusy) return false;
-    count = windowCount;
-    for (uint8_t i = 0; i < count; ++i) records[i] = window[i];
+    const auto sendable = [&](const StoredRecord &r) {
+      return holds.ready(r, seconds()) && !pendingLocked(r.client, gateway.generationTag) &&
+          bindingLocked(gateway.generationTag, r.client, card) && r.generation == gateway.generationTag &&
+          r.identityTag && r.identityTag == card.fingerprint;
+    };
+    uint8_t order[kWindow], next = 0;
+    holds.order(window, windowCount, order);
+    while (next < windowCount && !sendable(window[order[next]])) ++next;
+    if (next == windowCount) return false;
+    record = window[order[next]];
+    inFlight = record.sequence;
   }
-  for (uint8_t i = 0; i < count; ++i) {
-    const StoredRecord &record = records[i];
-    auto &card = scratch.card;
-    {
-      Lock lock;
-      if (quarantineBusy || !holds.ready(record, seconds()) ||
-          pendingLocked(record.client, gateway.generationTag) ||
-          !bindingLocked(gateway.generationTag, record.client, card) ||
-          record.generation != gateway.generationTag || !record.identityTag || record.identityTag != card.fingerprint)
-        continue;
-      inFlight = record.sequence;
-    }
-    auto &event = scratch.event;
-    auto &body = scratch.transfer;
-    const size_t n = buildDurableEvent(record, card.identity, event) ?
-        ingestRequest(record.client, event, body, sizeof(body)) : 0;
-    if (!n) {
-      Lock lock;
-      inFlight = 0;
-      completion.sequence = record.sequence;
-      completion.node = record.client;
-      completion.profileMismatch = true;
-      windowDirty = true;
-      wakeWebsiteStorage();
-      return true;
-    }
-    const IngestReply reply = ingest(config, body, n, event);
-    if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
-    {
-      Lock lock;
-      inFlight = 0;
-      auto &node = forwards[record.client];
-      switch (reply.action) {
-        case Delivery::Consume:
-        case Delivery::Reject:
-          completion.sequence = record.sequence;
-          completion.node = record.client;
-          completion.kind = reply.action == Delivery::Consume ? Retired::Accepted : Retired::Rejected;
-          strlcpy(completion.event, event.id, sizeof(completion.event));
-          strlcpy(completion.code, reply.code, sizeof(completion.code));
-          retry.reset();
-          break;
-        case Delivery::HoldRecord:
-          holds.holdRecord(record.sequence, seconds(), reply.retryAfter);
-          node.state = "event_too_early";
-          windowDirty = true;
-          break;
-        case Delivery::HoldNode:
-          holds.holdNode(record.client);
-          node.state = "held_by_website";
-          windowDirty = true;
-          break;
-        case Delivery::Retry:
-          retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
-          node.state = "retrying";
-          break;
-      }
-    }
+  auto &event = scratch.event;
+  auto &body = scratch.transfer;
+  const size_t n = buildDurableEvent(record, card.identity, event) ?
+      ingestRequest(record.client, event, body, sizeof(body)) : 0;
+  if (!n) {
+    Lock lock;
+    inFlight = 0;
+    completion.sequence = record.sequence;
+    completion.node = record.client;
+    completion.profileMismatch = true;
+    windowDirty = true;
+    wakeWebsiteStorage();
     return true;
   }
-  return false;
+  const IngestReply reply = ingest(config, body, n, event);
+  if (reply.status == kNotStarted) {
+    Lock lock;
+    inFlight = 0;
+    return true;
+  }
+  if (reply.action != Delivery::Consume) httpError("ingest", reply.status);
+  {
+    Lock lock;
+    inFlight = 0;
+    const Verdict verdict = judge(holds, refusals, record, reply.action, reply.status, reply.retryAfter, seconds());
+    if (verdict.retire != Retired::None) {
+      completion.sequence = record.sequence;
+      completion.node = record.client;
+      completion.kind = verdict.retire;
+      strlcpy(completion.event, event.id, sizeof(completion.event));
+      strlcpy(completion.code, reply.code, sizeof(completion.code));
+      retry.reset();
+    } else {
+      forwards[record.client].state = reply.action == Delivery::HoldRecord ? "event_too_early" :
+          reply.action == Delivery::HoldNode ? "held_by_website" : "retrying";
+      windowDirty = true;
+      if (verdict.wait) retry.retry(seconds(), verdict.minimum);
+      if (refusals.open())
+        strlcpy(published.error, "website_refuses_every_record", sizeof(published.error));
+    }
+  }
+  return true;
 }
 
-bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, uint16_t &next, Backoff &retry) {
+bool forwardTelemetry(const Credentials &config, const NetworkStatus &gateway, uint16_t &next, Backoff &retry) {
   if (!gateway.population || !retry.ready(seconds())) return false;
   for (uint16_t examined = 0; examined < gateway.population; ++examined) {
     const uint16_t pos = next++ % gateway.population;
@@ -1094,10 +1256,18 @@ bool forwardTelemetry(const Credentials &config, const GatewayStatus &gateway, u
     }
     if (!n) continue;
     const IngestReply reply = ingest(config, body, n, event);
-    if (reply.action == Delivery::Consume) forwarded(c.id);
-    else {
+    if (reply.status == kNotStarted) {
+      Lock lock;
+      forwards[c.id].telemetryUs = 0;  // Offer the same sample again.
+      return true;
+    }
+    if (reply.action == Delivery::Consume) {
+      forwarded(c.id);
+      retry.reset();
+    } else {
       httpError("telemetry", reply.status);
-      if (reply.action == Delivery::Retry) retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
+      if (reply.action == Delivery::Retry && retryScope(reply.status) == RetryScope::Path)
+        retry.retry(seconds(), reply.retryAfter == UINT32_MAX ? 0 : reply.retryAfter);
       if (reply.action == Delivery::HoldNode) {
         Lock lock;
         holds.holdNode(c.id);
@@ -1113,9 +1283,9 @@ bool bind(const Credentials &config, BindingJob &job) {
   if (job.intent.unbind) {
     char body[64];
     const int length = snprintf(body, sizeof(body), "{\"action\":\"unbind\",\"lora_node_id\":%u}", unsigned(job.node));
-    const int code = post(config, body, size_t(length));
+    const int code = post(config, HeapOp::Bind, body, size_t(length));
     if (code == 200) return true;
-    httpError("unbind", code);
+    if (code != kNotStarted) httpError("unbind", code);
     return false;
   }
   if (!job.file || job.error) { setState("online", true, job.error ? job.error : "bind_file_unavailable"); return false; }
@@ -1134,15 +1304,16 @@ bool bind(const Credentials &config, BindingJob &job) {
     const auto encodedFile = doc["lora_credential"].as<JsonString>();
     if (!encodedFile.isNull()) gw::wipe(const_cast<char *>(encodedFile.c_str()), encodedFile.size());
   }
+  job.file.reset();  // The request holds the copy that is sent.
   if (!length) {
     gw::wipe(body, sizeof(body));
     setState("online", true, "bind_request_capacity");
     return false;
   }
-  const int code = post(config, body, length);
+  const int code = post(config, HeapOp::Bind, body, length);
   gw::wipe(body, length);
   if (code == 201) return true;
-  httpError("bind", code);
+  if (code != kNotStarted) httpError("bind", code);
   return false;
 }
 
@@ -1150,15 +1321,19 @@ void task(void *) {
   Credentials remote;
   static Uplink uplink;
   if (!uplink.start()) Serial.println("[Website] station initialization failed");
-  sntp_set_time_sync_notification_cb([](timeval *) { clockTrusted.store(true); });
-  uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
+  networkClock.begin();
+  websiteTask = xTaskGetCurrentTaskHandle();
+  if (heap_caps_register_failed_alloc_callback(onFailedAllocation) != ESP_OK)
+    Serial.println("[Website] allocation failures are not counted");
+  BlockWait blockWait;
+  uint32_t configSeen = 0, wifiSeen = 0, enterpriseSeen = 0, caSeen = 0, ntpSeen = 0, refreshSeen = 0, poll = kDefaultPoll;
   uint16_t nextLive = 0, nextBind = 2;
   uint32_t networkSeen = 0;
-  uint64_t nextSync = 0, nextBindAt = 0;
+  uint64_t nextSync = 0, nextBindAt = 0, syncHeapAt = 0;
   Backoff syncRetry, durableRetry;
   bool wasConnected = false, invalidCa = false;
   bool liveTurn = false;
-  static GatewayStatus gateway;
+  static NetworkStatus gateway;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(250));
     uint32_t currentRevision, syncRevision;
@@ -1168,7 +1343,7 @@ void task(void *) {
       Lock lock;
       if (configSeen != configRevision) {
         configSeen = configRevision; remote = credentials;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset(); holds.endPause();
       }
       if (wifiSeen != wifiRevision) {
         wifiSeen = wifiRevision;
@@ -1178,11 +1353,15 @@ void task(void *) {
         enterpriseSeen = enterpriseRevision;
         uplink.setEnterprise(std::move(nextEnterprise));
       }
+      if (ntpSeen != ntpRevision) {
+        ntpSeen = ntpRevision;
+        networkClock.setHost(ntpHost);
+      }
       if (caSeen != websiteCaRevision) {
         caSeen = websiteCaRevision;
         websiteCa = std::move(nextWebsiteCa);
         invalidCa = nextWebsiteCaInvalid;
-        nextSync = 0; syncRetry.reset(); durableRetry.reset(); tlsRetry.reset();
+        nextSync = 0; syncRetry.reset(); durableRetry.reset(); pacing.reset(); holds.endPause();
       }
       currentRevision = revision;
       syncRevision = completedSyncRevision;
@@ -1193,19 +1372,21 @@ void task(void *) {
     }
     // A new PEAP exchange can only start before this task enters HTTPS and
     // station readiness stays false until the handshake and DHCP complete.
-    if (learnRequest.exchange(false)) uplink.requestLearn();
+    if (learnRequest.exchange(false, std::memory_order_acquire)) uplink.requestLearn(learnSsid);
     applyClockFloor();
     const bool staUp = uplink.tick(seconds(), time(nullptr) >= kBuildFloor, [] {
       HeapBlocks heap;
-      return ensureTlsHeap(heap);
+      if (ensureTlsHeap(heap, kSyncBudget)) return HeapVerdict::Ready;
+      return kUploadBudget.admits(heap) ? HeapVerdict::BlockTooSmall : HeapVerdict::Short;
     });
     if (staUp && !wasConnected) {
-      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      networkClock.connected();
       nextSync = 0;
       syncRetry.reset();
-      tlsRetry.reset();
+      pacing.reset();
     }
     wasConnected = staUp;
+    if (staUp) networkClock.tick(seconds());
     const bool timeSet = utc() != 0;
     {
       Lock lock;
@@ -1227,11 +1408,14 @@ void task(void *) {
       refreshSeen = currentRevision; nextSync = 0; syncRetry.reset();
       nextBindAt = 0;
     }
-    if (pending || !tlsRetry.ready(seconds())) continue;
+    if (pending || !pacing.ready(seconds())) continue;
+    // Held for this pass of the loop, which starts at most one exchange.
+    HeapTurn turn(heapAdmission(), HeapUser::Website);
+    if (!turn.enter()) continue;
     HeapBlocks heap;
-    if (!ensureTlsHeap(heap)) {
+    if (!ensureTlsHeap(heap, kUploadBudget)) {
       noteHeapSkip(heap);
-      tlsRetry.retry(seconds());
+      pacing.refused(seconds());
       setState("heap_wait", running, "website_low_heap");
       continue;
     }
@@ -1240,11 +1424,38 @@ void task(void *) {
       cacheFailed = false;
       syncRetry.retry(seconds());
     }
-    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds())) {
-      if (sync(remote, gateway, currentRevision, poll)) {
-        nextSync = seconds() + poll;
-        syncRetry.reset();
-      } else syncRetry.retry(seconds());
+    if ((!running || syncRevision != currentRevision || seconds() >= nextSync) && syncRetry.ready(seconds()) &&
+        seconds() >= syncHeapAt) {
+      const bool lastResort = !kSyncBudget.admits(heap) && blockWait.due(seconds());
+      const ExchangePacing pacingBefore = pacing;
+      const uint32_t failuresBefore = failedAllocations.load();
+      if (lastResort) {
+        blockWait.started(seconds());
+        Serial.printf("[Website] sync with a small block: internal free=%u largest=%u\n", unsigned(heap.free),
+                      unsigned(heap.largest));
+        Lock lock;
+        ++published.syncRescues;
+      }
+      SyncResult result = sync(remote, gateway, lastResort ? kUploadBudget : kSyncBudget, currentRevision, poll);
+      if (lastResort && result == SyncResult::Failed && failedAllocations.load() != failuresBefore) {
+        // Memory ran out in the attempt: neither the server nor the path failed.
+        pacing = pacingBefore;
+        pacing.refused(seconds());
+        result = SyncResult::NotStarted;
+      }
+      switch (result) {
+        case SyncResult::Done:
+          blockWait.completed();
+          nextSync = seconds() + poll;
+          syncRetry.reset();
+          break;
+        case SyncResult::Failed: syncRetry.retry(seconds()); break;
+        case SyncResult::BlockTooSmall: blockWait.blocked(seconds()); [[fallthrough]];
+        case SyncResult::NotStarted:
+          syncHeapAt = seconds() + ExchangePacing::kHeapWait;
+          setState("heap_wait", running, "website_low_heap");
+          break;
+      }
       continue;
     }
     if (!running || syncRevision != currentRevision) continue;
@@ -1274,6 +1485,19 @@ void task(void *) {
 }
 }  // namespace
 
+// Replaces ESP-IDF's weak default. Runs in the lwIP task for every NTP answer.
+extern "C" void sntp_sync_time(struct timeval *now) {
+  ClockFloor floor;
+  floor.build = kBuildFloor;
+  floor.verified = clockFloor.load();
+  if (!acceptsNetworkTime(now->tv_sec, floor) || settimeofday(now, nullptr) != 0) {
+    clockRefused.store(true);
+    return;
+  }
+  clockTrusted.store(true);
+  clockAnswered.store(true);
+}
+
 void HeapLowWater::start() {
   if (active_ || heapMonitor.test_and_set(std::memory_order_acquire)) return;
   active_ = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
@@ -1290,17 +1514,8 @@ uint32_t HeapLowWater::finish() {
 }
 
 bool valid(const Credentials &c) {
-  constexpr char prefix[] = "https://", path[] = "/api/iot-gateway";
   if (!memchr(c.endpoint, 0, sizeof(c.endpoint)) || !memchr(c.gateway, 0, sizeof(c.gateway)) ||
-      c.bearer[43] || !fort::iot::identifier(c.gateway) || strncmp(c.endpoint, prefix, sizeof(prefix) - 1)) return false;
-  const char *host = c.endpoint + sizeof(prefix) - 1;
-  const char *end = strchr(host, '/');
-  if (!end || end == host || strcmp(end, path) || end[-1] == '.' || end[-1] == '-') return false;
-  for (const char *p = host; p < end; ++p) {
-    const char ch = *p;
-    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) continue;
-    if (p == host || p[-1] == '.' || (ch != '.' && ch != '-')) return false;
-  }
+      c.bearer[43] || !fort::iot::identifier(c.gateway) || !validEndpoint(c.endpoint)) return false;
   for (size_t i = 0; i < 43; ++i) {
     const char ch = c.bearer[i];
     if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
@@ -1319,6 +1534,11 @@ bool valid(const WifiSettings &s) {
   return true;
 }
 bool init() {
+  // Nothing from before a restart is valid. The bootloader reloads this memory
+  // on every reset except deep-sleep wake, which the Gateway does not use; the
+  // storage task then reads both tables from flash.
+  for (auto &entry : verifiedIdentity) entry.seen.store(false);
+  for (auto &intent : intents) intent = {};
   mutex = xSemaphoreCreateMutex();
   cardQueryMutex = xSemaphoreCreateMutex();
   cardDone = xSemaphoreCreateBinary();
@@ -1363,11 +1583,28 @@ bool setClock(uint64_t unixSeconds) {
   timeval now{static_cast<time_t>(unixSeconds), 0};
   if (settimeofday(&now, nullptr) != 0) return false;
   clockTrusted.store(true);
+  if (mutex) { Lock lock; published.clockSource = clockSourceName(ClockSource::Operator); }
   return true;
 }
+bool saveNtpHost(const char *host) {
+  const size_t length = strnlen(host, kNtpHostCapacity);
+  if (length == kNtpHostCapacity || (length && !enterprise::hostname(host, length))) return false;
+  auto update = std::unique_ptr<SettingsUpdate>(new (std::nothrow) SettingsUpdate);
+  if (update) {
+    update->kind = SettingsUpdate::Kind::NtpHost;
+    memcpy(update->ntpHost, host, length + 1);
+  }
+  return enqueueSettings(std::move(update));
+}
 uint32_t trustedUtc() { return utc(); }
-bool requestEnterpriseLearn() {
-  learnRequest.store(true);
+bool requestEnterpriseLearn(const char *ssid) {
+  if (learnRequest.load(std::memory_order_acquire)) return false;
+  memset(learnSsid, 0, sizeof(learnSsid));
+  if (ssid && ssid[0]) {
+    if (!enterprise::ssidText(ssid, strnlen(ssid, sizeof(learnSsid)) + 1) || strlen(ssid) >= sizeof(learnSsid)) return false;
+    memcpy(learnSsid, ssid, strlen(ssid));
+  }
+  learnRequest.store(true, std::memory_order_release);
   return true;
 }
 void refresh() {
@@ -1452,10 +1689,13 @@ void storageInit() {
   if (prefs.getBytesLength(kWifi) != sizeof(sta) ||
       prefs.getBytes(kWifi, &sta, sizeof(sta)) != sizeof(sta) || !valid(sta)) sta = {};
   std::unique_ptr<enterprise::Profile> savedEnterprise;
-  if (prefs.getBytesLength(kEnterprise) == sizeof(enterprise::Profile)) {
+  const size_t enterpriseBytes = prefs.getBytesLength(kEnterprise);
+  if (enterpriseBytes == sizeof(enterprise::Profile) || enterpriseBytes == enterprise::kV1Bytes) {
     savedEnterprise.reset(new (std::nothrow) enterprise::Profile);
-    if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), sizeof(*savedEnterprise)) !=
-                            sizeof(*savedEnterprise) || !savedEnterprise->valid())) savedEnterprise.reset();
+    if (savedEnterprise && (prefs.getBytes(kEnterprise, savedEnterprise.get(), enterpriseBytes) != enterpriseBytes ||
+                            !(enterpriseBytes == enterprise::kV1Bytes ? savedEnterprise->upgradeV1()
+                                                                       : savedEnterprise->valid())))
+      savedEnterprise.reset();
   }
   std::unique_ptr<char[]> savedCa;
   const size_t caLength = prefs.getBytesLength(kWebsiteCa);
@@ -1464,6 +1704,12 @@ void storageInit() {
     if (savedCa && (prefs.getBytes(kWebsiteCa, savedCa.get(), caLength) != caLength ||
                     !enterprise::pemText(savedCa.get(), caLength))) savedCa.reset();
   }
+  char savedNtp[kNtpHostCapacity]{};
+  const size_t ntpLength = prefs.getBytesLength(kNtpHost);
+  if (ntpLength > 1 && ntpLength <= sizeof(savedNtp) &&
+      (prefs.getBytes(kNtpHost, savedNtp, ntpLength) != ntpLength ||
+       !enterprise::hostname(savedNtp, strnlen(savedNtp, sizeof(savedNtp))))) savedNtp[0] = '\0';
+  savedNtp[sizeof(savedNtp) - 1] = '\0';
   // Runs once at boot on the storage owner task. A temporary heap block keeps
   // these 3 KB off both its 8 KB stack and the DRAM that website TLS needs.
   struct InitScratch { BindingIndex cached; IntentRef storedIntents[kLastNode + 1]; };
@@ -1495,6 +1741,8 @@ void storageInit() {
   }
   Lock lock;
   credentials = remote; wifi = sta;
+  memcpy(ntpHost, savedNtp, sizeof(ntpHost));
+  ++ntpRevision;
   publishEnterprise(savedEnterprise.get());
   published.websiteCaConfigured = bool(savedCa);
   nextEnterprise = std::move(savedEnterprise);
@@ -1595,56 +1843,68 @@ bool knownFingerprint(uint16_t node, uint32_t generation, uint32_t &fingerprint)
   return true;
 }
 
-void publishVerifiedIdentity(uint16_t node, const IdentityState &state) {
+bool loadIdentity(uint16_t node) {
   auto &entry = verifiedIdentity[node];
-  entry.generation.store(state.generation);
-  entry.fingerprint.store(state.fingerprint);
-  entry.seen.store(true);
-}
-
-bool saveIdentity(uint16_t node, uint32_t generation, uint32_t fingerprint) {
-  auto &saved = identities[node];
-  if (saved.loaded && saved.generation == generation && saved.fingerprint == fingerprint) return true;
+  if (entry.seen.load()) return true;
+  if (!nvsReady) return false;
   char key[10];
   keyFor(key, 'f', node);
-  if (!rememberFingerprint(saved, generation, fingerprint, [&](const void *value, size_t size) {
+  nvs_handle_t nvs;
+  if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &nvs) != ESP_OK) return false;
+  uint8_t value[8];
+  size_t size = sizeof(value);
+  const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
+  nvs_close(nvs);
+  if (result == ESP_OK && size == sizeof(value)) entry.publish({get32(value), get32(value + 4), true});
+  else if (result == ESP_ERR_NVS_NOT_FOUND) entry.publish({0, 0, true});
+  else return false;
+  return true;
+}
+
+bool saveIdentity(Outbox &outbox, uint16_t node, uint32_t generation, uint32_t fingerprint) {
+  if (!loadIdentity(node)) return false;
+  auto &entry = verifiedIdentity[node];
+  if (entry.holds(generation, fingerprint)) return true;
+  // First identity of this node under this credential: its earlier records
+  // carry no tag. Attach before saving, so that a power loss repeats the step.
+  const bool known = entry.generation.load() == generation && entry.fingerprint.load();
+  // It also has to be repeated while the outbox is offline.
+  if (!known) {
+    uint32_t attached = 0;
+    const bool complete = outbox.attachUntagged(node, generation, fingerprint, attached);
+    if (attached) {
+      char message[96];
+      snprintf(message, sizeof(message), "first identity attached: node=%u tag=%08lx records=%lu%s", unsigned(node),
+               (unsigned long)fingerprint, (unsigned long)attached, complete ? "" : ", storage error, repeated");
+      logEvent(message);
+    }
+    if (!complete) return false;
+  }
+  char key[10];
+  keyFor(key, 'f', node);
+  if (!rememberIdentity(entry, generation, fingerprint, [&](const void *value, size_t size) {
     return writeVerified(key, value, size);
   })) return false;
-  publishVerifiedIdentity(node, saved);
   Lock lock;
   holds.retryNode(node);
   windowDirty = true;
   return true;
 }
 
-bool tagAdmission(StoredRecord &record, bool reportsIdentity) {
+bool tagAdmission(Outbox &outbox, StoredRecord &record, bool reportsIdentity) {
   if (!nodeId(record.client)) return true;
   const uint16_t node = record.client;
   const auto &latest = reports[node];
   if (latest.seen.load() && latest.generation.load() == record.generation) {
     const uint32_t current = latest.fingerprint.load();
-    if (!saveIdentity(node, record.generation, current)) return false;
+    if (!saveIdentity(outbox, node, record.generation, current)) return false;
     if (!reportsIdentity) record.identityTag = current;
     return true;
   }
-  if (reportsIdentity) return saveIdentity(node, record.generation, record.identityTag);
-  auto &saved = identities[node];
-  if (!saved.loaded) {
-    if (!nvsReady) return false;
-    char key[10];
-    keyFor(key, 'f', node);
-    nvs_handle_t nvs;
-    if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    uint8_t value[8];
-    size_t size = sizeof(value);
-    const esp_err_t result = nvs_get_blob(nvs, key, value, &size);
-    nvs_close(nvs);
-    if (result == ESP_OK && size == sizeof(value)) saved = {get32(value), get32(value + 4), true};
-    else if (result == ESP_ERR_NVS_NOT_FOUND) saved = {0, 0, true};
-    else return false;
-    publishVerifiedIdentity(node, saved);
-  }
-  record.identityTag = saved.generation == record.generation ? saved.fingerprint : 0;
+  if (reportsIdentity) return saveIdentity(outbox, node, record.generation, record.identityTag);
+  if (!loadIdentity(node)) return false;
+  const auto &saved = verifiedIdentity[node];
+  record.identityTag = saved.generation.load() == record.generation ? saved.fingerprint.load() : 0;
   return true;
 }
 void noteQuota(uint16_t node) {
@@ -1679,7 +1939,7 @@ bool requestQuarantine(QuarantineAction action, uint16_t node, const char *devic
 void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob &job) {
   // Storage task only. Attach validates the archived bytes against this card
   // without keeping a card and event on the storage task's stack.
-  static Card target;
+  Card &target = storageCard;
   static fort::iot::Event event;
   uint32_t tags[kLastNode + 1]{};
   uint32_t attachment = 0;
@@ -1756,11 +2016,16 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   PendingCache persist;
   uint32_t cacheRevision = 0, bindRevision = 0;
   uint16_t bindNode = 0;
+  HeapTurn fileTurn(heapAdmission(), HeapUser::Pairing);
   {
     Lock lock;
     update = std::move(settingsUpdate);
-    bindNode = wantBindNode;
-    wantBindNode = 0;
+    // Creating the Client file needs the pairing tables. Without the turn the
+    // request stays for the next tick; this task never waits for it.
+    if (wantBindNode && fileTurn.enter()) {
+      bindNode = wantBindNode;
+      wantBindNode = 0;
+    }
     bindRevision = revision;
     if (cachePending) {
       persist = std::move(pendingCache);
@@ -1785,6 +2050,10 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         ok = update->websiteCa ? writeVerified(kWebsiteCa, update->websiteCa.get(), strlen(update->websiteCa.get()) + 1, false, &changed) :
                                 removeSetting(kWebsiteCa, changed);
         break;
+      case Kind::NtpHost:
+        ok = update->ntpHost[0] ? writeVerified(kNtpHost, update->ntpHost, strlen(update->ntpHost) + 1, false, &changed) :
+                                  removeSetting(kNtpHost, changed);
+        break;
     }
     Lock lock;
     published.settingsPending = false;
@@ -1804,6 +2073,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         nextWebsiteCa = std::move(update->websiteCa);
         nextWebsiteCaInvalid = false;
         ++websiteCaRevision;
+      } else if (update->kind == Kind::NtpHost) {
+        memcpy(ntpHost, update->ntpHost, sizeof(ntpHost));
+        ++ntpRevision;
       } else {
         const uint32_t scope = credentialScope(update->credentials);
         if (activeScope != scope) {
@@ -1853,7 +2125,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       prefs.end();
       bool eligible = false;
       BindIntent action = BindIntent::NodeOccupied;
-      GatewayStatus gateway;
+      NetworkStatus gateway;
       if (status(gateway)) {
         Lock lock;
         eligible = pendingLocked(bindNode, gateway.generationTag) && published.online &&
@@ -1877,8 +2149,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       } else if (eligible) forwardState(bindNode, "bind_card_unavailable");
     }
   }
+  fileTurn.leave();
   uint32_t generation = 0;
-  GatewayStatus gateway;
+  NetworkStatus gateway;
   if (status(gateway) && gateway.configured) generation = gateway.generationTag;
 
   // A live report is eventually persisted even if that node has no durables.
@@ -1889,11 +2162,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (!reports[node].seen.load()) continue;
     const uint32_t reportedGeneration = reports[node].generation.load();
     const uint32_t tag = reports[node].fingerprint.load();
-    auto &saved = identities[node];
-    if (saved.loaded && saved.generation == reportedGeneration && saved.fingerprint == tag) continue;
-    if (!saveIdentity(node, reportedGeneration, tag)) {
+    if (verifiedIdentity[node].holds(reportedGeneration, tag)) continue;
+    if (!saveIdentity(outbox, node, reportedGeneration, tag)) {
       Lock lock;
-      strlcpy(published.error, "fingerprint_write_or_readback_failed", sizeof(published.error));
+      strlcpy(published.error, outbox.online() ? "fingerprint_write_or_readback_failed" : "outbox_offline",
+              sizeof(published.error));
     }
     break;
   }
@@ -1929,17 +2202,19 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (operation.action != QuarantineAction::List) windowCount = 0;
   }
 
+  // The record was moved or released in the meantime; its copy is sent again.
+  if (finished.sequence && finished.sequence <= outbox.consumed()) {
+    Lock lock;
+    completion = {};
+    finished = {};
+    windowDirty = true;
+  }
   static uint64_t nextWriteTry = 0, nextScan = 0;
   const uint64_t now = seconds();
   if (finished.sequence && now >= nextWriteTry) {
-    SlotState recordState;
-    bool ok = outbox.readState(finished.sequence, recordState) &&
-              (finished.kind != Retired::Rejected || persistRejection(finished));
-    if (ok) {
-      if (finished.profileMismatch) recordState.profileMismatch = true;
-      else recordState.retired = finished.kind;
-      ok = outbox.updateState(finished.sequence, recordState);
-    }
+    const bool ok = writeResult(outbox, finished.sequence, finished.kind, finished.profileMismatch, [&] {
+      return finished.kind != Retired::Rejected || persistRejection(finished);
+    });
     Lock lock;
     if (ok) {
       if (finished.profileMismatch) {
@@ -1984,20 +2259,25 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   uint32_t release = cursor;
   uint32_t lost = 0, contiguousLost = 0;
   // Only the storage task scans the outbox and publishes these working copies.
-  static StoredRecord found[kWindow];
+  static ForwardingWindow found;
   static QuarantineCount counts[kLastNode + 1];
   static uint32_t tags[kLastNode + 1];
   static bool eligible[kLastNode + 1];
   for (auto &entry : counts) entry = {};
   memset(tags, 0, sizeof(tags));
   memset(eligible, 0, sizeof(eligible));
-  uint8_t count = 0;
+  // Records that cannot be sent now, with only finished ones before them.
+  uint32_t stuck[kWindow];
+  uint8_t stuckCount = 0;
+  bool leading = true, damagedState = false;
+  Backlog backlog;
   uint32_t awaitingMarker = 0, pinnedSequence = 0;
   uint16_t pinnedNode = 0, awaitingNode = 0;
   const char *pinnedReason = nullptr;
   const bool crowded = outbox.unconsumed() >= outbox.capacity() / 2;
   {
     Lock lock;
+    found.begin(holds.round());
     awaitingMarker = completion.sequence;
     awaitingNode = completion.node;
     for (uint16_t id = 2; id <= kLastNode; ++id) {
@@ -2010,6 +2290,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if ((seq - cursor) % 64 == 0) vTaskDelay(1);
     const bool head = seq == uint64_t(release) + 1;
     if (seq == awaitingMarker) {
+      leading = false;
       if (head && crowded) {
         pinnedSequence = uint32_t(seq);
         pinnedNode = awaitingNode;
@@ -2018,7 +2299,14 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       continue;
     }
     SlotState recordState;
-    if (!outbox.readState(uint32_t(seq), recordState)) {
+    const SlotRead disposition = outbox.inspectState(uint32_t(seq), recordState);
+    if (disposition != SlotRead::Valid) {
+      if (disposition == SlotRead::Damaged && !damagedState) {
+        damagedState = true;
+        if (outbox.noteDamagedState(uint32_t(seq)))
+          Serial.printf("[Outbox] state row of record %lu was damaged and is written again\n", (unsigned long)seq);
+      }
+      leading = false;
       if (head) {
         pinnedSequence = uint32_t(seq);
         pinnedReason = "disposition_unreadable";
@@ -2030,13 +2318,13 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (recordState.retired == Retired::None) {
       StoredRecord record;
       const SlotRead result = outbox.inspect(uint32_t(seq), record);
+      if (result != SlotRead::Valid) leading = false;
       if (head && result != SlotRead::Valid) {
         pinnedSequence = uint32_t(seq);
         pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
       }
       if (result == SlotRead::Damaged) {
-        if (recordState.failedReads < 3 || !recordState.failedOnTwoBoots)
-          outbox.noteDamaged(uint32_t(seq), recordState);
+        outbox.noteDamaged(uint32_t(seq), recordState, now);
       } else if (result == SlotRead::Valid && nodeId(record.client)) {
         if (recordState.failedReads) {
           recordState.failedReads = 0;
@@ -2044,7 +2332,14 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
           if (!outbox.updateState(uint32_t(seq), recordState)) continue;
         }
         const auto node = record.client;
+        fort::lora_app::Record content;
+        if (fort::lora_app::decode(record.bytes, record.length, content)) backlog.waiting(node, content.captured);
         const char *reason = quarantineReason(record, recordState, generation, tags[node]);
+        if (leading) {
+          Lock lock;
+          leading = stuckCount < kWindow && (reason || !eligible[node] || holds.waits(record, now));
+          if (leading) stuck[stuckCount++] = uint32_t(seq);
+        }
         if (head && (reason || crowded)) {
           pinnedSequence = uint32_t(seq);
           pinnedNode = node;
@@ -2052,20 +2347,24 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
               !eligible[node] ? "node_held" : "awaiting_delivery";
         }
         if (reason) {
+          ++backlog.quarantined;
           ++counts[node].count;
           counts[node].tag = recordState.attachment ? recordState.attachment : record.identityTag;
-        } else if (count < kWindow && eligible[node]) {
+        } else if (eligible[node]) {
           Lock lock;
           const uint32_t deadline = holds.until(uint32_t(seq));
-          if (now < deadline) nextScan = std::min(nextScan, uint64_t(deadline));
-          else if (seq != completion.sequence) {
+          if (now < deadline) {
+            ++backlog.delayed;
+            nextScan = std::min(nextScan, uint64_t(deadline));
+          } else if (seq != completion.sequence) {
             if (recordState.attachment) {
               record.identityTag = recordState.attachment;
               record.generation = generation;
             }
-            found[count++] = record;
+            found.offer(record);
           }
-        }
+        } else if (!tags[node]) ++backlog.unbound;
+        else ++backlog.nodeHeld;
       }
     }
     if (recordState.retired == Retired::Lost && seq > savedDiagnostics.lostThrough) {
@@ -2089,7 +2388,50 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     if (counted) savedDiagnostics = next;
   }
   const bool released = release > cursor && counted && outbox.consume(release);
+  // Make room behind records that cannot leave. A few per pass keep the
+  // storage task responsive; the next pass follows at once.
+  bool moving = false;
+  if (stuckCount && outbox.crowdedByFinished()) {
+    Lock lock;
+    moving = !inFlight && !completion.sequence && !quarantineBusy;
+    if (moving) quarantineBusy = true;  // The website task starts no upload meanwhile.
+  }
+  if (moving) {
+    uint8_t moved = 0;
+    Admit result = Admit::STORED;
+    const int64_t started = esp_timer_get_time();
+    for (; moved < stuckCount; ++moved) {
+      uint32_t copy = 0;
+      result = outbox.relocate(stuck[moved], &copy);
+      if (result != Admit::STORED) break;
+      Lock lock;
+      holds.moved(stuck[moved], copy);
+    }
+    // A ring that is completely full cannot move anything; say so once.
+    static Admit reported = Admit::STORED;
+    if (moved || result != reported)
+      Serial.printf("[Outbox] %u unsent record(s) from %lu moved to the end in %lu ms: %s\n", unsigned(moved),
+                    (unsigned long)stuck[0], (unsigned long)((esp_timer_get_time() - started) / 1000), admitName(result));
+    reported = result;
+    if (moved) found.count = 0;  // rows with the old numbers; the next pass fills the window
+    Lock lock;
+    quarantineBusy = false;
+    windowDirty = moved > 0;
+  }
+  backlog.unsent = outbox.unsent();
+  backlog.used = outbox.lastSequence() - outbox.consumed();
+  backlog.capacity = outbox.capacity();
+  static uint64_t nextWarning = 0;
+  if (backlog.filling() && now >= nextWarning) {
+    nextWarning = now + 3600;
+    char message[112];
+    snprintf(message, sizeof(message), "Outbox filling: unsent=%lu used=%lu/%lu oldest_node=%u oldest_age_s=%lu",
+             (unsigned long)backlog.unsent, (unsigned long)backlog.used, (unsigned long)backlog.capacity,
+             unsigned(backlog.oldestNode), (unsigned long)backlog.oldestAge(utc()));
+    logEvent(message);
+  }
   Lock lock;
+  published.backlog = backlog;
   published.lostRecords = lostTotal;
   published.pinnedSequence = pinnedSequence;
   published.pinnedNode = pinnedNode;
@@ -2102,8 +2444,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   memcpy(quarantine, counts, sizeof(counts));
   published.quarantinedRecords = 0;
   for (const auto &q : counts) published.quarantinedRecords += q.count;
-  for (uint8_t i = 0; i < count; ++i) window[i] = found[i];
-  windowCount = count;
+  for (uint8_t i = 0; i < found.count; ++i) window[i] = found.rows[i];
+  windowCount = found.count;
 }
 }  // namespace gw::adaptive::website
 #endif

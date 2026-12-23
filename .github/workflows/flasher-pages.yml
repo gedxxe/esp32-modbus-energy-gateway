@@ -50,6 +50,12 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Pin the pioarduino core used by the hybrid SDK child build
+        # Same reason as in ci.yml: a fresh penv resolves a newer core whose SCons
+        # fails with "No module named SCons.Tool.FortranCommon".
+        run: |
+          python -m venv "$HOME/.platformio/penv"
+          "$HOME/.platformio/penv/bin/python" -m pip install --quiet pioarduino==6.1.19
       - name: Install PlatformIO and build the Gateway FRESHNESS firmware
         run: |
           python -m pip install platformio==6.1.19

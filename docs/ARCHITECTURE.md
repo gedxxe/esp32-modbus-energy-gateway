@@ -1,5 +1,3 @@
-<p align="left"><img src="assets/midea-brand.svg" alt="Midea" width="185" /></p>
-
 ![Heltec V3.4](assets/badges/board.svg) ![LoRa](assets/badges/protocol.svg) ![RadioLib](assets/badges/radiolib.svg)
 
 
@@ -28,6 +26,8 @@ flowchart LR
 Wire-v1 tasks are unpinned on the dual-core ESP32-S3 (Heltec V3.4); the Adaptive build pins its radio worker to core 1 and its storage owner to core 0 (see docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_1_0.md). The ISR only sets a flag. No HTTP/storage task calls SPI. No radio task writes flash. The HTTP task only reads snapshots and enqueues commands/exports. It may wait up to 500 ms for a queued archive export; this never owns filesystem access.
 
 ## Modules
+
+The Adaptive website task forwards the durable outbox over station Wi-Fi while the local AP serves the dashboard. The downloaded Gateway credential supplies the HTTPS Gateway API endpoint. The public CA bundle is the default trust store, and `website-ca` installs a long-lived private root when the endpoint needs one. The storage owner verifies saved settings. The radio owner keeps its independent LoRa work queue. See [Adaptive uplink commissioning](COMMISSIONING.md#adaptive-gateway-uplink).
 
 `firmware/include/board` contains the board pin/module reference; the application is compiled from `firmware/src/` and headers are in `firmware/include/`. `core` is portable production C++ used unchanged by native tests. `storage` contains versioned bank, sequence reservation and archive logic. `app` connects these through FreeRTOS queues. `radio` is the sole SPI/RadioLib owner. `web` contains bounded local HTTP routes and generated React assets. `main.cpp` only starts services.
 

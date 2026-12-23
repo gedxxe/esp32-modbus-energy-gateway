@@ -97,10 +97,15 @@ The Gateway reads a bounded response body (at most 1 KiB) and classifies each du
 | Website answer | Gateway action |
 | --- | --- |
 | 200 or 201 with a JSON body whose `event_id` equals the submitted event's | Consume (advance the cursor) |
-| 400 `INVALID_IOT_EVENT`, 409 `EVENT_CONFLICT` | Release the record as rejected. Count it and keep the last rejected event ID and code visible on the dashboard and in `sync`. |
-| 425 `IOT_EVENT_TOO_EARLY` (new, `ingest` only) | Hold this record; retry after `Retry-After` seconds (default 60). Other records continue. |
+| 400 `INVALID_IOT_EVENT`, 409 `EVENT_CONFLICT` | Release the record as rejected. Count it and keep the last rejected event ID and code visible on the dashboard and in `sync`. After five such records in a row, keep the next ones (see below). |
+| 425 `IOT_EVENT_TOO_EARLY` (new, `ingest` only) | Hold this record for at least `Retry-After` seconds. The delay starts at 60 s and doubles with each refusal up to 900 s. Other records continue. |
 | 403 (any code), 404, 503 `IOT_GAS_NOT_READY` | Hold this node; other nodes continue. Re-evaluated after every successful `sync`. |
+| Any other 4xx except 401, 408 and 429 | Hold this record with the same growing delay. Never release it. Other records continue. |
 | 401, 408, 429, other 5xx, any other status, a body that is not the expected JSON, or a transport error | Retry for the whole Gateway with backoff, honouring `Retry-After`. Never release. |
+
+A 400 or 409 is final only while the website accepts other records. The Gateway counts such refusals per node and for all nodes together. After five records of one node in a row, the next ones of that node are held like another 4xx until a record of that node is accepted. After five different refused records in a row over all nodes, with 425 and other 4xx answers included, no record is released as rejected until the website accepts one; further refusals then delay the records of the refusing nodes; other nodes and live readings continue. This delay starts at 2 s, doubles up to 300 s and ends when a record of a refusing node is accepted. Both counts are kept in RAM and start again after a restart, so no record is released as rejected in the first hour after a start; it is held instead.
+
+A 5xx can also come from a single record. A record with three server errors, missing answers or invalid receipts is held as soon as the website accepts another one. After an answer that is not an acceptance, the records of that node come after those of the other nodes until one of them is accepted. Nodes with refused records and nodes with failed attempts take turns by node, and each continues behind its own last record that was not accepted, so one refused record does not hold up the good records of its node for long.
 
 200 or 201 without the matching `event_id` is a Retry, not a Consume. The website returns 425 only on the Gateway path, for a structurally valid event whose time is more than 5 minutes ahead of the server clock; `/api/iot-ingest` keeps its existing 400 answer for Wi-Fi Clients.
 
@@ -113,13 +118,15 @@ The Gateway reads a bounded response body (at most 1 KiB) and classifies each du
 - The Gateway keeps, per node, the last device fingerprint reported in STATION_STATUS, in RAM and in a verified NVS copy, so it survives a reboot.
 - Each durable record is tagged at admission with that node's last known fingerprint (0 when none is known). The outbox format carries a version; records written by an older format read as tag 0.
 - A record is forwarded only to a binding whose fingerprint equals the record's tag. A record whose tag differs from the current binding, or is 0, is quarantined: held, counted, and shown on the dashboard with its node and tag. It is never released silently and never sent under another card.
+- When a node reports its first fingerprint under a LoRa credential, its unsent records with tag 0 from the same credential are attached to that fingerprint automatically. Records of an earlier credential and records that the operator has attached stay as they are. The Gateway logs the node, the fingerprint and the number of records.
+- Remaining case: if a node moves to another meter with the same profile before its first STATION_STATUS, and without new LoRa credentials, its earlier records are sent to the new card. The Gateway cannot detect this. Provision new credentials when a node moves, or let it report its status once before the move.
 - The operator resolves quarantine on the Gateway (USB serial or dashboard): attach the quarantined records of a node to a named website card, or discard them. Each action is logged.
 - A temporary NVS read or write error is retried. It never releases a record.
 - A node whose fingerprint is corrected is re-evaluated on the next STATION_STATUS or `sync`, without a reboot.
 
 ### 10.4 Forwarding window
 
-One held node or record must not stop other nodes. The window refill skips held, quarantined and finished records. A completed record is never posted again. The contiguous release cursor advances past a slot only after it has been consumed, released as rejected, discarded by the operator, or confirmed unreadable (CRC failure on three reads across at least two boots). Unreadable slots are counted and shown as lost. A node may hold at most half of the outbox ring; beyond that its new records are not admitted (`NOT_ADMITTED`), so healthy nodes keep their capacity.
+One held node or record must not stop other nodes. The window refill skips held, quarantined and finished records. A completed record is never posted again. The contiguous release cursor advances past a slot only after it has been consumed, released as rejected, discarded by the operator, or confirmed unreadable. That means three failed CRC checks across at least two boots, or three within one boot when the slot is still unreadable 24 hours after the most recent slot began to fail. A failed file access does not count. Unreadable slots are counted and shown as lost. A node may hold at most half of the outbox ring, counting only records that still have to be sent. When three quarters of the ring are unsent, a node with more than 32 unsent records is refused before it reaches that half. Beyond these limits its new records are not admitted (`NOT_ADMITTED`), so healthy nodes keep their capacity.
 
 ### 10.5 Client transport choice
 
@@ -145,7 +152,7 @@ The website stores the latest `diagnostics` object and the per-node counters (mi
 - **Offline backoff (Client).** When a Wi-Fi turn and the following LoRa turn both end without success, the next turn's failure window doubles: 10, 20, 40, then at most 60 min. Any success resets it to 10 min. The backoff step is kept with the retained mode in RTC memory and has the same single owner. A retained Wi-Fi turn is written only when a station network is configured.
 - **Wi-Fi turn and durable records (Client).** The Wi-Fi switch decision uses the current age of the oldest unaccepted durable record directly; a heartbeat accepted earlier does not extend it.
 - **Undeliverable durable record (Gateway).** A record whose stored bytes cannot be converted into a website event for the bound card (for example a meter profile that differs from the card's) is quarantined like an identity mismatch (10.3), with reason `record_profile_mismatch`, and later records continue. Its original bytes are kept.
-- **Outbox file safety (Gateway).** An existing outbox ring is never recreated or truncated after an open or read error. It is created only when the file is confirmed absent and no persisted cursor or last sequence exists.
+- **Outbox file safety (Gateway).** An existing outbox ring is never recreated or truncated after an open or read error. It is created only when the file is confirmed absent and no persisted cursor or last sequence exists. One exception: a ring left over from an interrupted creation is created again. It must be shorter than expected, contain only zeros, and have no cursor and no last-sequence file. No record was ever acknowledged from such a ring.
 - **Per-node diagnostics (website).** `sync` may carry counters for only some nodes. The website merges them per node (a node absent from a request keeps its last stored counters). A counter value of 0 clears that node's counter.
 - **Gateway feature readiness (website).** The Gateway feature reports ready only when the schema of every Gateway migration (018 and 019) is present.
 - **Stack budgets.** Each firmware build in CI checks the worst-case stack of every FreeRTOS task against its configured size with a reserve of at least 1 KiB (`tools/check_stack.py`).
