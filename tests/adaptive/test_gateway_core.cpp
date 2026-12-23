@@ -2090,6 +2090,59 @@ static void failingBesideRefusedTests() {
   }
 }
 
+// After an outage the ring is full, because the nodes also send their backlog.
+// The website takes every record except the oldest one, which always fails. No
+// node can store a record that would be accepted next, so the failed record
+// must make room by itself.
+static void failingHeadOfFullRingTests() {
+  using namespace website;
+  static Outbox box;
+  for (int status : {500, 0}) {
+    MemoryFile f;
+    CHECK(box.begin(f, 64) == nullptr);
+    uint32_t number = 0;
+    for (uint16_t node = 2; box.unsent() < 56; node = node == 9 ? 2 : uint16_t(node + 1))
+      CHECK(box.admit(stored(node, bytes(gasNumber(number++)))) == Admit::STORED);
+    ForwardingHolds holds;
+    RefusalStreak streak;
+    Backoff retry;
+    unsigned kept = 0;
+    for (uint64_t now = 0; now < 3600; ++now) {
+      ForwardingWindow window;
+      window.begin(holds.round());
+      uint32_t stuck = 0;
+      for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
+        SlotState state;
+        StoredRecord r;
+        CHECK(box.readState(seq, state) && box.read(seq, r));
+        if (state.retired != Retired::None) continue;
+        if (seq == box.consumed() + 1 && holds.waits(r, now)) stuck = seq;
+        if (holds.ready(r, now)) window.offer(r);
+      }
+      if (stuck && box.crowdedByFinished()) CHECK(box.relocate(stuck) == Admit::STORED);
+      if (window.count && retry.ready(now)) {
+        const StoredRecord r = window.rows[0];
+        const bool first = r.client == 2 && !memcmp(r.bytes, bytes(gasNumber(0)).data(), r.length);
+        const int answer = first ? status : 201;
+        const Verdict v = judge(holds, streak, r, delivery(answer, "", first ? "" : "event", "event"), answer, UINT32_MAX, now);
+        if (v.wait) retry.retry(now, v.minimum);
+        else retry.reset();
+        SlotState state;
+        state.retired = v.retire;
+        if (v.retire != Retired::None && r.sequence > box.consumed()) CHECK(box.updateState(r.sequence, state));
+      }
+      uint32_t release = box.consumed();
+      for (uint32_t seq = release + 1; seq <= box.lastSequence(); ++seq) {
+        SlotState state;
+        if (box.readState(seq, state)) release = Outbox::contiguousRelease(release, seq, state.retired);
+      }
+      CHECK(box.consume(release));
+      if (now % 5 == 4) kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
+    }
+    CHECK(kept >= 600 && box.unsent() <= 3);
+  }
+}
+
 // The website route is switched off for hours, then on.
 static void routeSwitchedOffTests() {
   using namespace website;
@@ -2182,6 +2235,7 @@ int main() {
   serialLineTests();
   oneRefusedRecordTests();
   failingBesideRefusedTests();
+  failingHeadOfFullRingTests();
   routeSwitchedOffTests();
   websiteErrorTests();
   heapRefusalTests();

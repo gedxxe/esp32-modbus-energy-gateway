@@ -2343,7 +2343,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         const char *reason = quarantineReason(record, recordState, generation, tags[node]);
         if (leading) {
           Lock lock;
-          leading = stuckCount < kWindow && (reason || !eligible[node] || now < holds.until(uint32_t(seq)));
+          leading = stuckCount < kWindow && (reason || !eligible[node] || holds.waits(record, now));
           if (leading) stuck[stuckCount++] = uint32_t(seq);
         }
         if (head && (reason || crowded)) {

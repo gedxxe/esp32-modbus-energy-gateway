@@ -229,6 +229,14 @@ class ForwardingHolds {
   void releasedThrough(uint32_t from, uint32_t through) {
     for (auto &h : records_) if (h.sequence > from && h.sequence <= through) h = {};
   }
+  // The record cannot leave now, so the outbox may move it to make room. That
+  // includes the last record of its node that was not accepted: an error of the
+  // server gives it no hold until another record is accepted, and with a full
+  // ring no other record comes in.
+  bool waits(const StoredRecord &r, uint64_t now) const {
+    return now < until(r.sequence) || (nodeId(r.client) && (round_.refusing[r.client] || round_.failed[r.client]) &&
+                                       round_.tried[r.client] == uint16_t(r.sequence));
+  }
   bool ready(const StoredRecord &r, uint64_t now) const {
     return !nodeHeld(r.client) && now >= until(r.sequence) &&
         (!nodeId(r.client) || !round_.refusing[r.client] || pause_.ready(now));
