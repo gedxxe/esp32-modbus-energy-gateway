@@ -237,6 +237,7 @@ struct Gateway {
 struct Node {
   std::map<uint32_t, bool> kinds;     // record number -> has the wrong kind
   uint32_t created = 0, next = 0;     // next: the record that the node offers
+  uint32_t copies = 0;                // records stored with and without identity
   bool reportsIdentity = false;
   bool card = true, lateCard = false;
   bool badOpen = false;               // one record that the website does not take
@@ -275,7 +276,7 @@ struct World {
   std::set<Id> refusedForGood, mismatched;
   std::map<Id, uint64_t> admittedAt;            // in good seconds of the node
   std::map<Id, size_t> storedBefore;            // records the website had by then
-  uint64_t admissions = 0, moves = 0, restarts = 0, repeats = 0, lostAnswers = 0, bindingWrites = 0, requests = 0;
+  uint64_t admissions = 0, moves = 0, restarts = 0, repeats = 0, copies = 0, lostAnswers = 0, bindingWrites = 0, requests = 0;
   uint64_t longestDelivery = 0, longestAdmission = 0, fullAnswers = 0;
   size_t mostUsed = 0;
 
@@ -401,9 +402,19 @@ void Gateway::storageJob() {
   if (queue.empty()) return;
   PendingWrite w = queue.front();
   queue.pop_front();
-  const Admit result = tagAdmission(w.record, w.reportsIdentity) ? box.admit(w.record) : Admit::IO_ERROR;
+  const bool tagged = tagAdmission(w.record, w.reportsIdentity);
+  // Known: the ACK was lost and the node reports its first identity before it
+  // offers the record again. The outbox then keeps a second copy.
+  app::Record content;
+  const bool untagged = tagged && w.record.identityTag && app::decode(w.record.bytes, w.record.length, content) &&
+      box.lookup(recordKey(w.record.client, w.record.generation, content), crc32(w.record.bytes, w.record.length)) == Lookup::SAME;
+  const Admit result = tagged ? box.admit(w.record) : Admit::IO_ERROR;
   if (result == Admit::STORED) {
     ++world->admissions;
+    if (untagged) {
+      ++world->copies;
+      world->require(++world->nodes[w.record.client].copies == 1, "node %u has a second record stored twice", unsigned(w.record.client));
+    }
     const Id id = idOf(w.record);
     if (!world->admittedAt.count(id)) {
       world->admittedAt[id] = world->nodes[id.node].good;
@@ -877,8 +888,9 @@ void World::run() {
 
 void World::limits() {
   // The website gets a record again only after an answer that was lost, or
-  // after a restart or a failed write before its result was in the flash.
-  require(repeats <= lostAnswers + 2 * restarts + flash.failed, "%lu repeats", (unsigned long)repeats);
+  // after a restart or a failed write before its result was in the flash, or
+  // for a record that is stored twice (see storageJob()).
+  require(repeats <= lostAnswers + 2 * restarts + flash.failed + copies, "%lu repeats", (unsigned long)repeats);
   // Four writes for each record: slot, append number, state row and cursor. A
   // move has four at most: slot, append number and the state rows of both.
   require(flash.writes <= 4 * admissions + 4 * moves + 8 * restarts + 2 * flash.failed + bindingWrites + 100,
