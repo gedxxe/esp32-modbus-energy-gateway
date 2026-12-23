@@ -39,7 +39,7 @@ When the dashboard is not reachable (for example a laptop whose security policy 
 
 ## Forwarding rules (audit fix, 2026-12-16)
 
-The forwarder uses a window of eight records. A node does not fill it while a record of another node is waiting. After an answer that is not an acceptance, the next attempt starts behind that record, and its node comes after the other nodes until one of its records is accepted. Several refusing nodes therefore do not delay the others. Refusing nodes take turns by node, and each continues behind its own last refused record. Good records of a refusing node can still wait for days behind many refused ones of the same node. The forwarder skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
+The forwarder uses a window of eight records. A node does not fill it while a record of another node is waiting. After an answer that is not an acceptance, the next attempt starts behind that record, and its node comes after the other nodes until one of its records is accepted. Several refusing nodes therefore do not delay the others. Nodes with refused records or failed attempts take turns: the node whose last such attempt is the longest ago comes first, and each continues behind its own last record that was not accepted. Good records of a refusing node can still wait for days behind many refused ones of the same node. The forwarder skips held nodes, records held by a retry timer, quarantined records and records with a verified completion marker.
 
 | Ingest response | Gateway action |
 | --- | --- |
