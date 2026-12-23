@@ -155,7 +155,7 @@ A durable record therefore needs at least two turns of its Client. In large netw
 - The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, and credential generation. The device fingerprint is stored with it.
 - The same identity with the same bytes is a duplicate and is acknowledged again.
 - The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it, and an operator has to decide.
-- A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The record stays on the Client.
+- A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The Client sees `MISSING`, not `NOT_ADMITTED`, so it never stops after repeated refusals. The record stays on the Client.
 - Live power and station status are acknowledged when they arrive and are kept in RAM only. An older live value never replaces a later one.
 
 The dashboard shows the last decision per Client:
