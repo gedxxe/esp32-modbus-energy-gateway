@@ -4,7 +4,7 @@ from figures import Figure
 
 def system_overview():
     f = Figure("system-overview", 1200, 316, "From the meter to the website",
-               "Path of a reading from the meter to the website. The Client sends over Wi-Fi or over LoRa, not over both at the same time. "
+               "Path of a reading from the meter to the website, over Wi-Fi or over LoRa and a Gateway. "
                "The Client stores a record in flash before it sends it.")
     f.zone(218, 20, 292, 274, "Client, Heltec V3.4")
     f.zone(660, 164, 200, 130, "Gateway, Heltec V3.4")
