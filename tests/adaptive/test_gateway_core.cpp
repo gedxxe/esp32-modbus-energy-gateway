@@ -2021,6 +2021,58 @@ static void clockPolicyTests() {
     CHECK(parse(bad) == 0);
 }
 
+// Record 1 of node 2 always gets the same answer. Records of the same node wait
+// behind it, and nodes 2 and 3 store a new one every hour.
+struct OneRefused {
+  uint64_t longest = 0, ended = 0;  // of the others; when record 1 was given up
+  unsigned left = 0, requests = 0;  // others not delivered; requests for record 1
+  bool repaired = false;            // record 1 arrived after the website took it
+};
+static OneRefused oneRefused(int status, const char *code, uint64_t uptime) {
+  constexpr uint64_t hour = 3600, end = 24 * hour;
+  ForwardingRun run;
+  run.uptime = uptime;
+  std::map<uint32_t, uint64_t> added;
+  uint32_t sequence = 0;
+  while (sequence < 41) { run.add(++sequence, 2); added[sequence] = 0; }
+  OneRefused result;
+  for (uint64_t now = 0; now < end; ++now) {
+    if (now % 60 == 0) run.holds.synced();
+    if (now % hour == 0 && now < end - hour)
+      for (uint16_t node : {uint16_t(2), uint16_t(3)}) { run.add(++sequence, node); added[sequence] = now; }
+    run.run(now, now + 1, [&](const StoredRecord &r) {
+      if (r.sequence == 1) { ++result.requests; return std::make_pair(status, code); }
+      result.longest = std::max(result.longest, now - added[r.sequence]);
+      return std::make_pair(201, "");
+    });
+    if (!result.ended && !run.rejected.empty()) result.ended = now;
+  }
+  for (const auto &r : run.waiting) result.left += r.sequence != 1;
+  CHECK(run.rejected.size() <= 1 && run.accepted.size() + run.rejected.size() + run.waiting.size() == sequence);
+  run.holds.synced();
+  run.run(end, end + website::ForwardingHolds::kLongestHold + 1, [](const StoredRecord &) { return std::make_pair(201, ""); });
+  result.repaired = run.waiting.empty() && run.accepted.back() == 1;
+  return result;
+}
+
+static void oneRefusedRecordTests() {
+  const struct { int status; const char *code; bool final; } answers[] = {
+      {400, "INVALID_IOT_EVENT", true}, {409, "EVENT_CONFLICT", true}, {400, "INVALID_INPUT", false},
+      {409, "ALREADY_EXISTS", false}, {413, "", false}, {422, "", false}, {425, "IOT_EVENT_TOO_EARLY", false},
+      {403, "DEVICE_BINDING_MISMATCH", false}, {404, "", false}, {503, "IOT_GAS_NOT_READY", false},
+      {500, "", false}, {503, "SERVICE_UNAVAILABLE", false}, {200, "", false}, {0, "", false}};
+  for (const auto &a : answers) {
+    for (uint64_t uptime : {uint64_t(0), uint64_t(website::ForwardingHolds::kSettled)}) {
+      const OneRefused r = oneRefused(a.status, a.code, uptime);
+      const bool node = website::delivery(a.status, a.code, "", "event") == website::Delivery::HoldNode;
+      CHECK(!r.left && r.longest <= 300);  // the others never wait longer than one backoff
+      CHECK(r.requests <= (node ? 24 * 60 : 24 * 20));
+      if (a.final) CHECK(r.ended && uptime + r.ended >= website::ForwardingHolds::kSettled && r.ended <= 3700);
+      else CHECK(!r.ended && r.repaired);  // kept, and sent once the website takes it
+    }
+  }
+}
+
 static void websiteErrorTests() {
   using namespace website;
   char stored[48], line[48];
@@ -2079,6 +2131,7 @@ int main() {
   turnByNodeTests();
   websiteSyncTests();
   serialLineTests();
+  oneRefusedRecordTests();
   websiteErrorTests();
   heapRefusalTests();
   uplinkPolicyTests();
