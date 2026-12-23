@@ -1128,12 +1128,6 @@ const char *fingerprint(const Card &card, const ClientState &c) {
   return card.fingerprint == c.deviceFingerprint ? "match" : "mismatch";
 }
 
-bool usableBinding(const NetworkStatus &gateway, uint16_t id, Card &card, ClientState &c) {
-  if (!radioClient(gateway, id, c)) return false;
-  Lock lock;
-  return !pendingLocked(id, gateway.generationTag) && bindingLocked(gateway.generationTag, id, card);
-}
-
 void syncedLocked(uint32_t requestRevision) {
   holds.synced();
   windowDirty = true;
