@@ -2073,6 +2073,23 @@ static void oneRefusedRecordTests() {
   }
 }
 
+// Node 3 has one record that the website never takes and cannot refuse
+// properly. Node 2 has a refused record and good ones behind it. No other node
+// sends anything, so no accepted record puts node 3 back.
+static void failingBesideRefusedTests() {
+  for (const auto &failure : {std::make_pair(500, ""), std::make_pair(0, "")}) {
+    for (const auto &refusal : {std::make_pair(400, "INVALID_INPUT"), std::make_pair(425, "IOT_EVENT_TOO_EARLY")}) {
+      ForwardingRun run;
+      run.add(1, 3);
+      for (uint32_t sequence = 2; sequence <= 12; ++sequence) run.add(sequence, 2);
+      run.run(0, 24 * 3600, [&](const StoredRecord &r) {
+        return r.sequence == 1 ? failure : r.sequence == 2 ? refusal : std::make_pair(201, "");
+      });
+      CHECK(run.accepted.size() == 10 && run.rejected.empty());
+    }
+  }
+}
+
 // The website route is switched off for hours, then on.
 static void routeSwitchedOffTests() {
   using namespace website;
@@ -2164,6 +2181,7 @@ int main() {
   websiteSyncTests();
   serialLineTests();
   oneRefusedRecordTests();
+  failingBesideRefusedTests();
   routeSwitchedOffTests();
   websiteErrorTests();
   heapRefusalTests();

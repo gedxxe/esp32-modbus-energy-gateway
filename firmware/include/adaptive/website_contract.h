@@ -91,12 +91,12 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
 }
 
 // Order in which waiting records get their turn: nodes whose latest answer was
-// an acceptance first, then nodes with a failed attempt, then nodes with a
-// refused record. In the first two groups the round starts behind the last
-// record that was not accepted. Refusing nodes take turns by node, and each
-// goes on behind its own last refused record. So a node with one bad record
-// soon sends a good one. A plain value, so one scan of the outbox sorts by one
-// state.
+// an acceptance first; their round starts behind the last record that was not
+// accepted. The other nodes take turns by node, and each goes on behind its own
+// last record that was not accepted. So a node with one bad record soon sends a
+// good one. A node with failed attempts must not go before the refusing ones:
+// a record that always fails would keep their good records back for ever. A
+// plain value, so one scan of the outbox sorts by one state.
 //
 // 16 bits of `tried` give every waiting record its own place: the numbers of
 // all unsent records lie within the slots of the ring. That includes a moved
@@ -105,13 +105,12 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
 // outside this range only changes where the round of its node starts.
 struct Round {
   uint32_t start = 0;
-  uint16_t node = 0;                 // of the last refused record
-  uint16_t tried[kLastNode + 1]{};   // low 16 bits of the last refused record of each node
+  uint16_t node = 0;                 // of the last record that was not accepted
+  uint16_t tried[kLastNode + 1]{};   // low 16 bits of that record for each node
   std::bitset<kLastNode + 1> failed, refusing;
   uint64_t turn(const StoredRecord &r) const {
-    const uint64_t group = !nodeId(r.client) ? 0 : refusing[r.client] ? 2 : failed[r.client] ? 1 : 0;
-    if (group != 2) return group << 40 | uint32_t(r.sequence - start - 1);
-    return group << 40 | uint64_t(uint8_t(r.client - node - 1)) << 32 | uint16_t(r.sequence - tried[r.client] - 1);
+    if (!nodeId(r.client) || (!refusing[r.client] && !failed[r.client])) return uint32_t(r.sequence - start - 1);
+    return uint64_t(1) << 40 | uint64_t(uint8_t(r.client - node - 1)) << 32 | uint16_t(r.sequence - tried[r.client] - 1);
   }
 };
 static_assert(kOutboxSlots <= UINT16_MAX && kLastNode <= UINT8_MAX, "places in the round must stay unique");
@@ -187,7 +186,7 @@ class ForwardingHolds {
   void notAccepted(const StoredRecord &r, bool recordRefused) {
     round_.start = r.sequence;
     if (nodeId(r.client)) (recordRefused ? round_.refusing : round_.failed)[r.client] = true;
-    if (recordRefused && nodeId(r.client)) {
+    if (nodeId(r.client)) {
       round_.node = r.client;
       round_.tried[r.client] = uint16_t(r.sequence);
     }
