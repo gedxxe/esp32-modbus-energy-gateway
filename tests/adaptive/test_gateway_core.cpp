@@ -688,6 +688,48 @@ static void uncommittedIdentityTests() {
   }
 }
 
+// A slot is written, but its append number is not. The next record gets the same
+// number. If its slot cannot be written, the earlier slot must not be left with
+// the state row of the later record.
+struct FailingAppend final : OutboxFile {
+  MemoryFile rest;
+  bool failSlot = false, failLast = false;
+  FileStatus open(size_t &size) override { return rest.open(size); }
+  bool create(size_t n) override { return rest.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return rest.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return !(failSlot && b[0]) && rest.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return rest.writeState(i, b, n); }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return !failLast && rest.writeLast(v); }
+};
+static void reusedNumberTests() {
+  static Outbox box;
+  for (bool moveFirst : {true, false}) {
+    FailingAppend f;
+    CHECK(box.begin(f, 16) == nullptr);
+    CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+    SlotState s;
+    s.attachment = 0x77;
+    CHECK(box.updateState(1, s));
+    const auto other = stored(3, bytes(gasNumber(2)));
+    f.failLast = true;
+    CHECK((moveFirst ? box.relocate(1) : box.admit(other)) == Admit::IO_ERROR);
+    f.failLast = false;
+    f.failSlot = true;
+    CHECK((moveFirst ? box.admit(other) : box.relocate(1)) == Admit::IO_ERROR);
+    f.failSlot = false;
+    CHECK(box.begin(f, 16) == nullptr);  // power loss
+    for (uint32_t seq = 1; seq <= box.lastSequence(); ++seq) {
+      StoredRecord r;
+      CHECK(box.read(seq, r) && box.readState(seq, s) && s.attachment == (r.client == 2 ? 0x77u : 0u));
+    }
+    CHECK(box.unsent() >= 1 && box.admit(other) != Admit::IO_ERROR);
+  }
+}
+
 static void firstIdentityTests() {
   using website::quarantineReason;
   constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
@@ -2383,6 +2425,7 @@ int main() {
   damagedStateTests();
   firstIdentityTests();
   uncommittedIdentityTests();
+  reusedNumberTests();
   powerLossTests();
   sinkTests();
   provisioningTests();

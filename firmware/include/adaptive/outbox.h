@@ -320,13 +320,21 @@ class Outbox {
     if (last_ == UINT32_MAX || last_ - consumed_ >= slots_) return Admit::FULL;
     r.sequence = last_ + 1;
     const size_t index = (r.sequence - 1) % slots_;
+    uint8_t slot[kSlotBytes], check[kSlotBytes];
+    // A failed append can leave a slot with this number. It goes first, or a
+    // power loss could combine it with the state of this record.
+    StoredRecord left;
+    if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; return Admit::IO_ERROR; }
+    if (decodeSlot(slot, left) && left.sequence == r.sequence) {
+      memset(slot, 0, sizeof(slot));
+      if (!file_->write(index * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; return Admit::IO_ERROR; }
+    }
     // The state goes first, so the record never exists without it. A row that
     // an interrupted move left for this number is replaced.
     uint8_t row[kOutboxStateBytes];
     const bool plain = !state.attachment && !state.profileMismatch;
     if (!file_->readState(index, row, sizeof(row))) { ++ioErrors_; return Admit::IO_ERROR; }
     if ((!plain || get32(row) == r.sequence) && !writeRow(r.sequence, state)) return Admit::IO_ERROR;
-    uint8_t slot[kSlotBytes], check[kSlotBytes];
     encodeSlot(r, slot);
     // The old index entry stays valid until the new slot is verified; an
     // interrupted write leaves a corrupt slot that the next scan frees.
