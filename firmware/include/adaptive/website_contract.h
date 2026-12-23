@@ -92,11 +92,12 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
 
 // Order in which waiting records get their turn: nodes whose latest answer was
 // an acceptance first; their round starts behind the last record that was not
-// accepted. The other nodes take turns by node, and each goes on behind its own
-// last record that was not accepted. So a node with one bad record soon sends a
-// good one. A node with failed attempts must not go before the refusing ones:
-// a record that always fails would keep their good records back for ever. A
-// plain value, so one scan of the outbox sorts by one state.
+// accepted. Of the other nodes, the one whose last such attempt is the longest
+// ago comes first, and each goes on behind its own last record that was not
+// accepted. So a node with one bad record soon sends a good one, whatever the
+// other nodes do. A node with failed attempts must not go before the refusing
+// ones: a record that always fails would keep their good records back for ever.
+// A plain value, so one scan of the outbox sorts by one state.
 //
 // 16 bits of `tried` give every waiting record its own place: the numbers of
 // all unsent records lie within the slots of the ring. That includes a moved
@@ -105,12 +106,20 @@ bool rememberFingerprint(IdentityState &saved, uint32_t generation, uint32_t fin
 // outside this range only changes where the round of its node starts.
 struct Round {
   uint32_t start = 0;
-  uint16_t node = 0;                 // of the last record that was not accepted
-  uint16_t tried[kLastNode + 1]{};   // low 16 bits of that record for each node
+  uint16_t tried[kLastNode + 1]{};   // low 16 bits of the last record of each node that was not accepted
+  uint8_t place[kLastNode + 1]{};    // order of these attempts: the latest has the highest place
   std::bitset<kLastNode + 1> failed, refusing;
   uint64_t turn(const StoredRecord &r) const {
     if (!nodeId(r.client) || (!refusing[r.client] && !failed[r.client])) return uint32_t(r.sequence - start - 1);
-    return uint64_t(1) << 40 | uint64_t(uint8_t(r.client - node - 1)) << 32 | uint16_t(r.sequence - tried[r.client] - 1);
+    return uint64_t(1) << 40 | uint64_t(place[r.client]) << 32 | uint16_t(r.sequence - tried[r.client] - 1);
+  }
+  void attempted(const StoredRecord &r) {
+    start = r.sequence;
+    if (!nodeId(r.client)) return;
+    tried[r.client] = uint16_t(r.sequence);
+    const uint8_t left = place[r.client];
+    for (auto &p : place) p -= p > left;
+    place[r.client] = kLastNode;
   }
 };
 static_assert(kOutboxSlots <= UINT16_MAX && kLastNode <= UINT8_MAX, "places in the round must stay unique");
@@ -184,12 +193,8 @@ class ForwardingHolds {
   // An error of the path or the server says nothing about the node. It must not
   // put a healthy node into the pause of the refusing ones.
   void notAccepted(const StoredRecord &r, bool recordRefused) {
-    round_.start = r.sequence;
+    round_.attempted(r);
     if (nodeId(r.client)) (recordRefused ? round_.refusing : round_.failed)[r.client] = true;
-    if (nodeId(r.client)) {
-      round_.node = r.client;
-      round_.tried[r.client] = uint16_t(r.sequence);
-    }
   }
   // Five different records in a row were refused: the records of refusing nodes
   // wait together. Other nodes and live readings go on.

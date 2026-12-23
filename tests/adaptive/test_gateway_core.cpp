@@ -2215,6 +2215,23 @@ static void failingBesideRefusedTests() {
   }
 }
 
+// The website does not know node 2, which is tried again after each sync, and
+// refuses every record of nodes 3 and 4. Node 5 has one refused record and good
+// ones behind it. The attempts of node 2 must not give node 3 every turn.
+static void turnsBesideUnknownNodeTests() {
+  ForwardingRun run;
+  for (uint32_t sequence = 1; sequence <= 400; ++sequence) run.add(sequence, uint16_t(2 + sequence % 3));
+  for (uint64_t at = 0; at < 6 * 3600; at += 60) {
+    if (at == 3600)  // the pause has its full length
+      for (uint32_t sequence = 401; sequence <= 406; ++sequence) run.add(sequence, 5);
+    run.run(at, at + 60, [](const StoredRecord &r) {
+      return r.client == 2 ? std::make_pair(404, "") : r.client < 5 || r.sequence == 401 ? std::make_pair(422, "") : std::make_pair(201, "");
+    });
+    run.holds.synced();
+  }
+  CHECK(run.accepted.size() == 5 && run.rejected.empty());
+}
+
 // Four nodes have a backlog, and the first record of each never gets a proper
 // answer. It must not cost an attempt, and with it a timeout, after each good
 // record of its node.
@@ -2389,6 +2406,7 @@ int main() {
   serialLineTests();
   oneRefusedRecordTests();
   failingBesideRefusedTests();
+  turnsBesideUnknownNodeTests();
   deadRecordInBacklogTests();
   fullRingTests();
   routeSwitchedOffTests();
