@@ -2419,6 +2419,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       Serial.printf("[Outbox] %u unsent record(s) from %lu moved to the end in %lu ms: %s\n", unsigned(moved),
                     (unsigned long)stuck[0], (unsigned long)((esp_timer_get_time() - started) / 1000), admitName(result));
     reported = result;
+    if (moved) found.count = 0;  // rows with the old numbers; the next pass fills the window
     Lock lock;
     quarantineBusy = false;
     windowDirty = moved > 0;
