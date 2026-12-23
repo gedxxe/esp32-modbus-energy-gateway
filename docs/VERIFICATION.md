@@ -55,7 +55,9 @@ One Heltec V3.4 on a desk, image built from `75e559e` (v0.3.1), 26 minutes, valu
 | Stack never used | radio 5,980; storage 2,004; website 3,780; web server 8,036; main loop 5,036 bytes | Recorded |
 | 32, records leave | The Gateway reported `sync_error`; the serial output of this image does not give the reason | **Not proven** |
 
-This run says nothing about uploads, a Modbus meter, radio range or 24 hours of operation. The [memory map](MEMORY.md#measured-on-a-bench-board) compares the heap with the calculated values.
+The image of the last commit, `c2beb7f`, ran for four minutes on the same board, with the stored data of the first run and without a Client. It started once, opened the outbox without a storage error and logged in with 802.1X and the saved certificate. The heap was 79,720 to 80,004 bytes free with a largest block of 31,732, and 42,460 bytes at the lowest. Unused stack: radio 6,036; storage 1,996; website 3,780; web server 8,028; main loop 5,036 bytes. The website answered 503, because the Gateway route is not switched on there.
+
+These runs say nothing about uploads, a Modbus meter, radio range or 24 hours of operation. The [memory map](MEMORY.md#measured-on-a-bench-board) compares the heap with the calculated values.
 
 </details>
 

@@ -2,17 +2,17 @@
 
 This file records the source baseline and available verification evidence.
 
-## `LoraExperimentalv0.3.0` gateway baseline
+## Adaptive gateway baseline
 
 - The Heltec WiFi LoRa 32 V3.4 builds run either Energy Station wire v1 (`heltec_v3`) or Adaptive-LoRa wire v7 (`heltec_v3_adaptive` and `heltec_v3_adaptive_rotation`).
 - Adaptive builds keep the local AP and dashboard active while the station joins a 2.4 GHz WPA2-Personal network or a WPA2-Enterprise PEAP/MSCHAPv2 network. Set the Personal SSID under **Website → Factory Wi-Fi** or enter the Enterprise SSID at the `wifi-enterprise` prompt.
 - The Adaptive durable outbox forwards to the compatible HTTPS Gateway API endpoint in the downloaded Gateway credential. The Gateway uses its public CA bundle by default. For private HTTPS, install the long-lived root CA with `website-ca` and leave the short-lived leaf on the server. Follow the [uplink commissioning guide](docs/COMMISSIONING.md#adaptive-gateway-uplink).
 
-## Gateway stability rework, v0.3.1 (2026-12-23, not yet on a board)
+## Gateway stability rework, v0.3.1 (2026-12-23, branch `LoraExperimentalv0.3.1`)
 
 - Heap use, retry rules, outbox recovery, 802.1X failure counting and the network clock were reworked. The rules are in [the Adaptive Gateway notes](docs/engineering/LORA_GATEWAY_EXPERIMENTAL_V0_2_0.md#forwarding-rules-audit-fix-2026-12-16).
-- Evidence: host tests, and in CI the linked images with their stack, flash layout and memory checks. Nothing has run on a board. A merge to `main` publishes the Adaptive image in the browser flasher, so test a bench unit first with the [board checks](docs/BOARD_CHECKS.md).
-- Open: heap figures with all features active, the time a storage pass takes while records are moved, and the 802.1X and DHCP time server behavior on the site network.
+- Evidence: host tests, and in CI the linked images with their stack, flash layout and memory checks. The final image ran for four minutes on one bench board without a Client ([values](docs/VERIFICATION.md)). `main` publishes the Adaptive image in the browser flasher.
+- Open: records of a Client over LoRa to the website, the time a storage pass takes while records are moved, the DHCP time server on the site network, power cuts and 24 hours of operation. See the [board checks](docs/BOARD_CHECKS.md).
 
 ## Historical wire-v1 baseline (2026-11-10)
 
