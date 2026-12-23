@@ -60,7 +60,7 @@ Each decision that still applies, by topic. The date is the day it was decided o
 
 ## Access and dashboard
 
-- `A1` (2026-12-14) On the first start of an Adaptive image the access point is open. The operator then sets a password and an access code. Holding PRG for 3 seconds at power-up clears both.
+- `A1` (2026-12-14) On the first start of an Adaptive image the access point is open. The operator then sets a password and an access code, restarts, and sets new ones over the encrypted Wi-Fi, because the first ones crossed an open Wi-Fi. Network, Clients and credentials come after that. Holding PRG for 3 seconds at power-up clears both.
 - `A2` Every data request and command needs the access code when one is set. The browser keeps it in RAM only.
 - `A3` Flash encryption is not configured. A person with the board can read its keys.
 - `A4` The dashboard is one bundled React page. It shows no invented loss rate. Wire v1 has no fixed offline time. The Adaptive page shows a Client as connected for three schedule cycles after its last authenticated packet, at least 5 minutes.

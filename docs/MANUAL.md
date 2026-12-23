@@ -136,10 +136,12 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 1. Open the Serial Monitor at 115200 baud and press RESET. The output shows the name of the access point, `Midea-Gateway-` and four characters. The display shows it too.
 2. Connect a phone or laptop to this Wi-Fi. At the first start it is **open** and the dashboard needs no code.
 3. Open `http://192.168.4.1`.
-4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Choose **Save access**.
-5. The values apply after a restart. You can create the network first and restart once.
+4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Clear **Use the Wi-Fi password as the access code** and choose a different code. Otherwise everyone who knows the Wi-Fi password can also use the dashboard. Choose **Save access**.
+5. Restart the Gateway at once. The values apply only after a restart. Until then it stays open.
+6. Join the Wi-Fi with the new password and log in with the new code.
+7. Save a **new** password and a **new** code in the same way, restart, and join again. The first values crossed an open Wi-Fi, where anyone in range could read them. The second ones cross an encrypted Wi-Fi.
 
-Set the password before you store a network or a website credential. Anyone in range can use an open Gateway. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
+**Only then create the network, add Clients and store Wi-Fi or website credentials.** Anyone in range can use an open Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
 If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
 
@@ -472,7 +474,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | Symptom | Possible cause | What to do |
 | --- | --- | --- |
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
-| Access point is open | No password is stored | Set it under **Provisioning, Gateway access** and restart |
+| Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
 | Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |
