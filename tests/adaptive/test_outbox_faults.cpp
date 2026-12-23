@@ -172,6 +172,7 @@ struct Answer {
   bool connected = true;   // false: no TLS session
   uint32_t retryAfter = UINT32_MAX;
   uint32_t seconds = 1;
+  bool portal = false;     // 200 without a receipt
 };
 
 struct World;
@@ -201,6 +202,7 @@ struct Gateway {
   bool windowDirty = true;
   struct Completion { uint32_t sequence = 0; uint16_t node = 0; Retired kind = Retired::None; bool profileMismatch = false; } completion;
   uint32_t inFlight = 0;
+  uint8_t givenUp[kLastNode + 1]{}, givenUpAll = 0;  // in a row, since the start
   uint64_t nextWriteTry = 0, nextScan = 0;
   uint32_t examinedLast = 0;
   uint64_t liveAt[kLastNode + 1]{}, liveSent[kLastNode + 1]{};
@@ -562,6 +564,12 @@ bool Gateway::startDurable(uint64_t now) {
     windowDirty = true;
     return true;
   }
+  {
+    fort::iot::Event want;
+    world->require(app::toWebsiteEvent(content(id.node, id.number, world->nodes[id.node].kinds[id.number]), bindingOf(id.node), want) &&
+                   want.size == event.size && !memcmp(want.json, event.json, want.size), "node %u record %lu is sent with another content",
+                   unsigned(id.node), (unsigned long)id.number);
+  }
   // The website recognises a repeat by the device and the event ID.
   const std::string name = deviceName(id.node) + "/" + event.id;
   const auto sent = world->eventIds.find(id);
@@ -604,7 +612,7 @@ void Gateway::finishExchange(uint64_t now) {
     }
     return;
   }
-  const char *receipt = answer.status == 200 || answer.status == 201 ? "event" : "";
+  const char *receipt = !answer.portal && (answer.status == 200 || answer.status == 201) ? "event" : "";
   const Delivery action = delivery(answer.status, answer.code, receipt, "event");
   if (kind == Exchange::Live) {
     if (action == Delivery::Consume) durableRetry.reset();
@@ -614,11 +622,17 @@ void Gateway::finishExchange(uint64_t now) {
     return;
   }
   inFlight = 0;
+  if (action == Delivery::Consume) { givenUp[record.client] = 0; givenUpAll = 0; }
   const Verdict verdict = judge(holds, refusals, record, action, answer.status, answer.retryAfter, now);
   if (verdict.retire != Retired::None) {
     if (verdict.retire == Retired::Rejected) {
       const Id id = idOf(record);
       world->refusedForGood.insert(id);
+      const std::string code = answer.code;
+      world->require((answer.status == 400 && code == "INVALID_IOT_EVENT") || (answer.status == 409 && code == "EVENT_CONFLICT"),
+                     "node %u record %lu given up after %d %s", unsigned(id.node), (unsigned long)id.number, answer.status, answer.code);
+      world->require(now >= kHour, "node %u record %lu given up in the first hour", unsigned(id.node), (unsigned long)id.number);
+      world->require(++givenUp[id.node] <= 5 && ++givenUpAll <= 5, "node %u record %lu: more than five given up in a row", unsigned(id.node), (unsigned long)id.number);
       world->log("node %u record %lu given up after %d %s", unsigned(id.node), (unsigned long)id.number, answer.status, answer.code);
     }
     completion.sequence = record.sequence;
@@ -645,7 +659,7 @@ void Gateway::websiteStep(uint64_t now) {
     a.status = 200;
     if (world->modeOn && world->modeSync) a = world->mode;
     else if (world->random.permille(world->noise)) a = world->pathFault();
-    if (a.status == 201) a.status = 0;
+    if (a.status == 201 || a.portal) a.status = 0;
     start(Exchange::Sync, a, now);
     return;
   }
@@ -662,7 +676,8 @@ Answer make(int status, const char *code = "", uint32_t seconds = 1) {
 }
 Answer World::pathFault() {
   Answer a;
-  switch (random.next() % 7) {
+  switch (random.next() % 8) {
+    case 7: a = make(200); a.portal = true; break;
     case 0: a = make(500); break;
     case 1: a = make(502, "", 3); break;
     case 2: a = make(429, "RATE_LIMITED"); a.retryAfter = random.range(1, 120); break;
