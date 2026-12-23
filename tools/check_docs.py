@@ -5,6 +5,7 @@
 
 Prints every problem and ends with exit code 1 when there is one. Standard library only.
 """
+import os
 import re
 import subprocess
 import sys
@@ -20,6 +21,7 @@ REQUIRED = ("README.md", "CHANGELOG.md", "AGENTS.md", "docs/MANUAL.md", "docs/RE
             "agentic/guardrails.md", "agentic/current-state.md")
 ALLOWED = (*REQUIRED, "agentic/*.md", "firmware/lib/AdaptiveLoRa/PROVENANCE.md", "firmware/lib/StationContract/PROVENANCE.md")
 CODE = (".py", ".h", ".cpp", ".inc", ".ini", ".csv", ".jsx", ".js", ".mjs", ".yml", ".html")
+ELSEWHERE = {"tools/secure_provision.py"}  # in the Adaptive-LoRa repository
 errors = []
 
 
@@ -71,7 +73,8 @@ def check_target(source, target):
     if parsed.scheme or parsed.netloc:
         return False
     name = source.relative_to(ROOT).as_posix()
-    path = (source.parent / unquote(parsed.path)).resolve() if parsed.path else source
+    # Not resolve(): on Windows it would correct a wrong spelling.
+    path = Path(os.path.normpath(source.parent / unquote(parsed.path))) if parsed.path else source
     if not path.is_relative_to(ROOT):
         errors.append(f"{name}: link leaves the repository: {target}")
     elif not path.exists() or not exact_case(path):
@@ -118,6 +121,20 @@ def check_code(files):
                 need(anchor in anchors(path), f"{name}: names the missing anchor {file}#{anchor}")
 
 
+def check_names(markdown):
+    """Images and repository paths that the documents name."""
+    ini = read(ROOT / "firmware/platformio.ini")
+    for name in markdown:
+        if name.startswith(("firmware/lib/", "docs/engineering/")) or name == "CHANGELOG.md":
+            continue
+        text = read(ROOT / name)
+        for environment in sorted(set(re.findall(r"\bheltec_v3\w*", text))):
+            need(f"[env:{environment}]" in ini, f"{name}: unknown image {environment}")
+        paths = re.findall(r"`((?:agentic|dashboard|docs|firmware|flasher|tests|tools|\.github)/[\w./-]*)`", text)
+        for file in sorted({*paths, *re.findall(r"(?<![\w./-])tools/\w+\.\w+", text)} - ELSEWHERE):
+            need((ROOT / file).exists() and exact_case(ROOT / file), f"{name}: names the missing path {file}")
+
+
 def check_svgs(tracked):
     files = sorted((ROOT / "docs/assets").rglob("*.svg"))
     for path in files:
@@ -153,8 +170,6 @@ def check_versions():
     for name, version in pins.items():
         for named in re.findall(rf"(?<!/ ){re.escape(name)}[\s`*|@]*v?(\d+(?:\.\d+)+)", readme):
             need(named == version, f"README.md: {name} {named}, but firmware/platformio.ini pins {version}")
-    for environment in re.findall(r"\bheltec_v3\w*", readme):
-        need(f"[env:{environment}]" in ini, f"README.md: unknown image {environment}")
 
 
 def main():
@@ -164,6 +179,7 @@ def main():
     check_files(markdown)
     links = check_links(markdown)
     check_code(files)
+    check_names(markdown)
     svgs = check_svgs(tracked)
     check_versions()
     generated = subprocess.run([sys.executable, str(ROOT / "tools/generate_docs.py"), "--check"], capture_output=True, text=True)

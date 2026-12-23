@@ -71,12 +71,15 @@ A new instruction of the owner wins over this file and [agentic/decisions.md](ag
 ### Hardware
 
 - Fit an antenna or a 50 ohm load before you power a board that can transmit.
+- Opening a serial port restarts the board. Confirm which board is behind a port: the Client looks the same.
+- Never erase the flash, run `uploadfs` or write a combined factory image on an installed unit. This deletes records and keys.
+- Do not restart a unit whose enterprise login is `locked`. Each restart allows three more wrong logins, which can lock the account of an employee.
 - Host tests, CI builds and browser simulations are software evidence. They do not prove the behaviour of a board. Test an image on a bench unit before it replaces a unit in the field.
 - A deployment needs tests with the real SX1262 and antenna, matched POLL and TELEMETRY, a real Modbus meter, brownout and reboot, and several nodes in the target factory.
 
 ### Needs the owner's approval, each time
 
-- Flash, erase or restart a unit in the field.
+- Open the serial port of a unit in the field, or flash, erase or restart it.
 - A change of the wire format, the website contract, a vendored version or the partition table.
 - A change of frequency range, transmit power or airtime rule.
 - Deletion of stored records, or `website-discard` on a unit in use.
@@ -119,8 +122,8 @@ Run them in a **computer terminal** in the root of the repository. The times are
 | Command | Time | Expected result |
 | --- | --- | --- |
 | `python tools/test_native.py` | 10 s | `PASS`. Host tests of wire v1 and storage. |
-| `python3 tools/test_adaptive_gateway.py` | minutes | All tests pass for both schedulers. Needs WSL or Linux. |
-| `python3 tools/test_client_gateway_compatibility.py --client-repo <dir> --upstream-repo <dir>` | minutes | All tests pass for both schedulers. Needs WSL or Linux. |
+| `python3 tools/test_adaptive_gateway.py` | minutes | All tests pass for both schedulers. Needs WSL or Linux, and [Mbed TLS](agentic/operations.md#tests-that-need-wsl-or-linux). |
+| `python3 tools/test_client_gateway_compatibility.py --wizard --client-repo <dir> --upstream-repo <dir>` | minutes | As above. |
 | `npm ci && npm run build && npm test` in `dashboard/` | 1 minute | Tests pass. `assets.h` changes only with the source. |
 | `python -m platformio run --project-dir firmware -e <image>` | minutes, longer the first time | `SUCCESS`. Build the dashboard first. |
 | `python tools/check_vendor.py --self-test` | seconds | Every vendored file matches. |

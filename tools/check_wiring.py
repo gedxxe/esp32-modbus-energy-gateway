@@ -25,6 +25,7 @@ for signal, (legacy_name, adaptive_name, gpio) in nets.items():
     assert rows[signal]["esp32_s3_gpio"] == f"GPIO{gpio}", f"CSV {signal}"
 assert "tcxoVoltage = 1.8f" in legacy and "tcxoVoltage = 1.8f" in adaptive
 assert "dio2RfSwitch = true" in legacy
+assert "RF switch" in rows["DIO2"]["connection"] and "1.8 V" in rows["DIO3"]["note"], "CSV DIO2 and DIO3"
 assert "heltec_wifi_lora_32_V3" in (ROOT / "firmware/platformio.ini").read_text(encoding="utf-8")
 figures = {path.name: ET.parse(path).getroot() for path in (ROOT / "docs/assets").glob("*.svg")}
 for filename in ["wiring-heltec-v3.svg", "poll-sequence.svg", "channel-access.svg", "gateway-architecture.svg",

@@ -82,7 +82,7 @@ def gateway_architecture():
     done = source(runtime, r"completionQ = xQueueCreate\((\d+)")
     f = Figure("gateway-architecture", 1200, 512, "Tasks, queues and hardware of the Gateway",
                "Tasks of the Adaptive image and what each of them owns. Only alora-radio uses the radio, only alora-storage opens the record files, "
-               "and only gw-website talks to the website. The green parts are the paths between the cores. The commands of the dashboard use the queue of storage jobs.")
+               "and only gw-website talks to the website. The green parts are the paths between the cores. Pairing and changes of saved settings use the queue of storage jobs. The command that skips the airtime wait goes directly to alora-radio.")
     f.zone(210, 16, 220, 480, "Core 1")
     f.zone(690, 16, 300, 480, "Core 0")
     f.box(236, 56, 168, 270, ["alora-radio", "schedule,", "encryption,", "check of records"], "core1", bold=True)
@@ -131,6 +131,7 @@ def record_delivery():
     first, longest = source(contract, r"!previous \? (\d+)"), source(contract, r"previous >= 150 \? (\d+)")
     source(contract, r"(kSettled = 3600);")  # "first hour" in the text
     row = source(contract, r"kRetiredInRow = (\d+)")
+    hold, hold_max = source(contract, r"kFirstHold = (\d+)"), source(contract, r"kLongestHold = (\d+)")
     slot = source("firmware/include/adaptive/outbox.h", r"kSlotBytes = (\d+)")
     again = source("firmware/include/adaptive/station_sink.h", r"re-offers the same bytes after (\d+) s")
     f = Figure("record-delivery", 1200, 684, "Path of a record from the Client to the website",
@@ -151,7 +152,7 @@ def record_delivery():
     f.arrow([(u, 336), (w, 336)], "one event, HTTPS")
     for y, h, name, lines in ((356, 72, "Accepted", ["The website has stored the event, now or before."]),
                               (428, 88, "Refused", ["The website never takes this record. The Gateway still keeps it in the", f"first hour after a start, and after {row} refusals without an acceptance."]),
-                              (516, 88, "No answer", ["The event may have arrived. The website knows its ID", "and stores a repeated event only once."])):
+                              (516, 88, "Anything else", ["The Gateway keeps the record. If the event has arrived, the website knows its ID and", f"stores it only once. A record refused for another reason waits {hold} to {hold_max} s."])):
         f.rect(24, y, 1160, h, "none", RULE)
         f.text(36, y + 21, name, 16, bold=True)
         for n, line in enumerate(lines):
@@ -160,7 +161,7 @@ def record_delivery():
     f.arrow([(u, 412), (s, 412)], "mark as accepted")
     f.arrow([(w, 476), (u, 476)], "400 invalid event or|409 event conflict", at=((u + w) / 2, 451))
     f.arrow([(u, 502), (s, 502)], "mark as rejected")
-    f.arrow([(w, 546), (u, 546)], "timeout or server error")
+    f.arrow([(w, 546), (u, 546)], "no answer or server error")
     f.box(u - 130, 560, 260, 32, f"Keep, send again after {first} to {longest} s", size=16)
     f.box(s - 100, 620, 200, 48, ["Release finished slots,", "oldest first"], "code", size=16)
     f.save()
