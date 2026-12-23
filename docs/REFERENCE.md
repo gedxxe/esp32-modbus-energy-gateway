@@ -153,7 +153,7 @@ Power checkpoints and gas hourly records are durable records. The acknowledgemen
 
 A durable record therefore needs at least two turns of its Client. In large networks this halves the number of durable records per hour.
 
-- The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, and credential generation. The device fingerprint is stored with it.
+- The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, the low byte of the credential generation, and the device fingerprint. The same reading with another fingerprint is a separate record.
 - The same identity with the same bytes is a duplicate and is acknowledged again.
 - The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it, and an operator has to decide.
 - A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The Client sees `MISSING`, not `NOT_ADMITTED`, so it never stops after repeated refusals. The record stays on the Client.
@@ -223,12 +223,12 @@ The outbox keeps durable records until the website has accepted them. [Fig. 3](M
 
 Slots of version 1 have the CRC at byte 54 and no fingerprint. The Gateway still reads them.
 
-`/alora/outbox.state` stores the result of each record in rows of 16 bytes. `/alora/consumed` stores the release cursor. The cursor moves over a continuous row of records that were accepted, rejected by the website, discarded by an operator or confirmed as lost. A slot can be used again only behind the cursor.
+`/alora/outbox.state` stores the result of each record in rows of 16 bytes. `/alora/last` stores the last sequence, and `/alora/consumed` the release cursor. The cursor moves over a continuous row of records that were accepted, rejected by the website, discarded by an operator or confirmed as lost. A slot can be used again only behind the cursor.
 
 | Limit | Value | Reason |
 | --- | --- | --- |
 | Records of one Client that were not sent | 1,024 | One Client cannot fill the ring |
-| Limit for a Client while 1,536 records of all Clients were not sent | 32 | The other Clients keep their place |
+| Limit for a Client while 1,536 records of all Clients were not sent | 33 | The other Clients keep their place |
 | Slots kept free | 8 | Copies during a move |
 | Hourly warning in the event log | From 512 records not sent, or 1,792 slots in use | Early notice |
 
@@ -279,7 +279,7 @@ The Gateway looks at 8 records at a time and sends one record per request. It al
 The Gateway gives up a record only when the website refused exactly this record and accepts others:
 
 - In the first hour after a start no record is given up, because the counters are in RAM.
-- After 5 refusals of one Client in a row, or 5 different refused records in a row, further refused records are held.
+- After 5 records of one Client were given up in a row, or 5 different records of any Clients were refused in a row, further refused records are held until the website accepts one.
 - After 3 server errors, a record is held as soon as the website accepts another one.
 - Clients with refused records take turns after the other Clients. Good records of such a Client can wait for days behind many refused ones.
 
@@ -309,7 +309,7 @@ The Gateway checks the certificate against the host and its validity dates.
 
 ### Clock
 
-HTTPS needs a valid time. The Gateway asks the saved time server, then the server from DHCP, then `pool.ntp.org` and `time.google.com`. It refuses a time earlier than one day before the build date, a time more than ten years after it, and a time more than one day behind a time that the website confirmed. It then tries the next source. Before the first valid time, only the certificate check of the 802.1X login uses the build date.
+HTTPS needs a valid time. The Gateway asks the saved time server, then the server from DHCP, then `pool.ntp.org` and `time.google.com`. It uses three of them at a time. It refuses a time earlier than one day before the build date, a time more than ten years after it, and a time more than one day behind a time that the website confirmed. It then tries the next source. Before the first valid time, only the certificate check of the 802.1X login uses the build date.
 
 ### Factory Wi-Fi
 
@@ -368,7 +368,7 @@ The checkpoint record of schema 3 has 446 bytes: a 24-byte header, ten points of
 - The protocol has no answer for a day that does not exist. The request ends with a timeout, which can take several minutes with a high spreading factor.
 - Duplicates are acknowledged again and stored once. The replay window has 16 entries per session.
 
-The Gateway asks by itself when a node has sent no valid value for one hour and two minutes. It waits 45 seconds between two such requests and 5 minutes before it asks the same node again.
+The Gateway asks by itself when the last live value of a node is one hour and two minutes old, or 5 minutes old if it contained no valid energy. It waits 45 seconds between two such requests and 5 minutes before it asks the same node again.
 
 ### Channel access
 
@@ -378,7 +378,7 @@ The Gateway asks by itself when a node has sent no valid value for one hour and 
 
 ![Fig. 6. Access to the shared channel](assets/channel-access.svg)
 
-The SX1262 listens for LoRa activity (CAD) before each POLL. When the channel is busy, the same POLL waits for 300 ms plus a random time and keeps its sequence. The random range starts at 800 ms and doubles, up to 12 seconds. ACK packets skip this check, because the node is waiting for them.
+The SX1262 listens for LoRa activity (CAD) before each POLL. When the channel is busy, the same POLL waits for 300 ms plus a random time and keeps its sequence. The random range is 1.6 seconds after the first busy check and doubles, up to 12 seconds. ACK packets skip this check, because the node is waiting for them.
 
 CAD does not prevent all collisions. Two nodes that cannot hear each other can transmit at the same time. Equal report intervals do not create time slots. The protocol has no time slots, no frequency hopping and no repeater.
 
@@ -526,10 +526,10 @@ Website exchanges, 802.1X logins, pairing and provisioning files need a large pa
 
 | Limit in `website_heap.h` | Bytes | Reason |
 | --- | ---: | --- |
-| Free heap for an exchange | 50,176 | 37 KiB for the peak of an HTTPS session and 12 KiB for the other tasks |
+| Free heap for an exchange | 50,176 | 37 KiB for the peak of an HTTPS session, measured on a Heltec V3.4 with the Client firmware, and 12 KiB for the other tasks |
 | Largest block for a sync | 17,396 | One full TLS record of 16 KiB |
-| Largest block for an upload | 12,276 | Largest single request with a short answer |
-| Free heap in blocks of at least 2,600 | 26,624 | Many small pieces cannot hold a certificate check |
+| Largest block for an upload | 12,276 | The largest single request with a short answer is below 5 KB. The rest is a margin |
+| Free heap in blocks of at least 2,600 | 26,624 | Many small pieces cannot hold a certificate check. 24,576 bytes from tests on a computer and 2 KiB for the socket |
 
 - A refusal for low memory sends nothing and is not a network failure. The record stays in flash, and the next attempt follows after 10 seconds.
 - When only the largest block is too small for 10 minutes, the Gateway tries once a minute with the limit of an upload. `/api/status` counts these attempts in `syncRescues`.
