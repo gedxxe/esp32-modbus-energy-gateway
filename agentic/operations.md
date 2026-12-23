@@ -16,10 +16,14 @@ Name the image with `-e` every time. The default is `heltec_v3`, which is wire v
 
 Only with the owner's approval for a unit in use. Read the [guardrails](guardrails.md#boards) first.
 
-1. Read the USB port and confirm that it belongs to the Gateway. Client and Gateway are the same board.
-2. Update the application only: `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload --upload-port <port>`. Settings and stored records stay.
-3. In the **Serial Monitor**, check the firmware name and `Durable outbox online`.
-4. Do the [board checks](../docs/MANUAL.md#9-checks-on-a-board).
+1. List the ports with `python -m platformio device list`. Confirm with the person at the board which port is the Gateway. Client and Gateway are the same board.
+2. Keep the old image. Save the output of `status` and `heap`. Opening the port for this restarts the board.
+3. Upload with the command below. It writes the bootloader, the partition table and the application. Settings and stored records stay. **Never add `-t erase` or `-t uploadfs`: they delete the stored records.**
+
+   `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload --upload-port <port>`
+
+4. In the **Serial Monitor**, check the firmware name and `Durable outbox online`.
+5. Do the [board checks](../docs/MANUAL.md#9-checks-on-a-board).
 
 ## Serial
 
@@ -45,7 +49,7 @@ In the **Serial Monitor input**, `help` lists the commands of the image. `status
 - `quality-gate`: whitespace, layout, generated documents, document check, privacy audit, compatibility, native tests with sanitizers.
 - `source-and-firmware`: the current and the legacy node, vendored code, Adaptive tests with both schedulers, dashboard, the three images, SDK options, stacks, memory comparison, flash layout and the release package.
 
-The artifact `adaptive-memory-map` has the values for `docs/memory/measured.json`. To measure a local build, use `python tools/memory_docs.py measure <elf> <map>`. The stack check needs a build with `MIDEA_STACK_AUDIT=1`.
+The artifact `adaptive-memory-map` has the ELF and map file of the FRESHNESS build. `python tools/memory_docs.py measure <elf> <map>` writes their values into `docs/memory/measured.json`. Never commit the two files. The stack check needs a build with `MIDEA_STACK_AUDIT=1`.
 
 ## Release
 
@@ -54,7 +58,7 @@ The artifact `adaptive-memory-map` has the values for `docs/memory/measured.json
 3. Wait until CI passed on the exact commit, and do the first hour of the board checks on a bench unit.
 4. The coordinator merges the audited commit, tags the branch `LoraExperimentalvX.Y.Z` and deletes it.
 
-`python tools/package.py` makes a package with the source and separate flash images, and `--verify` checks it. The environment variable `GATEWAY_RELEASE_ENV` selects the image. The LittleFS image in it is for a first installation only.
+`python tools/package.py` makes a package with the source and separate flash images, and `--verify` checks it. It packs `heltec_v3` unless the environment variable `GATEWAY_RELEASE_ENV` names another image. The LittleFS image in it is for a first installation only: on a unit in use it deletes the stored records.
 
 ## Browser flasher
 

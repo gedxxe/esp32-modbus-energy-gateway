@@ -9,14 +9,14 @@ For work near a board, stored records or secrets. The binding rules and the list
 - Never erase the flash of an installed unit, upload a file system (`uploadfs`, `littlefs.bin`) or write a combined factory image. Each of these can destroy records, keys or sequence numbers.
 - Keep the old image and the output of `status` and `heap` before an update.
 - Never transmit without an antenna or load, or with a radio profile that the site has not approved.
-- Do fault tests, power cuts and tests with a refusing server on a bench unit only. Test a RADIUS failure with a test account, because wrong logins can lock the account of an employee.
+- Do fault tests, power cuts and tests with a refusing server on a bench unit only. Test a RADIUS failure with a test account, because wrong logins can lock the account of an employee. After three wrong passwords the Gateway stops, but every restart allows three more. Do not restart a unit in the state `locked`.
 
 ## Stored records
 
 - A record in the outbox can be the only copy that still reaches the website. Do not discard it to make a queue shorter.
 - `website-discard` is final. Export the original bytes first and ask the owner.
 - Leave an outbox that does not open as it is. Save the event log. Never format to make the error disappear.
-- Before a rollback, check that the older image can read the stored records. After an older image or another radio stack has transmitted, the airtime ledger is wrong and must be invalidated before Adaptive transmits again.
+- Before a rollback, check that the older image can read the stored records. `heltec_v3` does not write its transmissions into the airtime ledger. After it has transmitted, keep the radio silent for one hour before an Adaptive image starts.
 - Never lower a session number, sequence number or cursor, and never copy one from one board to another.
 
 ## Secrets
