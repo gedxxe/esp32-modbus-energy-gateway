@@ -140,7 +140,7 @@ class Backoff {
 class ForwardingHolds {
  public:
   static constexpr size_t kRecordHolds = 4 * kWindow;
-  static constexpr uint8_t kStrikes = 3;  // server errors for one record before others go first
+  static constexpr uint8_t kStrikes = 3;  // failed attempts for one record before others go first
   static constexpr uint32_t kFirstHold = 60, kLongestHold = 900;
   void holdNode(uint16_t node) { if (nodeId(node)) nodes_[node] = true; }
   void retryNode(uint16_t node) { if (nodeId(node)) nodes_[node] = false; }
@@ -339,7 +339,8 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
     if (!streak.refused(record.sequence)) holds.pauseRefusing(now, minimum);
     return {};
   }
-  if (status >= 500) holds.strike(record.sequence, record.client);
+  // One record can cause any of these: a server error, no answer, no receipt.
+  if (status < 400 || status >= 500) holds.strike(record.sequence, record.client);
   return {Retired::None, true, minimum};
 }
 

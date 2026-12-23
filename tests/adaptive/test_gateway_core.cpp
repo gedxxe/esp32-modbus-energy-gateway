@@ -2215,6 +2215,18 @@ static void failingBesideRefusedTests() {
   }
 }
 
+// Four nodes have a backlog, and the first record of each never gets a proper
+// answer. It must not cost an attempt, and with it a timeout, after each good
+// record of its node.
+static void deadRecordInBacklogTests() {
+  for (const int status : {500, 0, -1, 200}) {
+    ForwardingRun run;
+    for (uint32_t sequence = 1; sequence <= 400; ++sequence) run.add(sequence, uint16_t(2 + sequence % 4));
+    run.run(0, 7200, [&](const StoredRecord &r) { return r.sequence <= 4 ? std::make_pair(status, "") : std::make_pair(201, ""); });
+    CHECK(run.accepted.size() == 396 && run.requests <= 396 + 100);
+  }
+}
+
 // After an outage the ring is full, because the nodes also send their backlog.
 // The website takes every record except the oldest ones, which node 2 sent. No
 // other node can store a record that would be accepted next, so the records of
@@ -2377,6 +2389,7 @@ int main() {
   serialLineTests();
   oneRefusedRecordTests();
   failingBesideRefusedTests();
+  deadRecordInBacklogTests();
   fullRingTests();
   routeSwitchedOffTests();
   websiteErrorTests();
