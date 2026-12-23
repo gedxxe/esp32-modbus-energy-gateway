@@ -37,7 +37,7 @@ Where a number comes from: **source** is a limit in the code, **calculated** com
 
 | # | Check | How | Pass |
 |---|---|---|---|
-| 36 | One node without a card | Leave one node unbound and fill the outbox to three quarters | `[Outbox] ... moved to the end in X ms`. The other nodes continue |
+| 36 | One node without a card | Leave one node unbound and fill the outbox to seven eighths | `[Outbox] ... moved to the end in X ms`. The other nodes continue |
 | 37 | Duration of a move | X from check 36 | Below 1,000 ms. Above that, look for late LoRa acknowledgements |
 | 38 | Several refusing nodes | Bench server refuses all records of three nodes | A fourth node arrives within 10 minutes per record |
 | 39 | Wrong server rule | Bench server answers 400 for one node, 20 records | At most 5 are given up. After the correction the rest arrives |

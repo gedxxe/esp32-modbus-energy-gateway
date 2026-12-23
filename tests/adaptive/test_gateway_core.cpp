@@ -398,8 +398,8 @@ static void failedCommitTests() {
   CHECK(!file.ring && !file.ring.write(0, slot, 1) && !file.ring.read(0, slot, 1));
 }
 
-// Storage pass of the firmware, reduced to one node that cannot deliver.
-static uint32_t storagePass(Outbox &box, uint16_t stuckNode) {
+// Storage pass of the firmware, reduced to nodes that cannot deliver.
+static uint32_t storagePass(Outbox &box, uint16_t stuckNode, uint16_t lastStuckNode = 0) {
   uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
   bool leading = true;
   for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence() && (leading || seq == release + 1); ++seq) {
@@ -409,7 +409,7 @@ static uint32_t storagePass(Outbox &box, uint16_t stuckNode) {
     StoredRecord r;
     if (state.retired != Retired::None || !leading) continue;
     CHECK(box.read(seq, r));
-    leading = r.client == stuckNode && count < website::kWindow;
+    leading = (r.client == stuckNode || (r.client > stuckNode && r.client <= lastStuckNode)) && count < website::kWindow;
     if (leading) stuck[count++] = seq;
   }
   CHECK(box.consume(release));
@@ -507,6 +507,29 @@ static void stuckNodeTests() {
     p.left = UINT32_MAX;
     CHECK(box.begin(p, 16) == nullptr && box.admit(stored(4, bytes(gasNumber(9)))) == Admit::STORED);
     CHECK(box.readState(2, s) && !s.attachment);
+  }
+}
+
+// Records that cannot leave are moved again and again. Two nodes that fill
+// their share must not turn each record of a healthy node into many writes.
+static void moveCostTests() {
+  static Outbox box;
+  for (uint16_t blocked = 1; blocked <= 2; ++blocked) {
+    MemoryFile f;
+    CHECK(box.begin(f, 256) == nullptr);
+    uint32_t delivered = 0, refused = 0, moves = 0;
+    for (uint32_t n = 0; n < 3000; ++n) {
+      const auto content = bytes(gasNumber(n));
+      for (uint16_t node = 2; node < 2 + blocked; ++node) box.admit(stored(node, content));
+      if (box.admit(stored(9, content)) == Admit::STORED) {
+        SlotState s; s.retired = Retired::Accepted;
+        CHECK(box.updateState(box.lastSequence(), s));
+        delivered += n >= 1000;
+      } else ++refused;
+      while (const uint32_t count = storagePass(box, 2, uint16_t(1 + blocked))) moves += n >= 1000 ? count : 0;
+    }
+    CHECK(!refused && delivered == 2000 && box.unsent() >= 128u * blocked - 64);
+    CHECK(moves <= (blocked == 1 ? 2 : 7) * delivered);
   }
 }
 
@@ -2162,7 +2185,7 @@ static void fullRingTests() {
     MemoryFile f;
     CHECK(box.begin(f, 256) == nullptr);
     uint32_t number = 0;
-    while (number < 224) {
+    while (number < 192) {
       const uint16_t node = number < c.bad ? uint16_t(2) : uint16_t(3 + number % 8);
       CHECK(box.admit(stored(node, bytes(gasNumber(number++)))) == Admit::STORED);
     }
@@ -2207,9 +2230,9 @@ static void fullRingTests() {
         release = Outbox::contiguousRelease(release, seq, state.retired);
       }
       intact &= box.consume(release);
-      if (now % 10 == 9) kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
+      kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
     }
-    CHECK(intact && kept >= 650 && box.unsent() <= c.bad + 2);
+    CHECK(intact && kept >= 5000 && box.unsent() <= c.bad + 2);
   }
 }
 
@@ -2281,6 +2304,7 @@ int main() {
   stuckNodeTests();
   outboxStartTests();
   failedCommitTests();
+  moveCostTests();
   interruptedMoveTests();
   damagedStateTests();
   firstIdentityTests();

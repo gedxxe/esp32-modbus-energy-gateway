@@ -253,7 +253,7 @@ class Outbox {
       ++unsentAll;
       unsentNode += uint16_t(entries_[i].key >> 48) == r.client;
     }
-    if (unsentNode >= slots_ / 2 || (unsentAll >= slots_ - slots_ / 8 && unsentNode >= slots_ / 64 + 1))
+    if (unsentNode >= slots_ / 2 || (unsentAll >= slots_ - slots_ / 8 * 2 && unsentNode >= slots_ / 64 + 1))
       return Admit::NOT_ADMITTED;
     // The last free slots serve relocate(): a full ring could not move the
     // record that keeps it full.
@@ -291,10 +291,13 @@ class Outbox {
     return updateState(sequence, state) ? Admit::STORED : Admit::IO_ERROR;
   }
   // Worth moving only if the ring is running out and finished records wait
-  // behind a record that cannot leave.
+  // behind a record that cannot leave. One round moves every such record. It
+  // starts late, and admit() stops blocked nodes at three quarters of the ring,
+  // so each round releases many finished records: about six moves for each
+  // delivered record in the worst case. A round for every 64 would need 28.
   bool crowdedByFinished() const {
     const size_t range = last_ - consumed_;
-    return range >= slots_ - slots_ / 4 && range - unsent() >= slots_ / 32;
+    return range >= slots_ - slots_ / 8 && range - unsent() >= slots_ / 32;
   }
 
  private:
