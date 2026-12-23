@@ -156,6 +156,7 @@ class Outbox {
   // A file of a different size is left untouched and the outbox stays offline.
   const char *begin(OutboxFile &file, size_t slots = kOutboxSlots) {
     file_ = nullptr; online_ = rowFailed_ = false; stored_ = corrupt_ = 0; last_ = 0; consumed_ = 0;
+    unfinished_ = Unfinished::No;
     slots_ = slots > kOutboxSlots ? kOutboxSlots : slots;
     if (!slots_) return "outbox_capacity";
     memset(entries_, 0, sizeof(entries_));
@@ -237,10 +238,13 @@ class Outbox {
     fort::lora_app::Record app;
     if (!r.client || !r.length || r.length > kRecordBytes ||
         !fort::lora_app::decode(r.bytes, r.length, app) || !durableKind(app.kind)) return Admit::INVALID;
+    const uint32_t before = last_;
+    if (!finishAppend()) return Admit::IO_ERROR;
     const uint64_t key = recordKey(r.client, r.generation, app);
     const uint32_t crc = crc32(r.bytes, r.length);
     const Lookup found = lookup(key, crc, r.identityTag);
-    if (found == Lookup::SAME) return Admit::ALREADY;
+    if (found == Lookup::SAME)  // perhaps this record, finished just now
+      return last_ != before && entries_[(last_ - 1) % slots_].key == key ? Admit::STORED : Admit::ALREADY;
     if (found == Lookup::CONFLICT) return Admit::CONFLICT;
     if (last_ == UINT32_MAX) return Admit::FULL;
     // Only records that still have to be sent count: finished ones behind a
@@ -271,6 +275,7 @@ class Outbox {
   Admit relocate(uint32_t sequence, uint32_t *moved = nullptr) {
     if (!online_) return Admit::OFFLINE;
     if (sequence <= consumed_ || sequence > last_) return Admit::INVALID;
+    if (!finishAppend()) return Admit::IO_ERROR;
     SlotState state;
     StoredRecord r;
     fort::lora_app::Record app;
@@ -321,14 +326,6 @@ class Outbox {
     r.sequence = last_ + 1;
     const size_t index = (r.sequence - 1) % slots_;
     uint8_t slot[kSlotBytes], check[kSlotBytes];
-    // A failed append can leave a slot with this number. It goes first, or a
-    // power loss could combine it with the state of this record.
-    StoredRecord left;
-    if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; return Admit::IO_ERROR; }
-    if (decodeSlot(slot, left) && left.sequence == r.sequence) {
-      memset(slot, 0, sizeof(slot));
-      if (!file_->write(index * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; return Admit::IO_ERROR; }
-    }
     // The state goes first, so the record never exists without it. A row that
     // an interrupted move left for this number is replaced.
     uint8_t row[kOutboxStateBytes];
@@ -336,6 +333,7 @@ class Outbox {
     if (!file_->readState(index, row, sizeof(row))) { ++ioErrors_; return Admit::IO_ERROR; }
     if ((!plain || get32(row) == r.sequence) && !writeRow(r.sequence, state)) return Admit::IO_ERROR;
     encodeSlot(r, slot);
+    unfinished_ = Unfinished::Slot;
     // The old index entry stays valid until the new slot is verified; an
     // interrupted write leaves a corrupt slot that the next scan frees.
     if (!file_->write(index * kSlotBytes, slot, sizeof(slot)) ||
@@ -343,10 +341,16 @@ class Outbox {
       ++ioErrors_;
       return Admit::IO_ERROR;
     }
+    unfinished_ = Unfinished::Number;
+    return number(r, app) ? Admit::STORED : Admit::IO_ERROR;
+  }
+  // Last step of an append: the record in the verified slot counts from here on.
+  bool number(const StoredRecord &r, const fort::lora_app::Record &app) {
+    const size_t index = (r.sequence - 1) % slots_;
     uint32_t last = 0;
     if (!file_->writeLast(r.sequence) || file_->readLast(last) != FileStatus::Present || last != r.sequence) {
       ++ioErrors_;
-      return Admit::IO_ERROR;
+      return false;
     }
     setFlag(failedThisBoot_, index, false);
     setFlag(retired_, index, false);
@@ -354,7 +358,32 @@ class Outbox {
     last_ = r.sequence;
     remember(index, r, app);
     if (unlock_) unlock_(guard_);
-    return Admit::STORED;
+    unfinished_ = Unfinished::No;
+    return true;
+  }
+  // An append that failed after its slot was started can have left a complete
+  // slot, and perhaps the new append number, in the flash. It is finished before
+  // its number is used again. Otherwise a power loss could combine this slot
+  // with the state row of the next record, or leave the number without a record.
+  bool finishAppend() {
+    if (unfinished_ == Unfinished::No) return true;
+    const size_t at = last_ % slots_ * kSlotBytes;
+    uint8_t slot[kSlotBytes], check[kSlotBytes];
+    StoredRecord r;
+    fort::lora_app::Record app;
+    if (!file_->read(at, slot, sizeof(slot))) { ++ioErrors_; return false; }
+    if (!decodeSlot(slot, r) || r.sequence != last_ + 1 || !fort::lora_app::decode(r.bytes, r.length, app)) {
+      unfinished_ = Unfinished::No;  // no complete slot: the number is still free
+      return true;
+    }
+    if (unfinished_ == Unfinished::Slot) {  // perhaps only the open file shows it
+      if (!file_->write(at, slot, sizeof(slot)) || !file_->read(at, check, sizeof(check)) || memcmp(slot, check, sizeof(slot))) {
+        ++ioErrors_;
+        return false;
+      }
+      unfinished_ = Unfinished::Number;
+    }
+    return number(r, app);
   }
 
  public:
@@ -424,6 +453,7 @@ class Outbox {
   bool attachUntagged(uint16_t client, uint32_t generation, uint32_t tag, uint32_t &attached) {
     attached = 0;
     if (!online_ || !tag) return online_;
+    if (!finishAppend()) return false;
     for (size_t i = 0; i < slots_; ++i) {
       if (!unsentAt(i) || entries_[i].tag || uint16_t(entries_[i].key >> 48) != client) continue;
       const uint32_t sequence = sequenceAt(i);
@@ -581,6 +611,7 @@ class Outbox {
   void *guard_ = nullptr;
   bool online_ = false;
   bool rowFailed_ = false;  // the last state row is perhaps not in the flash
+  enum class Unfinished : uint8_t { No, Slot, Number } unfinished_ = Unfinished::No;  // step at which the last append failed
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
   uint32_t badState_ = 0;

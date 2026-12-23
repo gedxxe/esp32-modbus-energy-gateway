@@ -693,7 +693,7 @@ static void uncommittedIdentityTests() {
 // the state row of the later record.
 struct FailingAppend final : OutboxFile {
   MemoryFile rest;
-  bool failSlot = false, failLast = false;
+  bool failSlot = false, failLast = false, hideLast = false;  // hideLast: written, but reported as failed
   FileStatus open(size_t &size) override { return rest.open(size); }
   bool create(size_t n) override { return rest.create(n); }
   bool read(size_t o, uint8_t *b, size_t n) override { return rest.read(o, b, n); }
@@ -703,11 +703,13 @@ struct FailingAppend final : OutboxFile {
   FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
   bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
   FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
-  bool writeLast(uint32_t v) override { return !failLast && rest.writeLast(v); }
+  bool writeLast(uint32_t v) override { return !failLast && rest.writeLast(v) && !hideLast; }
 };
 static void reusedNumberTests() {
   static Outbox box;
-  for (bool moveFirst : {true, false}) {
+  for (unsigned run = 0; run < 4; ++run) {
+    const bool moveFirst = run & 1;
+    bool FailingAppend::*const fault = run & 2 ? &FailingAppend::hideLast : &FailingAppend::failLast;
     FailingAppend f;
     CHECK(box.begin(f, 16) == nullptr);
     CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
@@ -715,9 +717,9 @@ static void reusedNumberTests() {
     s.attachment = 0x77;
     CHECK(box.updateState(1, s));
     const auto other = stored(3, bytes(gasNumber(2)));
-    f.failLast = true;
+    f.*fault = true;
     CHECK((moveFirst ? box.relocate(1) : box.admit(other)) == Admit::IO_ERROR);
-    f.failLast = false;
+    f.*fault = false;
     f.failSlot = true;
     CHECK((moveFirst ? box.admit(other) : box.relocate(1)) == Admit::IO_ERROR);
     f.failSlot = false;
@@ -728,6 +730,17 @@ static void reusedNumberTests() {
     }
     CHECK(box.unsent() >= 1 && box.admit(other) != Admit::IO_ERROR);
   }
+  // Without a power loss the record of the failed append is stored once, and it
+  // gets the first identity like the records before it.
+  FailingAppend f;
+  CHECK(box.begin(f, 16) == nullptr);
+  f.failLast = true;
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::IO_ERROR && !box.unsent());
+  uint32_t attached = 0;
+  CHECK(!box.attachUntagged(2, 0xA1B2C3D4, 0x55, attached));
+  f.failLast = false;
+  CHECK(box.attachUntagged(2, 0xA1B2C3D4, 0x55, attached) && attached == 1);
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::ALREADY && box.unsent() == 1);
 }
 
 static void firstIdentityTests() {
