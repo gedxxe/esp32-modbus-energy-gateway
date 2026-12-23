@@ -1,5 +1,9 @@
 # ESP32 Modbus Energy — LoRa Gateway
 
+<a id="fig-system-overview"></a>
+
+![Fig. 1. From the meter to the website](docs/assets/system-overview.svg)
+
 Firmware for a **Heltec WiFi LoRa 32 V3.4** (ESP32-S3, onboard SX1262, 902–928 MHz) gateway that receives power-meter and gas flow-meter data from the separate [Energy Station Client firmware](https://github.com/gedxxe/esp32-modbus-energy), which runs on the same Heltec board.
 
 The Gateway serves its dashboard on a **local Wi-Fi access point**. Adaptive builds can join a 2.4 GHz Wi-Fi network as a station and forward authorized Client records to the HTTPS Gateway API endpoint in the downloaded Gateway credential. The durable outbox and CSV download remain available offline.
