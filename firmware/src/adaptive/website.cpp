@@ -2407,10 +2407,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     Admit result = Admit::STORED;
     const int64_t started = esp_timer_get_time();
     for (; moved < stuckCount; ++moved) {
-      result = outbox.relocate(stuck[moved]);
+      uint32_t copy = 0;
+      result = outbox.relocate(stuck[moved], &copy);
       if (result != Admit::STORED) break;
       Lock lock;
-      holds.moved(stuck[moved], outbox.lastSequence());
+      holds.moved(stuck[moved], copy);
     }
     // A ring that is completely full cannot move anything; say so once.
     static Admit reported = Admit::STORED;

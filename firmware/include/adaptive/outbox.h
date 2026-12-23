@@ -267,7 +267,8 @@ class Outbox {
   // next one, and the original is retired last: after a power loss at any
   // point the record is still there, at worst twice, and the website accepts
   // a repeated event. A copy left by such an interruption is used again.
-  Admit relocate(uint32_t sequence) {
+  // `moved` receives the append number of the copy.
+  Admit relocate(uint32_t sequence, uint32_t *moved = nullptr) {
     if (!online_) return Admit::OFFLINE;
     if (sequence <= consumed_ || sequence > last_) return Admit::INVALID;
     SlotState state;
@@ -276,13 +277,16 @@ class Outbox {
     if (!readState(sequence, state)) return Admit::IO_ERROR;
     if (state.retired != Retired::None || inspect(sequence, r) != SlotRead::Valid ||
         !fort::lora_app::decode(r.bytes, r.length, app)) return Admit::INVALID;
-    if (!copied(sequence, state)) {
+    uint32_t copy = copied(sequence, state);
+    if (!copy) {
       SlotState fresh;
       fresh.attachment = state.attachment;
       fresh.profileMismatch = state.profileMismatch;
       const Admit result = append(r, app, fresh);
       if (result != Admit::STORED) return result;
+      copy = last_;
     }
+    if (moved) *moved = copy;
     state.retired = Retired::Discarded;
     return updateState(sequence, state) ? Admit::STORED : Admit::IO_ERROR;
   }
@@ -294,7 +298,8 @@ class Outbox {
   }
 
  private:
-  bool copied(uint32_t sequence, const SlotState &state) {
+  // The append number of an earlier copy, or 0.
+  uint32_t copied(uint32_t sequence, const SlotState &state) {
     const Entry &from = entries_[(sequence - 1) % slots_];
     for (size_t i = 0; i < slots_; ++i) {
       const Entry &e = entries_[i];
@@ -304,9 +309,9 @@ class Outbox {
       if (other > sequence && unsentAt(i) && flag(verified_, i) && e.key == from.key && e.crc == from.crc &&
           e.tag == from.tag && inspect(other, r) == SlotRead::Valid && readState(other, s) &&
           s.retired == Retired::None && s.attachment == state.attachment &&
-          s.profileMismatch == state.profileMismatch) return true;
+          s.profileMismatch == state.profileMismatch) return other;
     }
-    return false;
+    return 0;
   }
   Admit append(StoredRecord r, const fort::lora_app::Record &app, const SlotState &state) {
     if (last_ == UINT32_MAX || last_ - consumed_ >= slots_) return Admit::FULL;

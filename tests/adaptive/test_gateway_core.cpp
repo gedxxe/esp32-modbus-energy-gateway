@@ -470,6 +470,25 @@ static void stuckNodeTests() {
   }
 }
 
+// A move that failed after the copy was written is finished by the next pass.
+// The hold belongs to that copy, not to a record stored in the meantime.
+static void interruptedMoveTests() {
+  static Outbox box;
+  MemoryFile f;
+  CHECK(box.begin(f, 16) == nullptr);
+  CHECK(box.admit(stored(2, bytes(gasNumber(1)))) == Admit::STORED);
+  website::ForwardingHolds holds;
+  holds.deferRecord(1, 2, 0);
+  f.failMetadata = true;
+  uint32_t copy = 0;
+  CHECK(box.relocate(1, &copy) == Admit::IO_ERROR);
+  f.failMetadata = false;
+  CHECK(box.admit(stored(3, bytes(gasNumber(1)))) == Admit::STORED);
+  CHECK(box.relocate(1, &copy) == Admit::STORED && copy == 2 && box.lastSequence() == 3);
+  holds.moved(1, copy);
+  CHECK(holds.until(2) && !holds.until(3));
+}
+
 static void damagedStateTests() {
   static Outbox box;
   PowerFile p;
@@ -2128,7 +2147,8 @@ static void fullRingTests() {
         if (holds.ready(r, now)) window.offer(r);
       }
       if (box.crowdedByFinished())
-        for (uint8_t i = 0; i < stuckCount && box.relocate(stuck[i]) == Admit::STORED; ++i) holds.moved(stuck[i], box.lastSequence());
+        for (uint32_t i = 0, copy = 0; i < stuckCount && box.relocate(stuck[i], &copy) == Admit::STORED; ++i)
+          holds.moved(stuck[i], copy);
       if (window.count && retry.ready(now)) {
         const StoredRecord r = window.rows[0];
         const int answer = r.client == 2 ? c.status : 201;
@@ -2220,6 +2240,7 @@ int main() {
   outboxIndexTests();
   stuckNodeTests();
   outboxStartTests();
+  interruptedMoveTests();
   damagedStateTests();
   firstIdentityTests();
   powerLossTests();
