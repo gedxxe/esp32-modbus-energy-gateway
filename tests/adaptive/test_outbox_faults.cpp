@@ -274,6 +274,7 @@ struct World {
   std::map<Id, uint64_t> acknowledged;
   std::set<Id> refusedForGood, mismatched;
   std::map<Id, uint64_t> admittedAt;            // in good seconds of the node
+  std::map<Id, size_t> storedBefore;            // records the website had by then
   uint64_t admissions = 0, moves = 0, restarts = 0, repeats = 0, lostAnswers = 0, bindingWrites = 0, requests = 0;
   uint64_t longestDelivery = 0, longestAdmission = 0, fullAnswers = 0;
   size_t mostUsed = 0;
@@ -404,7 +405,10 @@ void Gateway::storageJob() {
   if (result == Admit::STORED) {
     ++world->admissions;
     const Id id = idOf(w.record);
-    if (!world->admittedAt.count(id)) world->admittedAt[id] = world->nodes[id.node].good;
+    if (!world->admittedAt.count(id)) {
+      world->admittedAt[id] = world->nodes[id.node].good;
+      world->storedBefore[id] = world->stored.size();
+    }
   }
   if (result == Admit::FULL) ++world->fullAnswers;
   sink.completed(w.key, result);
@@ -679,10 +683,13 @@ Answer World::respond(uint16_t node, const Id *id, uint32_t crc) {
     stored[*id] = crc;
     if (admittedAt.count(*id) && !everBad.count(*id) && !nodes[node].lateCard) {
       const uint64_t waited = nodes[node].good - admittedAt[*id];
-      if (waited > longestDelivery) {
-        longestDelivery = waited;
-        if (waited > 7200) log("node %u record %lu waited %lu s after it was stored", unsigned(node), (unsigned long)id->number, (unsigned long)waited);
-      }
+      longestDelivery = std::max(longestDelivery, waited);
+      // Every other record may go first, and up to a fifth of the requests fail.
+      size_t others = 0;
+      for (const auto &other : nodes) others += other.second.created;
+      others -= std::min(others, storedBefore[*id]);
+      require(waited <= 2 * kHour + 15 * others, "node %u record %lu waited %lu s after it was stored, %lu others", unsigned(node),
+              (unsigned long)id->number, (unsigned long)waited, (unsigned long)others);
     }
   }
   lostAnswers += !heard;
@@ -784,10 +791,7 @@ void World::clients() {
     if (g.sink.handle(p) != SinkResult::DUPLICATE) continue;
     acknowledged[{node, n.next}] = now;
     if (random.permille(100)) continue;  // the ACK is lost on the radio; the node offers it again
-    if (!n.lateCard && n.good - n.offeredFrom > longestAdmission) {
-      longestAdmission = n.good - n.offeredFrom;
-      if (longestAdmission > 7200) log("node %u record %lu waited %lu s for the first copy", unsigned(node), (unsigned long)n.next, (unsigned long)longestAdmission);
-    }
+    if (!n.lateCard) longestAdmission = std::max(longestAdmission, n.good - n.offeredFrom);
     ++n.next;
     n.offered = false;
   }
@@ -880,9 +884,7 @@ void World::limits() {
   require(flash.writes <= 4 * admissions + 4 * moves + 8 * restarts + 2 * flash.failed + bindingWrites + 100,
           "%lu flash writes", (unsigned long)flash.writes);
   require(moves <= 8 * admissions + slots, "%lu moves", (unsigned long)moves);
-  // Time in which nothing outside the Gateway was in the way. After an outage
-  // the nodes also send their backlog, and up to a fifth of the requests fail.
-  require(longestDelivery <= 4 * kHour, "a stored record waited %lu s", (unsigned long)longestDelivery);
+  // Time in which nothing outside the Gateway was in the way.
   require(longestAdmission <= kHour, "an offered record waited %lu s", (unsigned long)longestAdmission);
 }
 
