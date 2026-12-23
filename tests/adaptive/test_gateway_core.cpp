@@ -645,6 +645,49 @@ static void damagedStateTests() {
   CHECK(third.failedReads == 3 && third.retired == Retired::None);
 }
 
+// The file system takes a state row, but the commit fails: the open file shows
+// the row and a power loss takes it back. The next commit covers all rows.
+struct UncommittedRows final : OutboxFile {
+  MemoryFile rest;
+  std::vector<uint8_t> committed;
+  bool commits = true;
+  void powerLoss() { rest.metadata = committed; commits = true; }
+  FileStatus open(size_t &size) override { return rest.open(size); }
+  bool create(size_t n) override { return rest.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return rest.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return rest.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override {
+    rest.writeState(i, b, n);
+    if (commits) committed = rest.metadata;
+    return commits;
+  }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return rest.writeLast(v); }
+};
+// The identity is saved after attachUntagged() succeeded and the step is then
+// never repeated, so success must mean that the rows survive a power loss.
+static void uncommittedIdentityTests() {
+  constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
+  static Outbox box;
+  UncommittedRows f;
+  CHECK(box.begin(f, 16) == nullptr);
+  for (unsigned n = 1; n <= 3; ++n) CHECK(box.admit(stored(2, bytes(gasNumber(n)))) == Admit::STORED);
+  uint32_t attached = 0;
+  f.commits = false;
+  for (unsigned n = 0; n < 5; ++n) CHECK(!box.attachUntagged(2, generation, tag, attached));
+  f.commits = true;
+  CHECK(box.attachUntagged(2, generation, tag, attached));
+  f.powerLoss();
+  CHECK(box.begin(f, 16) == nullptr);
+  for (uint32_t seq = 1; seq <= 3; ++seq) {
+    SlotState s;
+    CHECK(box.readState(seq, s) && s.attachment == tag);
+  }
+}
+
 static void firstIdentityTests() {
   using website::quarantineReason;
   constexpr uint32_t generation = 0xA1B2C3D4, tag = 0x12345678;
@@ -2308,6 +2351,7 @@ int main() {
   interruptedMoveTests();
   damagedStateTests();
   firstIdentityTests();
+  uncommittedIdentityTests();
   powerLossTests();
   sinkTests();
   provisioningTests();

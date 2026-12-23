@@ -155,7 +155,7 @@ class Outbox {
   // Scans every slot and rebuilds the RAM index. A missing file is created.
   // A file of a different size is left untouched and the outbox stays offline.
   const char *begin(OutboxFile &file, size_t slots = kOutboxSlots) {
-    file_ = nullptr; online_ = false; stored_ = corrupt_ = 0; last_ = 0; consumed_ = 0;
+    file_ = nullptr; online_ = rowFailed_ = false; stored_ = corrupt_ = 0; last_ = 0; consumed_ = 0;
     slots_ = slots > kOutboxSlots ? kOutboxSlots : slots;
     if (!slots_) return "outbox_capacity";
     memset(entries_, 0, sizeof(entries_));
@@ -410,7 +410,9 @@ class Outbox {
   // Gives the first known identity of a node to its records that were stored
   // before the node had reported one. Same credential generation only; records
   // that the operator already attached stay as they are. `attached` counts the
-  // changed records, also when a storage error ends the step early.
+  // changed records, also when a storage error ends the step early. The caller
+  // never repeats the step after `true`, so a row that only the open file shows
+  // after a failed write is written again. That commits all rows.
   bool attachUntagged(uint16_t client, uint32_t generation, uint32_t tag, uint32_t &attached) {
     attached = 0;
     if (!online_ || !tag) return online_;
@@ -421,8 +423,8 @@ class Outbox {
       SlotState state;
       const SlotRead slot = inspect(sequence, r);
       if (slot == SlotRead::IoError || inspectState(sequence, state) == SlotRead::IoError) return false;
-      if (slot != SlotRead::Valid || r.generation != generation || r.identityTag || state.attachment ||
-          state.retired != Retired::None) continue;
+      if (slot != SlotRead::Valid || r.generation != generation || r.identityTag ||
+          (state.attachment && !(rowFailed_ && state.attachment == tag)) || state.retired != Retired::None) continue;
       state.attachment = tag;
       if (!updateState(sequence, state)) return false;
       ++attached;
@@ -451,6 +453,7 @@ class Outbox {
     const bool ok = file_->writeState(index, row, sizeof(row)) &&
         file_->readState(index, back, sizeof(back)) && !memcmp(row, back, sizeof(row));
     if (!ok) ++ioErrors_;
+    rowFailed_ = !ok;
     return ok;
   }
 
@@ -569,6 +572,7 @@ class Outbox {
   LockFn lock_ = nullptr, unlock_ = nullptr;
   void *guard_ = nullptr;
   bool online_ = false;
+  bool rowFailed_ = false;  // the last state row is perhaps not in the flash
   size_t slots_ = 0, stored_ = 0, corrupt_ = 0;
   uint32_t last_ = 0, consumed_ = 0, ioErrors_ = 0;
   uint32_t badState_ = 0;
