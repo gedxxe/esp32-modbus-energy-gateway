@@ -27,7 +27,7 @@ The radio, the display and the button are on the board. You connect only the ant
 | 8, 9, 10, 11 | SX1262 NSS, SCK, MOSI, MISO |
 | 12, 13, 14 | SX1262 reset, BUSY, DIO1 |
 | 17, 18, 21, 36 | Display SDA, SCL, reset, supply (Vext, on when low) |
-| 0 | PRG button. Do not hold it during a normal start |
+| 0 | PRG button. Do not hold it during a reset |
 | 35 | White LED, not used |
 
 The SX1262 switches the antenna with DIO2 and supplies its 1.8 V oscillator with DIO3.
@@ -44,13 +44,13 @@ Follow these rules:
 
 ### Browser flasher
 
-This is the shortest way. The flasher contains the production image `heltec_v3_adaptive` and a matching Client image.
+The flasher contains the production image `heltec_v3_adaptive` and a matching Client image.
 
 1. Connect the antenna and one board with a USB data cable. Install the CP210x driver when no serial port appears.
 2. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in Chrome or Edge on a computer.
 3. Choose the Gateway and the serial port. Check the label of the board.
 4. For the **first installation**, choose to erase the flash. For an **update**, do not erase.
-5. Repeat the steps for each Client with the Client image.
+5. Repeat the steps for each Client with the Client image. It offers no erase.
 
 Every change that is merged into `main` publishes the Gateway image there.
 
@@ -79,9 +79,13 @@ Upload in the **computer terminal**. Replace `COMx` with the port of the correct
 
 ```sh
 python -m platformio device list
-# first installation only: this erases the whole flash
-python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t erase --upload-port COMx
 python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload --upload-port COMx
+```
+
+Before the upload of a **first installation**, erase the flash. **This deletes all settings, keys and records:**
+
+```sh
+python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t erase --upload-port COMx
 ```
 
 ### Update without losing data
@@ -97,7 +101,7 @@ An update replaces the application and keeps settings, keys, the LoRa network an
 
 - Erasing the flash deletes everything, including records that were not sent.
 - `uploadfs` and the file `littlefs.bin` replace the partition with all stored records.
-- A combined factory image fills the gaps between the partitions and can delete settings.
+- A combined factory image fills the gaps between partitions and can delete settings.
 
 Try another image on a bench unit before you install it on a unit in the field.
 
@@ -107,14 +111,7 @@ Download or send all held records first. Firmware before v0.2.1 cannot read the 
 
 ### Release images and checks
 
-`python tools/package.py` creates a ZIP with sources, images and hashes, and `python tools/package.py --verify` checks it. It packs the image `heltec_v3` unless the environment variable `GATEWAY_RELEASE_ENV` names another one. Build this image and its file system (`-t buildfs`) first. The offsets are:
-
-| File | Offset | Use |
-| --- | --- | --- |
-| `bootloader.bin` | 0x0 | Always |
-| `partitions.bin` | 0x8000 | Always |
-| `firmware.bin` | 0x20000 | Always |
-| `littlefs.bin` | 0x320000 | First installation of `heltec_v3` only |
+`python tools/package.py` creates a ZIP with sources, images and hashes, and `python tools/package.py --verify` checks it. It packs the image `heltec_v3` unless the environment variable `GATEWAY_RELEASE_ENV` names another one. Build this image and its file system (`-t buildfs`) first. The offsets are 0x0 for `bootloader.bin`, 0x8000 for `partitions.bin` and 0x20000 for `firmware.bin`. `littlefs.bin` at 0x320000 deletes all stored records and is only for the first installation of `heltec_v3`.
 
 These tests run in the **computer terminal** and need no board. The native tests need a current GCC on Linux or WSL, and the Adaptive tests also need the sources of Mbed TLS 3.6.6:
 
@@ -130,12 +127,7 @@ python3 tools/test_adaptive_gateway.py --mbedtls <mbedtls>
 python3 tools/test_client_gateway_compatibility.py --client-repo <client> --upstream-repo <Adaptive-LoRa> --mbedtls <mbedtls>
 ```
 
-To test the flasher on your computer, build both images, run the target `idedata` in the Client project, and then:
-
-```sh
-python tools/make_flasher_site.py --client-project <client>/firmware
-python -m http.server 8000 --bind 127.0.0.1 --directory .build/flasher-site
-```
+To test the flasher, build both images, run the target `idedata` in the Client project and then `python tools/make_flasher_site.py --client-project <client>/firmware`. Serve `.build/flasher-site` on `127.0.0.1`.
 
 ## 4. First start and pairing
 
@@ -149,9 +141,11 @@ python -m http.server 8000 --bind 127.0.0.1 --directory .build/flasher-site
 
 Set the password before you store a network or a website credential. Anyone in range can use an open Gateway. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
-If you forget the password, hold **PRG** for 3 seconds while you switch the board on. This clears password and code only. The Gateway is then open again.
+If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
 
 ### Create the network
+
+**Another network makes every existing Client file invalid and deletes the stored airtime.** Send or download the stored records first, because records of the earlier network go into quarantine. A profile with a duty cycle waits about 61 minutes again. The dashboard asks for the word `CONFIRM`.
 
 1. **Dashboard, Provisioning, Create network:** choose the **Regional profile** that is permitted at your site. For Indonesia this is `ID_920_923`.
 2. Choose **Frequency**, **Antenna**, **Feeder** and **TX power**. The list offers only power values that the profile permits for both boards.
@@ -160,8 +154,6 @@ If you forget the password, hold **PRG** for 3 seconds while you switch the boar
 5. Leave **Network ID** empty to create it automatically, and choose **Create network**.
 6. Restart the Gateway with **Reboot gateway**.
 
-A second network makes all existing Client files invalid. The dashboard asks for the word `CONFIRM` first.
-
 ### Add a Client
 
 1. **Dashboard, Provisioning:** enter a label of at most 24 bytes. If the website is connected, choose the card of the meter under **Website card**. Choose **Add Client**.
@@ -169,7 +161,7 @@ A second network makes all existing Client files invalid. The dashboard asks for
 3. Open the dashboard of the Client, store the file in its LoRa panel, select Adaptive-LoRa, save and restart the Client. The [Client repository](https://github.com/gedxxe/esp32-modbus-energy) describes these steps.
 4. Delete the downloaded file. It contains the secret key of the Client.
 
-You can add more Clients later in the same way. Existing Clients continue to work.
+You can add more Clients later and existing Clients continue to work.
 
 **Unassign** makes a position free and removes its website card. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
 
@@ -177,7 +169,7 @@ You can add more Clients later in the same way. Existing Clients continue to wor
 
 Profiles with a duty cycle, such as `ID_920_923`, allow 36 seconds of transmission per hour. A board without a stored history has to wait about 61 minutes before its first transmission. The Gateway and each Client wait separately. Leave both switched on. A restart continues the wait.
 
-The dashboard shows the remaining time. You can choose **Skip wait** only when this radio has not transmitted during the last hour, for example because it was switched off or had no network. A false confirmation can break the radio rules. You are responsible for it.
+The dashboard shows the remaining time. You can choose **Skip wait** only when this radio has not transmitted during the last hour. A false confirmation can break the radio rules.
 
 ### Check the link
 
@@ -197,7 +189,7 @@ Paste `gateway-1.csv` under **Provisioning, Advanced · paste Gateway CSV**, cho
 
 Use `heltec_v3` only for Clients that still use wire v1. It has no website connection.
 
-1. For an empty board, install the file system once with `-e heltec_v3 -t uploadfs`. **This deletes all stored records.** Then upload the application.
+1. Only for an empty board, install the file system once. **This deletes all stored records, also those of an Adaptive image.** Use `-e heltec_v3 -t uploadfs`, then upload the application.
 2. The Serial Monitor shows the Wi-Fi password and the access code. Both change at every start, unless values from an Adaptive image are stored.
 3. **Dashboard, Node inventory, Add node:** enter network, node ID, name and the key of the node, 32 bytes in hexadecimal. Each node needs its own key. Stored keys cannot be read again.
 4. **Dashboard, Gateway & radio:** set the same radio values as on the node, enable the radio and save. The defaults are in the [reference](REFERENCE.md#limits-of-wire-v1).
@@ -209,7 +201,7 @@ Use `heltec_v3` only for Clients that still use wire v1. It has no website conne
 
 <a id="adaptive-gateway-uplink"></a>
 
-[Fig. 3](#fig-record-delivery) shows the way of a record. The Gateway keeps it until the website has confirmed it.
+[Fig. 3](#fig-record-delivery) shows the way of a record.
 
 <a id="fig-record-delivery"></a>
 
@@ -228,20 +220,20 @@ The file names the endpoint, for example `https://example.invalid/api/iot-gatewa
 
 **Dashboard, Website, Factory Wi-Fi:** enter network name and password, then choose **Save Wi-Fi**. **Forget factory Wi-Fi** removes them.
 
-The local access point changes to the channel of the factory network. Your phone can lose the connection for a moment.
+The local access point changes to the channel of the factory network.
 
 ### WPA2-Enterprise
 
 The Gateway supports PEAP with MSCHAPv2. The setup uses USB. Switch off local echo and logging in the terminal, because you enter a password.
 
 1. **Serial Monitor input:** `wifi-enterprise`
-2. Enter each value after its prompt: SSID (1 to 32 bytes), identity, anonymous identity, username, password and server domain. Anonymous identity and server domain can stay empty. A value has at most 128 bytes. The console shows `*` for each character. **Ctrl+C** cancels. The input ends after 5 minutes without a key.
+2. Enter each value after its prompt: SSID (1 to 32 bytes), identity, anonymous identity, username, password and server domain. Anonymous identity and server domain can stay empty. A value has at most 128 bytes, the domain 253. The console shows `*` for each character. **Ctrl+C** cancels. The input ends after 5 minutes without a key.
 3. Paste the certificate of the RADIUS server or of its CA in PEM format, at most 4,096 bytes. End with a line that contains only `.`. An empty first line saves the profile without a certificate. The Gateway does not log in without one.
 4. Enter `wifi-enterprise-status`. `settings=saved` confirms the write, and `state=connected` the login.
 
 Enter the server domain when you use a CA certificate. Without it, every server with a certificate of this CA is accepted. A certificate that is not a CA is accepted only as exactly this certificate. Replace it when the RADIUS server gets another one.
 
-**If you do not have the certificate:** enter `wifi-enterprise-learn <ssid>`. The Gateway reads the certificates of the server and sends no real name or password. It prints subject, issuer, SHA-1, SHA-256 and PEM. **Compare the fingerprint with a trusted source**, for example the Wi-Fi profile of a managed computer, before you paste the PEM. If the command is refused, enter `wifi-enterprise-clear` first.
+**If you do not have the certificate:** enter `wifi-enterprise-learn <ssid>`. The Gateway reads the certificates of the server and sends no real name or password. It prints subject, issuer, SHA-1, SHA-256 and PEM. **Compare the fingerprint with a trusted source**, for example the Wi-Fi profile of a managed computer, before you paste the PEM. The command is refused while an Enterprise login is active. `wifi-enterprise-clear` ends the login. It also deletes the profile with its certificate and allows 3 more wrong passwords.
 
 After 3 wrong passwords the login is locked until a restart or another profile. Every restart allows 3 more attempts, which can lock the account in the company directory. Correct the password before you restart. The Personal network from the dashboard is the fallback while the Enterprise login does not work.
 
@@ -290,20 +282,20 @@ The display shows the radio state, frequency, network, Clients that are online, 
 
 ### Export
 
-**Dashboard, Received data:** choose **Load newer records** and then **Download CSV**. The page loads at most 2,048 records.
+**Dashboard, Received data:** choose **Load newer records** and then **Download CSV**. One click loads up to 1,024 records. Repeat it until no more appear. The page keeps the latest 2,048.
 
 - **With a website credential** the website releases the records. The CSV is a copy.
-- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. Check the CSV before you do this. When the outbox is full, further records stay on the Clients.
+- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. This releases them for good, so check the CSV first. When the outbox is full, further records stay on the Clients.
 
 In the wire v1 image, export the JSON of each day under **Checkpoints**. It stores 64 days and takes no more when it is full.
 
 ### What to look at
 
-Look at the website page once a day. **Last error** can stay after the problem is solved, so look at the state too. Check the outbox when the number of records that were not sent increases over several hours. The event log contains a warning from 512 waiting records on.
+Look at the website page once a day. **Last error** can stay after the problem is solved, so look at the state too. Check the outbox when more records wait every hour. The event log contains a warning from 512 waiting records on.
 
 ## 7. Storage and recovery
 
-The outbox has 2,048 records. One Client can use at most half of it. A Client keeps a record until the Gateway has confirmed it, so a full outbox does not delete data. The [reference](REFERENCE.md#record-delivery) describes the rules.
+The outbox has 2,048 slots, of which 8 stay free. One Client can use at most half of it. A Client keeps a record until the Gateway has confirmed it, so a full outbox does not delete data. The [reference](REFERENCE.md#record-delivery) describes the rules.
 
 ### Records in quarantine
 
@@ -312,7 +304,7 @@ The Gateway holds a record when it does not belong to the current card of the Cl
 1. Save the records with **Received data, Download CSV**.
 2. **Serial Monitor input:** `website-quarantine` lists sequence, Client, identity and reason.
 3. If the records belong to the current card, enter `website-attach <node> <device_id>`. The card must be the confirmed card of this Client.
-4. If the records must not be sent, enter `website-discard <node>`. **This gives up all quarantined records of the Client for good.**
+4. **This step gives up all quarantined records of the Client for good.** If they must not be sent, enter `website-discard <node>`.
 
 ### Outbox offline
 
@@ -320,7 +312,7 @@ The dashboard shows the reason. The Clients keep their records, and the Gateway 
 
 | Reason | What to do |
 | --- | --- |
-| `outbox_open_failed`, `outbox_read_failed`, `outbox_create_failed`, `outbox_cursor_unreadable` | The Gateway tries again every 60 seconds. If it stays, save the flash and check the board |
+| `littlefs_mount_failed`, `outbox_open_failed`, `outbox_read_failed`, `outbox_create_failed`, `outbox_cursor_unreadable` | The Gateway tries again every 60 seconds. If it stays, save the flash and check the board |
 | `outbox_missing_with_sequence`, `outbox_size_mismatch`, `outbox_active_range_invalid` | The stored data do not fit together. Save the flash before any other step |
 
 Save the flash in the **computer terminal** with the esptool of PlatformIO. The file contains keys and passwords, so store it like a password:
@@ -329,7 +321,7 @@ Save the flash in the **computer terminal** with the esptool of PlatformIO. The 
 python -m platformio pkg exec --package tool-esptoolpy -- esptool.py --port COMx read_flash 0 0x800000 gateway-backup.bin
 ```
 
-Then erase the flash and set up the Gateway again. This deletes the records that are only on the Gateway. Create another network, because the session number is gone too.
+**The next step deletes the records that are only on the Gateway.** Erase the flash and set up the Gateway again. Create another network, because the session number is gone too.
 
 ### Power failure
 
@@ -352,7 +344,7 @@ Send or download all records first. Set up the other board, create a network and
 
 ### Serial commands
 
-Use a terminal that keeps DTR and RTS released. Opening a port can restart the board. `python tools/serial_watch.py COMx` records the output with time and restarts. A line has at most 512 bytes.
+Use a terminal that keeps DTR and RTS released. Opening a port can restart the board. `python tools/serial_watch.py COMx` records the output with time and restarts. A line has at most 511 bytes.
 
 | Command | Meaning |
 | --- | --- |
@@ -365,7 +357,7 @@ Use a terminal that keeps DTR and RTS released. Opening a port can restart the b
 | `website-bind <node> <device_id>` | Connect Client 2 to 128 to a website card |
 | `website-quarantine` | List held records |
 | `website-attach <node> <device_id>` | Send the held records under the confirmed card |
-| `website-discard <node>` | Give up the held records of a Client |
+| `website-discard <node>` | Give up the held records of a Client for good |
 | `website-ca`, `website-ca-clear` | Install or remove a private root CA |
 | `wifi-enterprise` | Enter an 802.1X profile |
 | `wifi-enterprise-status` | State, last reason and number of failed logins |
@@ -408,7 +400,7 @@ The bench image `heltec_v3_wifi_scan` searches three times for one 2.4 GHz netwo
 
 ## 9. Checks on a board
 
-Host tests and CI builds do not prove the behaviour of a board. The [evidence table](REFERENCE.md#evidence) shows what was proven. The checks below are **open** unless the text says otherwise. The numbers are the same in the Client repository. Use a bench unit first, and flash a unit in the field only with the agreement of its owner.
+The [evidence table](REFERENCE.md#evidence) shows what was proven on a board. The checks below are **open** unless the text says otherwise. The numbers are the same in the Client repository. Use a bench unit first, and flash a unit in the field only with the agreement of its owner.
 
 Before you start, CI must be green for the exact commit, and the steps of [Update without losing data](#update-without-losing-data) apply.
 
@@ -473,7 +465,7 @@ All of these checks are open on the Heltec V3.4:
 - Power cuts while a setting, a sequence and an archive are written.
 - Capacity and range with real intervals and losses.
 
-Write the results with date, image and unit into the [evidence table](REFERENCE.md#evidence). Only then reduce a stack, change a memory limit or call a problem in the field solved.
+Write the results with date, image and unit into the evidence table. Only then reduce a stack, change a memory limit or call a problem in the field solved.
 
 ## 10. Troubleshooting
 

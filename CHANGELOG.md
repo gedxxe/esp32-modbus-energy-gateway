@@ -61,7 +61,7 @@ This file lists what a user or an integrator notices. The versions belong to the
 - Adaptive-LoRa wire v7 for up to 128 Clients, in the images `heltec_v3_adaptive` and `heltec_v3_adaptive_rotation`. It does not work with Clients that use wire v1.
 - Durable outbox for 2,048 records with CSV download. A record is confirmed only after it was read back from flash.
 - Pairing on the dashboard, and a USB flasher in the browser.
-- Permanent Wi-Fi password and access code. Holding PRG at power-on clears them.
+- Permanent Wi-Fi password and access code. Holding PRG for 3 seconds directly after a reset clears them.
 - The airtime of the last hour survives a restart. The remaining wait continues.
 - Status page on the display, and heartbeat of Clients without a meter.
 - The board accepts 863 to 928 MHz, which allows the profile `EU_868_SRD`.

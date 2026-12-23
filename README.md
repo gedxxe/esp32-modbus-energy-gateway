@@ -63,7 +63,7 @@ python -m platformio run --project-dir firmware -e heltec_v3_adaptive
 
 - **Not proven on hardware:** a reading of a real meter that travels over LoRa through the Gateway to the website, several Clients on real radios, range at a site, and 24 hours of operation. The [evidence table](docs/REFERENCE.md#evidence) shows what was tested.
 - The default of 915 MHz is a software setting and **not a permission to transmit**. The operator is responsible for frequency, power, filter and equipment approval.
-- The outbox stores 2,048 records. When it is full, further records stay on the Clients.
+- The outbox stores up to 2,040 records. When it is full, further records stay on the Clients.
 - The Client sees the first offer of a durable record as missing. The Gateway confirms it on a later turn.
 - The dashboard uses HTTP without encryption, and the Gateway stores keys and passwords in unencrypted flash. Set an access password and protect the board.
 - An update keeps the data. Erasing the flash or uploading a file system image deletes stored records.
@@ -89,7 +89,7 @@ Firmware ini menjadikan **Heltec WiFi LoRa 32 V3.4** sebagai penerima LoRa untuk
 
 - Pengiriman data meter asli lewat LoRa sampai ke situs web, beberapa Client sekaligus, jangkauan di lokasi, dan operasi 24 jam **belum terbukti** pada perangkat keras.
 - Frekuensi bawaan 915 MHz adalah setelan perangkat lunak, **bukan izin memancar**. Operator bertanggung jawab atas frekuensi, daya, filter, dan sertifikasi perangkat.
-- Jika 2.048 tempat penyimpanan penuh, data berikutnya tetap tersimpan di Client.
+- Jika antrean penyimpanan (2.040 data) penuh, data berikutnya tetap tersimpan di Client.
 - Pembaruan firmware mempertahankan data. Menghapus flash atau mengunggah image sistem berkas akan menghapus data tersimpan.
 
 Petunjuk lengkap tersedia dalam bahasa Inggris di [manual](docs/MANUAL.md).
