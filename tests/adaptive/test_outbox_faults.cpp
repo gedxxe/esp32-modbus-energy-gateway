@@ -172,6 +172,7 @@ struct Answer {
   bool connected = true;   // false: no TLS session
   uint32_t retryAfter = UINT32_MAX;
   uint32_t seconds = 1;
+  bool portal = false;     // 200 without a receipt
 };
 
 struct World;
@@ -201,6 +202,7 @@ struct Gateway {
   bool windowDirty = true;
   struct Completion { uint32_t sequence = 0; uint16_t node = 0; Retired kind = Retired::None; bool profileMismatch = false; } completion;
   uint32_t inFlight = 0;
+  uint8_t givenUp[kLastNode + 1]{}, givenUpAll = 0;  // in a row, since the start
   uint64_t nextWriteTry = 0, nextScan = 0;
   uint32_t examinedLast = 0;
   uint64_t liveAt[kLastNode + 1]{}, liveSent[kLastNode + 1]{};
@@ -237,6 +239,7 @@ struct Gateway {
 struct Node {
   std::map<uint32_t, bool> kinds;     // record number -> has the wrong kind
   uint32_t created = 0, next = 0;     // next: the record that the node offers
+  uint32_t copies = 0;                // records stored with and without identity
   bool reportsIdentity = false;
   bool card = true, lateCard = false;
   bool badOpen = false;               // one record that the website does not take
@@ -275,7 +278,7 @@ struct World {
   std::set<Id> refusedForGood, mismatched;
   std::map<Id, uint64_t> admittedAt;            // in good seconds of the node
   std::map<Id, size_t> storedBefore;            // records the website had by then
-  uint64_t admissions = 0, moves = 0, restarts = 0, repeats = 0, lostAnswers = 0, bindingWrites = 0, requests = 0;
+  uint64_t admissions = 0, moves = 0, restarts = 0, repeats = 0, copies = 0, lostAnswers = 0, bindingWrites = 0, requests = 0;
   uint64_t longestDelivery = 0, longestAdmission = 0, fullAnswers = 0;
   size_t mostUsed = 0;
 
@@ -401,9 +404,19 @@ void Gateway::storageJob() {
   if (queue.empty()) return;
   PendingWrite w = queue.front();
   queue.pop_front();
-  const Admit result = tagAdmission(w.record, w.reportsIdentity) ? box.admit(w.record) : Admit::IO_ERROR;
+  const bool tagged = tagAdmission(w.record, w.reportsIdentity);
+  // Known: the ACK was lost and the node reports its first identity before it
+  // offers the record again. The outbox then keeps a second copy.
+  app::Record content;
+  const bool untagged = tagged && w.record.identityTag && app::decode(w.record.bytes, w.record.length, content) &&
+      box.lookup(recordKey(w.record.client, w.record.generation, content), crc32(w.record.bytes, w.record.length)) == Lookup::SAME;
+  const Admit result = tagged ? box.admit(w.record) : Admit::IO_ERROR;
   if (result == Admit::STORED) {
     ++world->admissions;
+    if (untagged) {
+      ++world->copies;
+      world->require(++world->nodes[w.record.client].copies == 1, "node %u has a second record stored twice", unsigned(w.record.client));
+    }
     const Id id = idOf(w.record);
     if (!world->admittedAt.count(id)) {
       world->admittedAt[id] = world->nodes[id.node].good;
@@ -551,6 +564,12 @@ bool Gateway::startDurable(uint64_t now) {
     windowDirty = true;
     return true;
   }
+  {
+    fort::iot::Event want;
+    world->require(app::toWebsiteEvent(content(id.node, id.number, world->nodes[id.node].kinds[id.number]), bindingOf(id.node), want) &&
+                   want.size == event.size && !memcmp(want.json, event.json, want.size), "node %u record %lu is sent with another content",
+                   unsigned(id.node), (unsigned long)id.number);
+  }
   // The website recognises a repeat by the device and the event ID.
   const std::string name = deviceName(id.node) + "/" + event.id;
   const auto sent = world->eventIds.find(id);
@@ -593,7 +612,7 @@ void Gateway::finishExchange(uint64_t now) {
     }
     return;
   }
-  const char *receipt = answer.status == 200 || answer.status == 201 ? "event" : "";
+  const char *receipt = !answer.portal && (answer.status == 200 || answer.status == 201) ? "event" : "";
   const Delivery action = delivery(answer.status, answer.code, receipt, "event");
   if (kind == Exchange::Live) {
     if (action == Delivery::Consume) durableRetry.reset();
@@ -603,11 +622,17 @@ void Gateway::finishExchange(uint64_t now) {
     return;
   }
   inFlight = 0;
+  if (action == Delivery::Consume) { givenUp[record.client] = 0; givenUpAll = 0; }
   const Verdict verdict = judge(holds, refusals, record, action, answer.status, answer.retryAfter, now);
   if (verdict.retire != Retired::None) {
     if (verdict.retire == Retired::Rejected) {
       const Id id = idOf(record);
       world->refusedForGood.insert(id);
+      const std::string code = answer.code;
+      world->require((answer.status == 400 && code == "INVALID_IOT_EVENT") || (answer.status == 409 && code == "EVENT_CONFLICT"),
+                     "node %u record %lu given up after %d %s", unsigned(id.node), (unsigned long)id.number, answer.status, answer.code);
+      world->require(now >= kHour, "node %u record %lu given up in the first hour", unsigned(id.node), (unsigned long)id.number);
+      world->require(++givenUp[id.node] <= 5 && ++givenUpAll <= 5, "node %u record %lu: more than five given up in a row", unsigned(id.node), (unsigned long)id.number);
       world->log("node %u record %lu given up after %d %s", unsigned(id.node), (unsigned long)id.number, answer.status, answer.code);
     }
     completion.sequence = record.sequence;
@@ -634,7 +659,7 @@ void Gateway::websiteStep(uint64_t now) {
     a.status = 200;
     if (world->modeOn && world->modeSync) a = world->mode;
     else if (world->random.permille(world->noise)) a = world->pathFault();
-    if (a.status == 201) a.status = 0;
+    if (a.status == 201 || a.portal) a.status = 0;
     start(Exchange::Sync, a, now);
     return;
   }
@@ -651,7 +676,8 @@ Answer make(int status, const char *code = "", uint32_t seconds = 1) {
 }
 Answer World::pathFault() {
   Answer a;
-  switch (random.next() % 7) {
+  switch (random.next() % 8) {
+    case 7: a = make(200); a.portal = true; break;
     case 0: a = make(500); break;
     case 1: a = make(502, "", 3); break;
     case 2: a = make(429, "RATE_LIMITED"); a.retryAfter = random.range(1, 120); break;
@@ -877,8 +903,9 @@ void World::run() {
 
 void World::limits() {
   // The website gets a record again only after an answer that was lost, or
-  // after a restart or a failed write before its result was in the flash.
-  require(repeats <= lostAnswers + 2 * restarts + flash.failed, "%lu repeats", (unsigned long)repeats);
+  // after a restart or a failed write before its result was in the flash, or
+  // for a record that is stored twice (see storageJob()).
+  require(repeats <= lostAnswers + 2 * restarts + flash.failed + copies, "%lu repeats", (unsigned long)repeats);
   // Four writes for each record: slot, append number, state row and cursor. A
   // move has four at most: slot, append number and the state rows of both.
   require(flash.writes <= 4 * admissions + 4 * moves + 8 * restarts + 2 * flash.failed + bindingWrites + 100,
