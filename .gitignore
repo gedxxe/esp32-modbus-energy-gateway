@@ -23,6 +23,11 @@ release/
 *.pfx
 *.jks
 *.local
+
+# Private credentials of a Gateway or a station; never commit them
+*.local.h
+gateway_credentials*.json
+client-[0-9]*.csv
 .cache/
 .temp/
 temp/
