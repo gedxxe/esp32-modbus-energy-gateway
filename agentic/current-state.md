@@ -28,3 +28,4 @@ The [board checks](../docs/MANUAL.md#9-checks-on-a-board) are open: first hour 2
 1. Enable the Gateway route on the website. This changes production and needs the owner.
 2. Do the first hour of the checks on a bench unit with one Client.
 3. Change no heap limit and no stack before the 24-hour check is measured.
+4. With the next firmware change: `dashboard/src/Adaptive.jsx`, `dashboard/src/Website.jsx` and `dashboard/test/adaptive.test.mjs` hold a separator dot (byte 0xB7) that is not UTF-8. The dashboard shows a replacement character there. Save the files as UTF-8 and build the dashboard again.

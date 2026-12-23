@@ -77,13 +77,14 @@ A new instruction of the owner wins over this file and [agentic/decisions.md](ag
 ### Needs the owner's approval, each time
 
 - Flash, erase or restart a unit in the field.
-- A merge to `main`. When it changes firmware, dashboard or flasher files, it publishes the image in the browser flasher.
 - A change of the wire format, the website contract, a vendored version or the partition table.
 - A change of frequency range, transmit power or airtime rule.
 - Deletion of stored records, or `website-discard` on a unit in use.
 - A new runtime dependency, or a licence change.
 
-Never force push, rewrite `main`, weaken a check, or delete a branch, tag or folder that you did not create.
+Only the coordinator merges, after an audit and with every check green on that exact commit. A merge that changes firmware, dashboard or flasher files publishes the image in the browser flasher. After the merge the branch becomes a tag and is deleted.
+
+Never force push, rewrite `main`, move a tag, weaken a check, or delete a branch, tag or folder that you did not create.
 
 ## Repository map
 
