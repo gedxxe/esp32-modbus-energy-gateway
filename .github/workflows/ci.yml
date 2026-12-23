@@ -32,8 +32,9 @@ jobs:
         run: |
           python -m compileall -q tools
           python tools/check_layout.py
-          python tools/memory_docs.py
-          git diff --exit-code -- docs
+          python tools/generate_docs.py
+          python tools/check_docs.py
+          git diff --exit-code -- docs README.md
           python tools/security_audit.py
           python tools/check_compatibility.py
       - name: C++ core runtime quality gate (UBSan, assertions, HMAC vectors)
@@ -76,7 +77,7 @@ jobs:
         run: python tools/security_audit.py --history
       - name: Current node package and LoRa wire compatibility (read-only)
         run: python tools/check_compatibility.py --node-platformio .peer/firmware/platformio.ini
-      - name: Heltec V3.4 SX1262 GPIO and wiring-diagram integrity
+      - name: Heltec V3.4 SX1262 GPIO and wiring figure
         run: python tools/check_wiring.py
       - name: Standard PlatformIO folder and include resolution
         run: python tools/check_layout.py
