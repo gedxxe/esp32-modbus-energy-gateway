@@ -29,6 +29,7 @@
 #include "adaptive/heap_admission.h"
 #include "adaptive/heap_trace.h"
 #include "adaptive/pairing_assignments.h"
+#include "adaptive/synced_file.h"
 #include "adaptive/website.h"
 #include "app/runtime.h"
 #include "core/access_settings.h"
@@ -293,8 +294,7 @@ class FsOutboxFile final : public OutboxFile {
     file_.close();
     const FileStatus status = probe(kOutboxPath, size);
     if (status != FileStatus::Present) return status;
-    file_ = openSmall(kOutboxPath);
-    return file_ ? FileStatus::Present : FileStatus::Error;
+    return openFile(file_, kOutboxPath, "r+") ? FileStatus::Present : FileStatus::Error;
   }
   bool removeUnused() override {
     file_.close();
@@ -315,12 +315,10 @@ class FsOutboxFile final : public OutboxFile {
     return ::close(fd) == 0 && written == bytes;
   }
   bool read(size_t offset, uint8_t *bytes, size_t length) override {
-    return file_ && file_.seek(offset) && file_.read(bytes, length) == length;
+    return file_.read(offset, bytes, length);
   }
   bool write(size_t offset, const uint8_t *bytes, size_t length) override {
-    if (!file_ || !file_.seek(offset) || file_.write(bytes, length) != length) return false;
-    file_.flush();
-    return true;
+    return file_.write(offset, bytes, length);
   }
   FileStatus readCursor(uint32_t &value) override {
     return readSequence(kCursorPath, value);
@@ -341,11 +339,10 @@ class FsOutboxFile final : public OutboxFile {
       const FileStatus status = probe(kStatePath, size);
       if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
       if (status == FileStatus::Error) return false;
-      state_ = openSmall(kStatePath);
-      if (!state_) return false;
+      if (!openFile(state_, kStatePath, "r+")) return false;
     }
     if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
-    return state_.seek(offset) && state_.read(bytes, length) == length;
+    return state_.read(offset, bytes, length);
   }
   bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
     if (!state_) {
@@ -356,20 +353,16 @@ class FsOutboxFile final : public OutboxFile {
         const int fd = exclusiveCreate(kStatePath);
         if (fd < 0 || ::close(fd) != 0) return false;
       }
-      state_ = openSmall(kStatePath);
+      if (!openFile(state_, kStatePath, "r+")) return false;
     }
-    if (!state_ || !state_.seek(index * length) || state_.write(bytes, length) != length) return false;
-    state_.flush();
-    return true;
+    return state_.write(index * length, bytes, length);
   }
 
  private:
-  // Both files stay open. Every access is one slot or row, so they do not need
-  // the default stream buffer of one 4 KB flash block each.
-  static File openSmall(const char *path) {
-    File f = LittleFS.open(path, "r+");
-    if (f) f.setBufferSize(512);
-    return f;
+  static bool commit(FILE *file) { return fsync(fileno(file)) == 0; }
+  static bool openFile(SyncedFile &file, const char *path, const char *mode) {
+    char absolute[64];
+    return absolutePath(path, absolute) && file.open(absolute, mode);
   }
   static bool noMetadata() {
     size_t ignored = 0;
@@ -414,14 +407,14 @@ class FsOutboxFile final : public OutboxFile {
     uint8_t b[8];
     put32(b, value);
     put32(b + 4, crc32(b, 4));
-    File f = LittleFS.open(temp, "w");
-    if (!f) return false;
-    const bool ok = f.write(b, sizeof(b)) == sizeof(b);
+    // Only a committed file may replace the last good one.
+    SyncedFile f(commit);
+    const bool ok = openFile(f, temp, "w") && f.write(0, b, sizeof(b));
     f.close();
     return ok && LittleFS.rename(temp, path);
   }
 
-  File file_, state_;
+  SyncedFile file_{commit}, state_{commit};  // both stay open
 };
 
 // ----------------------------------------------------------------- shared

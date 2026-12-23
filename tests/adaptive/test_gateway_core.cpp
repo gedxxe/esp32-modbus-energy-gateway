@@ -20,6 +20,7 @@
 #include "adaptive/outbox.h"
 #include "adaptive/record_page.h"
 #include "adaptive/station_sink.h"
+#include "adaptive/synced_file.h"
 #include "adaptive/uplink_policy.h"
 #include "adaptive/website_contract.h"
 #include "adaptive/website_error.h"
@@ -357,6 +358,45 @@ struct PowerFile final : OutboxFile {
   bool writeLast(uint32_t v) override { return step() && inner.writeLast(v); }
 };
 static app::Record gasNumber(uint32_t n) { return gas(DAY + n / 24, uint8_t(n % 24), n); }
+
+// The file system takes the bytes but cannot commit them.
+static bool commits = true;
+struct RingFile final : OutboxFile {
+  static constexpr const char *path = "outbox-commit-test.tmp";
+  MemoryFile rest;
+  SyncedFile ring{[](FILE *) { return commits; }};
+  ~RingFile() override { ring.close(); std::remove(path); }
+  FileStatus open(size_t &size) override {
+    if (!ring && !ring.open(path, "w+b")) return FileStatus::Error;
+    size = ring.size();
+    return size ? FileStatus::Present : FileStatus::Missing;
+  }
+  bool create(size_t n) override { const std::vector<uint8_t> zero(n); return ring.write(0, zero.data(), n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return ring.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return ring.write(o, b, n); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return rest.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return rest.writeState(i, b, n); }
+  FileStatus readCursor(uint32_t &v) override { return rest.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return rest.writeCursor(v); }
+  FileStatus readLast(uint32_t &v) override { return rest.readLast(v); }
+  bool writeLast(uint32_t v) override { return rest.writeLast(v); }
+};
+static void failedCommitTests() {
+  RingFile file;
+  static Outbox box;
+  CHECK(box.begin(file, 16) == nullptr);
+  const auto record = stored(2, bytes(gasNumber(1)));
+  commits = false;
+  CHECK(box.admit(record) == Admit::IO_ERROR && !box.unsent());  // so the node keeps it
+  uint8_t slot[kSlotBytes];
+  CHECK(file.ring.read(0, slot, sizeof(slot)) && slot[0] == 'G');  // a readback alone would have passed
+  CHECK(!file.ring.write(16 * kSlotBytes, slot, 1) && file.ring.size() == 16 * kSlotBytes);
+  commits = true;
+  CHECK(box.admit(record) == Admit::STORED && box.unsent() == 1);
+  CHECK(!file.ring.read(100 * kSlotBytes, slot, sizeof(slot)));
+  file.ring.close();
+  CHECK(!file.ring && !file.ring.write(0, slot, 1) && !file.ring.read(0, slot, 1));
+}
 
 // Storage pass of the firmware, reduced to one node that cannot deliver.
 static uint32_t storagePass(Outbox &box, uint16_t stuckNode) {
@@ -2240,6 +2280,7 @@ int main() {
   outboxIndexTests();
   stuckNodeTests();
   outboxStartTests();
+  failedCommitTests();
   interruptedMoveTests();
   damagedStateTests();
   firstIdentityTests();
