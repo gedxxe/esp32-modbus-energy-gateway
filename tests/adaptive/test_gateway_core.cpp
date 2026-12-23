@@ -2073,6 +2073,38 @@ static void oneRefusedRecordTests() {
   }
 }
 
+// The website route is switched off for hours, then on.
+static void routeSwitchedOffTests() {
+  using namespace website;
+  constexpr uint64_t hour = 3600, on = 12 * hour + 17;
+  Backoff sync;
+  unsigned syncs = 0;
+  uint64_t synced = 0;
+  for (uint64_t now = 0; !synced; ++now) {
+    if (!sync.ready(now)) continue;
+    ++syncs;
+    if (now >= on) synced = now;
+    else sync.retry(now);
+  }
+  // It can also be switched off between two syncs: then the uploads get the answer.
+  ForwardingRun run;
+  uint32_t sequence = 0;
+  while (sequence < 50) { ++sequence; run.add(sequence, uint16_t(2 + sequence % 2)); }
+  for (uint64_t at = 0; at < 12 * hour; at += hour) {
+    run.add(++sequence, 2);
+    run.add(++sequence, 3);
+    run.run(at, at + hour, [](const StoredRecord &) { return std::make_pair(503, "IOT_GATEWAY_NOT_CONFIGURED"); });
+  }
+  CHECK(syncs <= 12 * 13 && synced - on <= 300);
+  CHECK(run.requests <= 12 * 13);
+  CHECK(run.waiting.size() == sequence && run.accepted.empty() && run.rejected.empty());
+  const auto working = [](const StoredRecord &) { return std::make_pair(201, ""); };
+  run.run(12 * hour, 12 * hour + 301, working);
+  CHECK(!run.accepted.empty());  // starts by itself
+  run.run(12 * hour + 301, 12 * hour + 1300, working);
+  CHECK(run.waiting.empty() && run.accepted.size() == sequence && run.rejected.empty());
+}
+
 static void websiteErrorTests() {
   using namespace website;
   char stored[48], line[48];
@@ -2132,6 +2164,7 @@ int main() {
   websiteSyncTests();
   serialLineTests();
   oneRefusedRecordTests();
+  routeSwitchedOffTests();
   websiteErrorTests();
   heapRefusalTests();
   uplinkPolicyTests();
