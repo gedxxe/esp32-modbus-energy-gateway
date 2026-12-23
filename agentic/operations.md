@@ -52,10 +52,10 @@ The artifact `adaptive-memory-map` has the values for `docs/memory/measured.json
 1. Set the version in `firmware/include/adaptive/website_contract.h`, `flasher/gateway.json` and `flasher/index.html`. They must be equal.
 2. Update [CHANGELOG.md](../CHANGELOG.md) and the [current state](current-state.md).
 3. Wait until CI passed on the exact commit, and do the first hour of the board checks on a bench unit.
-4. Ask the owner for the merge.
+4. The coordinator merges the audited commit, tags the branch `LoraExperimentalvX.Y.Z` and deletes it.
 
 `python tools/package.py` makes a package with the source and separate flash images, and `--verify` checks it. The environment variable `GATEWAY_RELEASE_ENV` selects the image. The LittleFS image in it is for a first installation only.
 
 ## Browser flasher
 
-`.github/workflows/flasher-pages.yml` runs on a push to `main` that changes `firmware/`, `dashboard/`, `flasher/` or its own tools. It builds the FRESHNESS Gateway and the Client pinned in `tools/check_vendor.py`, and publishes both on GitHub Pages. A merge therefore publishes an image. Afterwards read the result of the workflow and the version on the page. To go back, revert the commit on a branch and ask the owner for the merge.
+`.github/workflows/flasher-pages.yml` runs on a push to `main` that changes `firmware/`, `dashboard/`, `flasher/` or its own tools. It builds the FRESHNESS Gateway and the Client pinned in `tools/check_vendor.py`, and publishes both on GitHub Pages. A merge therefore publishes an image. Afterwards read the result of the workflow and the version on the page. To go back, revert the commit through a pull request.
