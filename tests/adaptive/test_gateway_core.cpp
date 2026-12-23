@@ -2091,55 +2091,65 @@ static void failingBesideRefusedTests() {
 }
 
 // After an outage the ring is full, because the nodes also send their backlog.
-// The website takes every record except the oldest one, which always fails. No
-// node can store a record that would be accepted next, so the failed record
-// must make room by itself.
-static void failingHeadOfFullRingTests() {
+// The website takes every record except the oldest ones, which node 2 sent. No
+// other node can store a record that would be accepted next, so the records of
+// node 2 must make room by themselves.
+static void fullRingTests() {
   using namespace website;
   static Outbox box;
-  for (int status : {500, 0}) {
+  const struct { int status; const char *code; uint32_t bad; } cases[] = {
+      {500, "", 1}, {0, "", 1}, {400, "INVALID_INPUT", 1}, {400, "INVALID_INPUT", 100}, {425, "IOT_EVENT_TOO_EARLY", 100}};
+  for (const auto &c : cases) {
     MemoryFile f;
-    CHECK(box.begin(f, 64) == nullptr);
+    CHECK(box.begin(f, 256) == nullptr);
     uint32_t number = 0;
-    for (uint16_t node = 2; box.unsent() < 56; node = node == 9 ? 2 : uint16_t(node + 1))
+    while (number < 224) {
+      const uint16_t node = number < c.bad ? uint16_t(2) : uint16_t(3 + number % 8);
       CHECK(box.admit(stored(node, bytes(gasNumber(number++)))) == Admit::STORED);
+    }
     ForwardingHolds holds;
     RefusalStreak streak;
     Backoff retry;
     unsigned kept = 0;
-    for (uint64_t now = 0; now < 3600; ++now) {
+    bool intact = true;
+    for (uint64_t now = 0; now < 7200; ++now) {
       ForwardingWindow window;
       window.begin(holds.round());
-      uint32_t stuck = 0;
+      uint32_t stuck[kWindow];
+      uint8_t stuckCount = 0;
+      bool leading = true;
       for (uint32_t seq = box.consumed() + 1; seq <= box.lastSequence(); ++seq) {
         SlotState state;
         StoredRecord r;
-        CHECK(box.readState(seq, state) && box.read(seq, r));
+        intact &= box.readState(seq, state) && box.read(seq, r);
         if (state.retired != Retired::None) continue;
-        if (seq == box.consumed() + 1 && holds.waits(r, now)) stuck = seq;
+        leading = leading && stuckCount < kWindow && holds.waits(r, now);
+        if (leading) stuck[stuckCount++] = seq;
         if (holds.ready(r, now)) window.offer(r);
       }
-      if (stuck && box.crowdedByFinished()) CHECK(box.relocate(stuck) == Admit::STORED);
+      if (box.crowdedByFinished())
+        for (uint8_t i = 0; i < stuckCount && box.relocate(stuck[i]) == Admit::STORED; ++i) holds.moved(stuck[i], box.lastSequence());
       if (window.count && retry.ready(now)) {
         const StoredRecord r = window.rows[0];
-        const bool first = r.client == 2 && !memcmp(r.bytes, bytes(gasNumber(0)).data(), r.length);
-        const int answer = first ? status : 201;
-        const Verdict v = judge(holds, streak, r, delivery(answer, "", first ? "" : "event", "event"), answer, UINT32_MAX, now);
+        const int answer = r.client == 2 ? c.status : 201;
+        const Verdict v = judge(holds, streak, r, delivery(answer, r.client == 2 ? c.code : "", r.client == 2 ? "" : "event", "event"),
+                                answer, UINT32_MAX, now);
         if (v.wait) retry.retry(now, v.minimum);
         else retry.reset();
         SlotState state;
         state.retired = v.retire;
-        if (v.retire != Retired::None && r.sequence > box.consumed()) CHECK(box.updateState(r.sequence, state));
+        if (v.retire != Retired::None) intact &= box.updateState(r.sequence, state);
       }
       uint32_t release = box.consumed();
       for (uint32_t seq = release + 1; seq <= box.lastSequence(); ++seq) {
         SlotState state;
-        if (box.readState(seq, state)) release = Outbox::contiguousRelease(release, seq, state.retired);
+        intact &= box.readState(seq, state);
+        release = Outbox::contiguousRelease(release, seq, state.retired);
       }
-      CHECK(box.consume(release));
-      if (now % 5 == 4) kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
+      intact &= box.consume(release);
+      if (now % 10 == 9) kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
     }
-    CHECK(kept >= 600 && box.unsent() <= 3);
+    CHECK(intact && kept >= 650 && box.unsent() <= c.bad + 2);
   }
 }
 
@@ -2235,7 +2245,7 @@ int main() {
   serialLineTests();
   oneRefusedRecordTests();
   failingBesideRefusedTests();
-  failingHeadOfFullRingTests();
+  fullRingTests();
   routeSwitchedOffTests();
   websiteErrorTests();
   heapRefusalTests();

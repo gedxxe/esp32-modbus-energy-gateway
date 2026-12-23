@@ -234,8 +234,8 @@ class ForwardingHolds {
   // server gives it no hold until another record is accepted, and with a full
   // ring no other record comes in.
   bool waits(const StoredRecord &r, uint64_t now) const {
-    return now < until(r.sequence) || (nodeId(r.client) && (round_.refusing[r.client] || round_.failed[r.client]) &&
-                                       round_.tried[r.client] == uint16_t(r.sequence));
+    return !ready(r, now) || (nodeId(r.client) && (round_.refusing[r.client] || round_.failed[r.client]) &&
+                              round_.tried[r.client] == uint16_t(r.sequence));
   }
   bool ready(const StoredRecord &r, uint64_t now) const {
     return !nodeHeld(r.client) && now >= until(r.sequence) &&
