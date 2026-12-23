@@ -28,4 +28,5 @@ The [board checks](../docs/MANUAL.md#9-checks-on-a-board) are open: first hour 2
 1. Enable the Gateway route on the website. This changes production and needs the owner.
 2. Do the first hour of the checks on a bench unit with one Client.
 3. Change no heap limit and no stack before the 24-hour check is measured.
-4. With the next firmware change: `dashboard/src/Adaptive.jsx`, `dashboard/src/Website.jsx` and `dashboard/test/adaptive.test.mjs` hold a separator dot (byte 0xB7) that is not UTF-8. The dashboard shows a replacement character there. Save the files as UTF-8 and build the dashboard again.
+4. With the next firmware change, correct texts that disagree with the code. `dashboard/src/PairingWizard.jsx`, `flasher/index.html` and `firmware/include/board/reference.h` still say 902 to 928 MHz instead of 863 to 928. `uplink.cpp` prints one fixed network name for every `wifi-enterprise-learn`. `server.cpp` says "under Access", but the page is Provisioning, Gateway access.
+5. With the next firmware change: `dashboard/src/Adaptive.jsx`, `dashboard/src/Website.jsx` and `dashboard/test/adaptive.test.mjs` hold a separator dot (byte 0xB7) that is not UTF-8. The dashboard shows a replacement character there. Save the files as UTF-8 and build the dashboard again.

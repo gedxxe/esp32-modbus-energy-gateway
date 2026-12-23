@@ -42,6 +42,7 @@ The stack sizes are in the [memory tables](#memory). These rules hold for the ta
 - The storage task writes, reads back and compares each setting and record before it reports success.
 - A storage answer that never arrives expires after 30 seconds, so that one lost answer cannot block a record forever.
 - The task watchdog supervises the radio task.
+- The Arduino main loop only runs the serial console. It is on core 1, because the board definition of PlatformIO sets `ARDUINO_RUNNING_CORE=1`. The option for core 0 in `sdkconfig.adaptive.ini` has no effect on it.
 
 ### Storage layout
 
