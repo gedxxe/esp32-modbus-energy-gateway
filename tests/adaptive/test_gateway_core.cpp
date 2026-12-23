@@ -2222,14 +2222,15 @@ static void failingBesideRefusedTests() {
 static void fullRingTests() {
   using namespace website;
   static Outbox box;
-  const struct { int status; const char *code; uint32_t bad; } cases[] = {
-      {500, "", 1}, {0, "", 1}, {400, "INVALID_INPUT", 1}, {400, "INVALID_INPUT", 100}, {425, "IOT_EVENT_TOO_EARLY", 100}};
+  const struct { int status; const char *code; uint32_t bad; uint16_t nodes; } cases[] = {
+      {500, "", 1, 1}, {0, "", 1, 1}, {400, "INVALID_INPUT", 1, 1}, {400, "INVALID_INPUT", 100, 1}, {425, "IOT_EVENT_TOO_EARLY", 100, 1},
+      {500, "", 100, 1}, {500, "", 100, 8}, {0, "", 100, 8}};
   for (const auto &c : cases) {
     MemoryFile f;
     CHECK(box.begin(f, 256) == nullptr);
     uint32_t number = 0;
     while (number < 192) {
-      const uint16_t node = number < c.bad ? uint16_t(2) : uint16_t(3 + number % 8);
+      const uint16_t node = number < c.bad ? uint16_t(2 + number % c.nodes) : uint16_t(100 + number % 8);
       CHECK(box.admit(stored(node, bytes(gasNumber(number++)))) == Admit::STORED);
     }
     ForwardingHolds holds;
@@ -2257,8 +2258,9 @@ static void fullRingTests() {
           holds.moved(stuck[i], copy);
       if (window.count && retry.ready(now)) {
         const StoredRecord r = window.rows[0];
-        const int answer = r.client == 2 ? c.status : 201;
-        const Verdict v = judge(holds, streak, r, delivery(answer, r.client == 2 ? c.code : "", r.client == 2 ? "" : "event", "event"),
+        const bool taken = r.client >= 100;
+        const int answer = taken ? 201 : c.status;
+        const Verdict v = judge(holds, streak, r, delivery(answer, taken ? "" : c.code, taken ? "event" : "", "event"),
                                 answer, UINT32_MAX, now);
         if (v.wait) retry.retry(now, v.minimum);
         else retry.reset();
@@ -2273,9 +2275,9 @@ static void fullRingTests() {
         release = Outbox::contiguousRelease(release, seq, state.retired);
       }
       intact &= box.consume(release);
-      kept += box.admit(stored(3, bytes(gasNumber(number++)))) == Admit::STORED;
+      if (now % 2 == 0) kept += box.admit(stored(100, bytes(gasNumber(number++)))) == Admit::STORED;
     }
-    CHECK(intact && kept >= 5000 && box.unsent() <= c.bad + 2);
+    CHECK(intact && kept >= 3300 && box.unsent() <= c.bad + 2);
   }
 }
 
