@@ -20,7 +20,7 @@ Where a number comes from: **source** is a limit in the code, **calculated** com
 |---|---|---|---|---|
 | 27 | Outbox survived | `Durable outbox online`; `status`: `outbox_unsent= outbox_used=` | Online, and unsent as before the update | `Durable outbox offline`. Put the old image back |
 | 28 | Boot scan | Time from boot to `Durable outbox online`, old and new image | Less than 5 s longer (estimate; the 512-byte buffer reads more flash) | Longer: note both times and look for the cause before more units are updated |
-| 29 | Idle heap | `heap`: `now free= largest=` | Free at least 50,176 and largest at least 17,396 (source). Expected about 87,000, or 77,000 with 802.1X (calculated) | Below 50,176 between exchanges |
+| 29 | Idle heap | `heap`: `now free= largest=` | Free at least 50,176 and largest at least 17,396 (source). Expected about 80,000 with 802.1X (measured 2026-12-23: 80,096), or 87,000 without (calculated) | Below 50,176 between exchanges |
 | 30 | Exchanges start | `/api/status`: `website.heapSkips`, `website.syncRescues` | `syncRescues` 0, `heapSkips` nearly constant | Both grow |
 | 31 | Clock | `status`: `clock_source= clock_refusals=` | A source is named | No source: set one with `wifi-ntp <host>` |
 | 32 | Records leave | `status`: `outbox_unsent= oldest_age_s=` | Both fall to nearly 0 | `oldest_age_s` keeps growing |
