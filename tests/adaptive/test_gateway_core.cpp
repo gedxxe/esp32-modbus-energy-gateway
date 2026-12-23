@@ -22,6 +22,7 @@
 #include "adaptive/station_sink.h"
 #include "adaptive/uplink_policy.h"
 #include "adaptive/website_contract.h"
+#include "adaptive/website_error.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 #include "web/chunk_writer.h"
@@ -2020,6 +2021,35 @@ static void clockPolicyTests() {
     CHECK(parse(bad) == 0);
 }
 
+static void websiteErrorTests() {
+  using namespace website;
+  char stored[48], line[48];
+  const auto shown = [&](const char *text) {
+    memset(stored, 'x', sizeof(stored));
+    memset(line, 'x', sizeof(line));
+    snprintf(stored, sizeof(stored), "%s", text);
+    serialErrorText(line, stored);
+    return std::string(line);
+  };
+  requestError(stored, sizeof(stored), "sync", 503);
+  serialErrorText(line, stored);
+  CHECK(!strcmp(line, "sync HTTP 503"));
+  requestError(stored, sizeof(stored), "telemetry", 0);
+  serialErrorText(line, stored);
+  CHECK(!strcmp(line, "telemetry connection failed"));
+  CHECK(shown("").empty() && shown("website_refuses_every_record") == "website_refuses_every_record");
+  CHECK(shown("a\" b=\"c\\\r\nOUTPUT: d") == "a? b??c???OUTPUT? d");
+  CHECK(shown("https://192.0.2.1/x") == "https???192.0.2.1?x");
+  CHECK(shown("\xC3\xA9\x7F\t%s") == "?????s");
+  // An array without an end, and a shorter target.
+  memset(stored, 'e', sizeof(stored));
+  serialErrorText(line, stored);
+  CHECK(std::string(line) == std::string(47, 'e'));
+  char small[5];
+  serialErrorText(small, stored);
+  CHECK(!strcmp(small, "eeee"));
+}
+
 int main() {
   codecContract();
   outboxTests();
@@ -2049,6 +2079,7 @@ int main() {
   turnByNodeTests();
   websiteSyncTests();
   serialLineTests();
+  websiteErrorTests();
   heapRefusalTests();
   uplinkPolicyTests();
   blockWaitTests();

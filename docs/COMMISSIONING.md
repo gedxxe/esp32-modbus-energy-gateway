@@ -177,6 +177,8 @@ status
 OUTPUT: phase=receiving initialized=1 driver=0 accepted=12 auth=0 replay=0 archive=1 UTC=unavailable
 ```
 
+With an Adaptive image, the line that shows `website=` ends with `website_error="..."`. It gives the last reason of a failed website request, for example `sync HTTP 503`, and stays after a recovery like **Last error** in the dashboard. `website=` shows the present state. The text never holds the address or a key.
+
 Copy the `status` OUTPUT and dashboard **Diagnostics → Export bounded log** for support. Remove boot access/AP codes if sharing the serial startup transcript. The web interface uses labelled buttons, not a free-form command interpreter.
 
 Read diagnostics in order: initialization/SPI → RF observations → authenticated protocol counters → per-node correlation/session/record durability. RX empty is an observation; wiring, PHY mismatch, interference and module faults are hypotheses requiring further measurements. Firmware does not report node retry counters that v1 never transmits; duplicate arrivals are reported separately. A POLL postponed because CAD detects a busy channel is requeued **before transmission** with its original reserved sequence. An already transmitted POLL that times out is not resent automatically; a new operator request uses a new sequence.

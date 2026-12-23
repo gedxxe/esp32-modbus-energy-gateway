@@ -699,17 +699,21 @@ void adaptiveSerialStatus() {
                 (unsigned long)s.freeInternal, (unsigned long)s.minimumInternal);
   adaptive::website::View site;
   adaptive::website::view(site);
+  char websiteError[sizeof(site.error)];
+  adaptive::website::serialErrorText(websiteError, site.error);
   const auto httpTask = xTaskGetHandle("httpd");
   Serial.printf("OUTPUT: uptime_s=%lu boots=%lu largest=%lu station=%d psk_configured=%d clock=%d website=%s "
                 "site_sync=%lu site_forward=%lu radio_rx=%lu radio_frames=%lu "
-                "radio_stack_min=%u storage_stack_min=%u website_stack_min=%u http_stack_min=%u loop_stack_min=%u\n",
+                "radio_stack_min=%u storage_stack_min=%u website_stack_min=%u http_stack_min=%u loop_stack_min=%u "
+                "website_error=\"%s\"\n",
                 static_cast<unsigned long>(millis() / 1000), static_cast<unsigned long>(s.bootCount),
                 static_cast<unsigned long>(s.largestInternal), int(site.staConnected), int(site.wifiConfigured),
                 int(site.clockReady), site.state,
                 static_cast<unsigned long>(site.lastSync), static_cast<unsigned long>(site.lastForward),
                 static_cast<unsigned long>(s.link.rxPackets), static_cast<unsigned long>(s.link.frame),
                 unsigned(s.radioStackMin), unsigned(s.storage.stackMin), unsigned(site.stackMin),
-                httpTask ? unsigned(uxTaskGetStackHighWaterMark(httpTask)) : 0, unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+                httpTask ? unsigned(uxTaskGetStackHighWaterMark(httpTask)) : 0, unsigned(uxTaskGetStackHighWaterMark(nullptr)),
+                websiteError);
   const auto measured = [](uint32_t bytes) {
     return bytes == adaptive::website::kHeapUnmeasured ? -1L : long(bytes);
   };

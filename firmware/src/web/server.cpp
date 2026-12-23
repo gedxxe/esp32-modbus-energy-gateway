@@ -20,6 +20,7 @@
 #include "adaptive/pairing_assignments.h"
 #include "adaptive/runtime.h"
 #include "adaptive/website.h"
+#include "adaptive/website_error.h"
 #include "adaptive/uplink_serial.h"
 #include "board/reference.h"
 #endif

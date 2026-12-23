@@ -8,6 +8,7 @@
 #include "adaptive/tls_budget.h"
 #include "adaptive/uplink.h"
 #include "adaptive/website_endpoint.h"
+#include "adaptive/website_error.h"
 #include "adaptive/website_heap.h"
 #include "adaptive/website_sync.h"
 
@@ -513,8 +514,7 @@ void forwardState(uint16_t node, const char *state) {
 }
 void httpError(const char *operation, int status) {
   Lock lock;
-  if (status > 0) snprintf(published.error, sizeof(published.error), "%s HTTP %d", operation, status);
-  else snprintf(published.error, sizeof(published.error), "%s connection failed", operation);
+  requestError(published.error, sizeof(published.error), operation, status);
 }
 bool enqueueSettings(std::unique_ptr<SettingsUpdate> update) {
   if (!mutex || !update) return false;
