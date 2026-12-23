@@ -5,7 +5,7 @@
  "core1": "Core 1: LoRa radio and console",
  "captions": {
   "map": "Fig. 1. Address map of the internal RAM of the ESP32-S3 with the Gateway firmware, to scale. SRAM1 is one memory with two addresses, so program code placed in IRAM reduces the data RAM. One allocation cannot span two heap areas.",
-  "blocks": "Fig. 2. Use of the 512 KiB SRAM and the RTC fast heap, grouped by the core that uses each block. Static sizes come from the linked firmware, stacks and queues from the source. The free heap is calculated from the bench value of version 0.2.2 and still needs a board measurement.",
+  "blocks": "Fig. 2. Use of the 512 KiB SRAM and the RTC fast heap, grouped by the core that uses each block. Static sizes come from the linked firmware, stacks and queues from the source. The free heap was measured on a bench board with version 0.3.1 and an enterprise Wi-Fi login (802.1X).",
   "cores": "Fig. 3. Tasks of the two cores with their stacks, and the memory through which the cores exchange data. Arrows show the direction of the data. Every stack is allocated once at start.",
   "overlap": "Fig. 4. Temporary heap users on top of the idle level. A bar that reaches the grey band can exhaust the heap. The left line applies with an enterprise Wi-Fi login state in memory, the right line without. Compare bar E with the right line, because E contains that state. A website exchange, a login started by the Gateway, pairing and provisioning take turns, so two of them never run together.",
   "tls": "Fig. 5. Heap held by the TLS part of one HTTPS session with one POST request. Measured on a computer with the pinned SDK sources, its heap allocator and the board configuration. The horizontal axis counts allocator calls, not time."
@@ -16,9 +16,9 @@
   "id": "tabel kartu dan node, supaya tidak memakai RAM utama"
  },
  "idle": {
-  "low": 77000,
+  "low": 80096,
   "high": 87000,
-  "class": "calculated"
+  "class": "left measured, right calculated"
  },
  "fieldPeak": {
   "bytes": 50000,

@@ -39,7 +39,7 @@ The heap has four separate areas. One allocation has to fit into one of them, so
 
 <p align="center"><img src="assets/memory-blocks.svg" alt="Blocks of the internal RAM with areas proportional to their size, grouped by core 0, core 1, both cores, SDK, code, unattributed heap and free heap." width="920"></p>
 
-The white hatched block is heap that is in use but not assigned to an owner. The Wi-Fi driver is a closed library and does not report its allocations. The firmware does not hide this rest.
+The white hatched block is heap that is in use but not assigned to an owner. The Wi-Fi driver is a closed library and does not report its allocations. The firmware does not hide this rest. The free heap in this figure was [measured on a bench board](#measured-on-a-bench-board) with 802.1X in use.
 
 ### Static data
 
@@ -168,17 +168,17 @@ The SDK adds the lowest values of the separate heap areas, even when they occurr
 
 ### Measured on a bench board
 
-Measured on 2026-12-23 on one Heltec V3.4 with the image built from `75e559e` (v0.3.1, 802.1X in use), over 26 minutes. All values are bytes from the serial output. The other tables on this page do not use them yet.
+Measured on 2026-12-23 on one Heltec V3.4 with the image built from `75e559e` (v0.3.1, 802.1X in use), over 26 minutes. All values are bytes from the serial output. Fig. 2 and the left line of Fig. 4 use the free heap.
 
 | Value | v0.3.1 | v0.3.0, same board, before the update |
 | --- | ---: | ---: |
 | Free heap between exchanges | 80 096 | 62 340 |
 | Lowest free heap since start | 42 552 | 27 716 |
-| Largest free block | 31 732 | not recorded |
+| Largest free block | 31 732 | 31 732, at 49 s uptime |
 | Lowest value in an enterprise Wi-Fi login | 62 788 | not recorded |
 | Lowest value in a sync (12 syncs) | 42 552 | not recorded |
 
-The free heap, its lowest value and the largest block were the same at minute 5 and minute 25. The calculated idle heap is 77 000 bytes with 802.1X and 87 000 without. The value without 802.1X is not measured.
+The free heap, its lowest value and the largest block were the same at minute 5 and minute 25. Before this run the idle heap with 802.1X was calculated as 77 000 bytes. The value without 802.1X, 87 000 bytes, is still calculated.
 
 | Task | Stack never used, v0.3.1 |
 | --- | ---: |
