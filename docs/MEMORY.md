@@ -166,6 +166,30 @@ Type `heap` on the serial console. It prints the free heap, the largest block, t
 
 The SDK adds the lowest values of the separate heap areas, even when they occurred at different times. A lowest value is therefore a lower bound of the free heap.
 
+### Measured on a bench board
+
+Measured on 2026-12-23 on one Heltec V3.4 with the image built from `75e559e` (v0.3.1, 802.1X in use), over 26 minutes. All values are bytes from the serial output. The other tables on this page do not use them yet.
+
+| Value | v0.3.1 | v0.3.0, same board, before the update |
+| --- | ---: | ---: |
+| Free heap between exchanges | 80 096 | 62 340 |
+| Lowest free heap since start | 42 552 | 27 716 |
+| Largest free block | 31 732 | not recorded |
+| Lowest value in an enterprise Wi-Fi login | 62 788 | not recorded |
+| Lowest value in a sync (12 syncs) | 42 552 | not recorded |
+
+The free heap, its lowest value and the largest block were the same at minute 5 and minute 25. The calculated idle heap is 77 000 bytes with 802.1X and 87 000 without. The value without 802.1X is not measured.
+
+| Task | Stack never used, v0.3.1 |
+| --- | ---: |
+| Radio | 5 980 |
+| Storage | 2 004 |
+| Website | 3 780 |
+| Web server | 8 036 |
+| Main loop | 5 036 |
+
+The Gateway reported `sync_error` in this run, so it sent no records. An upload of records, the worst case of Fig. 4 and a run of 24 hours are therefore still not measured.
+
 ## Keeping this page correct
 
 `docs/memory/budget.json` holds the blocks, `docs/memory/measured.json` the sizes of the last measured build and `docs/memory/tls-session.json` the session curve. `tools/memory_docs.py` draws the figures and fills the tables. It stops when a stack, queue or limit in the source no longer matches the file. After a change of static data, run:

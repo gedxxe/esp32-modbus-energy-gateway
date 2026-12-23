@@ -166,6 +166,30 @@ Ketik `heap` di konsol serial. Gateway mencetak heap bebas, blok terbesar, nilai
 
 SDK menjumlahkan nilai terendah tiap area heap meskipun terjadi pada waktu berbeda. Jadi nilai terendah itu adalah batas bawah heap bebas yang sebenarnya.
 
+### Hasil ukur di board uji
+
+Diukur pada 2026-12-23 di satu Heltec V3.4 dengan image dari `75e559e` (v0.3.1, 802.1X dipakai), selama 26 menit. Semua nilai dalam byte dan berasal dari keluaran serial. Tabel lain di halaman ini belum memakainya.
+
+| Nilai | v0.3.1 | v0.3.0, board yang sama, sebelum update |
+| --- | ---: | ---: |
+| Heap bebas di antara pertukaran data | 80 096 | 62 340 |
+| Heap bebas terendah sejak boot | 42 552 | 27 716 |
+| Blok bebas terbesar | 31 732 | tidak dicatat |
+| Nilai terendah saat login Wi-Fi enterprise | 62 788 | tidak dicatat |
+| Nilai terendah saat sinkronisasi (12 kali) | 42 552 | tidak dicatat |
+
+Heap bebas, nilai terendahnya, dan blok terbesar sama pada menit ke-5 dan menit ke-25. Heap idle hasil hitungan adalah 77 000 byte dengan 802.1X dan 87 000 tanpa 802.1X. Nilai tanpa 802.1X belum diukur.
+
+| Task | Stack yang tidak pernah terpakai, v0.3.1 |
+| --- | ---: |
+| Radio | 5 980 |
+| Penyimpanan | 2 004 |
+| Website | 3 780 |
+| Server web | 8 036 |
+| Loop utama | 5 036 |
+
+Dalam pengujian ini Gateway melaporkan `sync_error`, jadi tidak ada catatan yang terkirim. Karena itu upload catatan, kasus terburuk di Fig. 4, dan pengujian 24 jam belum diukur.
+
 ## Menjaga halaman ini tetap benar
 
 `docs/memory/budget.json` memuat blok, `docs/memory/measured.json` memuat ukuran build terakhir yang diukur, dan `docs/memory/tls-session.json` memuat kurva sesi. `tools/memory_docs.py` menggambar dan mengisi tabel. Skrip berhenti jika stack, antrean, atau batas di kode sumber tidak lagi cocok dengan berkas itu. Setelah data statis berubah, jalankan:

@@ -43,6 +43,23 @@ The current gateway firmware is compiled for **`heltec_wifi_lora_32_V3`** using 
 </details>
 
 <details>
+<summary><b>Measured on a bench board, 2026-12-23</b></summary>
+
+One Heltec V3.4 on a desk, image built from `75e559e` (v0.3.1), 26 minutes, values from the serial output. The numbers refer to the [board checks](BOARD_CHECKS.md).
+
+| Check | Measured | Result |
+|---|---|---|
+| Update of the application only, from v0.3.0 | 802.1X profile, certificate, LoRa network and outbox kept; no restart | Passed |
+| 29, idle heap with 802.1X | 80,096 bytes free, largest block 31,732 | Passed; the limits are 50,176 and 17,396 |
+| Lowest free heap | 42,552 bytes, in a sync | Recorded; v0.3.0 on this board: 27,716 |
+| Stack never used | radio 5,980; storage 2,004; website 3,780; web server 8,036; main loop 5,036 bytes | Recorded |
+| 32, records leave | The Gateway reported `sync_error`; the serial output of this image does not give the reason | **Not proven** |
+
+This run says nothing about uploads, a Modbus meter, radio range or 24 hours of operation. The [memory map](MEMORY.md#measured-on-a-bench-board) compares the heap with the calculated values.
+
+</details>
+
+<details>
 <summary><b>Unverified physical conditions</b></summary>
 
 **Still awaiting actual radios:** Heltec V3.4 gateway/Client electrical supply and antenna checks, RF switch and oscillator confirmation, four-node PTMP throughput under real interference, CAD outcomes, gateway ACK latency, archive durability after sudden power loss, Modbus readings at real meters, and installation-range evidence with walls. Software-only tests must not be cited as physical collision-free or industrial-grade acceptance.
