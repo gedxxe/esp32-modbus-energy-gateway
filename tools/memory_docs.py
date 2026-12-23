@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Memory figures and their numbers.
 
-memory_docs.py                    draw docs/assets/memory-*.svg and fill the tables of
-                                  docs/MEMORY.md and docs/id/MEMORY.md
+memory_docs.py                    draw docs/assets/memory-*.svg and fill the memory
+                                  tables of docs/REFERENCE.md
 memory_docs.py measure ELF MAP    refresh docs/memory/measured.json from a build
 memory_docs.py check ELF MAP      fail when that build no longer matches the file
 
@@ -12,11 +12,12 @@ measurements. Entries with "symbols" take their size from the build. Entries wit
 or queue stops the documentation check.
 This file is the same in the Client and the Gateway repository.
 """
-import html, json, re, struct, sys
+import json, re, struct, sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA, OUT = ROOT / "docs/memory", ROOT / "docs/assets"
+from figures import GROUPS, INK, PAPER, ROOT, RULE, SOFT, Figure, sci, width, write
+
+DATA = ROOT / "docs/memory"
 KIB = 1024
 
 # ESP32-S3 internal memory. Sources: soc/esp32s3/include/soc/soc.h and
@@ -26,123 +27,6 @@ IRAM_LOW, IRAM_START = 0x40370000, 0x40374000
 DRAM_LOW, ROM_AREA, DRAM_HIGH = 0x3FC88000, 0x3FCE9710, 0x3FCF0000
 SEPARATE_END, DRAM_END = 0x3FCF8000, 0x3FD00000
 RTC_FAST, RTC_SLOW, RTC_SIZE = 0x600FE000, 0x50000000, 8 * KIB
-
-INK, SOFT, RULE, PAPER = "#111111", "#4d4d4d", "#8a8a8a", "#ffffff"
-# Fill, line. Blue, orange and green pass the colour vision check as a set; the
-# hatches keep the groups apart in a black and white print.
-GROUPS = {
-    "core0": ("#d6e6fa", "#1f64b5", "Core 0 only"),
-    "core1": ("#fcdfd0", "#b9501c", "Core 1 only"),
-    "both": ("#cdeedd", "#12784f", "Shared by both cores"),
-    "sdk": ("#e9e9ec", "#5b5b66", "SDK: scheduler, Wi-Fi, TCP/IP"),
-    "code": ("#f5f0df", "#7a6a2f", "Program code and caches"),
-    "unknown": ("#ffffff", "#777777", "In use, owner not measured"),
-    "free": ("#ffffff", "#111111", "Free at idle"),
-}
-
-# Advance widths of Times Roman (1/1000 em), used to place and shorten labels.
-W = dict(zip(map(chr, range(32, 127)), (
-    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
-    500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
-    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
-    500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541)))
-
-
-def runs(text):
-    """Split 'H_{free} = 5^{2} *x*' into (text, style) with style '', 'sub', 'sup', 'it'."""
-    out = []
-    for m in re.finditer(r"_\{(.*?)\}|\^\{(.*?)\}|\*(.+?)\*|([^_^*]+|[_^*])", text):
-        style = "sub" if m[1] is not None else "sup" if m[2] is not None else "it" if m[3] is not None else ""
-        out.append((next(g for g in m.groups() if g is not None), style))
-    return out
-
-
-def width(text, size, bold=False):
-    total = 0
-    for part, style in runs(text):
-        total += sum(W.get(c, 560) for c in part) * (0.7 if style in ("sub", "sup") else 1)
-    return total / 1000 * size * (1.06 if bold else 1)
-
-
-def sci(n, unit="B", digits=2):
-    """12345 -> 1.23 x 10^{4} B"""
-    if n < 1000:
-        return f"{n}\u00a0{unit}"
-    e = len(str(abs(int(n)))) - 1
-    m = f"{n / 10 ** e:.{digits}f}"
-    if m.startswith("10"):
-        m, e = f"{1:.{digits}f}", e + 1
-    return f"{m}\u00a0×\u00a010^{{{e}}}\u00a0{unit}".strip("\u00a0")
-
-
-class Figure:
-    def __init__(self, name, w, h, title, caption):
-        self.name, self.w, self.title, self.parts = name, w, title, []
-        self.caption, self.body = caption, h
-        self.lines = self.wrap(caption, 19, w - 80)
-        self.h = h + 26 + 25 * len(self.lines)
-
-    @staticmethod
-    def wrap(text, size, limit, bold=False):
-        lines, line = [], ""
-        for word in text.split(" "):
-            trial = (line + " " + word).strip()
-            if line and width(trial, size, bold) > limit:
-                lines.append(line)
-                line = word
-            else:
-                line = trial
-        return lines + [line]
-
-    def rect(self, x, y, w, h, fill=PAPER, line=INK, lw=1.0, dash="", hatch=None):
-        d = f' stroke-dasharray="{dash}"' if dash else ""
-        self.parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="{fill}" stroke="{line}" stroke-width="{lw}"{d}/>')
-        if hatch:
-            self.parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="url(#{hatch})"/>')
-
-    def line(self, points, color=INK, lw=1.0, dash="", arrow=False):
-        d = f' stroke-dasharray="{dash}"' if dash else ""
-        a = ' marker-end="url(#arrow)"' if arrow else ""
-        self.parts.append(f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in points)}" fill="none" stroke="{color}" stroke-width="{lw}"{d}{a}/>')
-
-    def text(self, x, y, s, size=17, color=INK, bold=False, anchor="start", rotate=None, halo=False):
-        spans, shift = [], 0
-        for part, style in runs(s):
-            step = {"sub": 0.22, "sup": -0.36}.get(style, 0) * size
-            attrs = f' dy="{step - shift:.1f}"' if step != shift else ""
-            shift = step
-            if style in ("sub", "sup"):
-                attrs += f' font-size="{size * 0.7:.1f}"'
-            if style == "it":
-                attrs += ' font-style="italic"'
-            spans.append(f"<tspan{attrs}>{html.escape(part)}</tspan>" if attrs else html.escape(part))
-        more = ' font-weight="700"' if bold else ""
-        if anchor != "start":
-            more += f' text-anchor="{anchor}"'
-        if rotate is not None:
-            more += f' transform="rotate({rotate} {x:.1f} {y:.1f})"'
-        if halo:
-            more += f' stroke="{PAPER}" stroke-width="4" paint-order="stroke"'
-        self.parts.append(f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{color}"{more}>{"".join(spans)}</text>')
-
-    def save(self):
-        y = self.body + 26
-        self.line([(40, self.body), (self.w - 40, self.body)], RULE, 0.8)
-        for n, line in enumerate(self.lines):
-            self.text(40, y + 25 * n, line, 19)
-        plain = lambda s: re.sub(r"_\{(.*?)\}|\^\{(.*?)\}|\*(.+?)\*", lambda m: m[1] or m[2] or m[3], s)
-        hatches = "".join(
-            f'<pattern id="{i}" width="{s}" height="{s}" patternUnits="userSpaceOnUse" patternTransform="rotate({a})"><line x1="0" y1="0" x2="0" y2="{s}" stroke="{c}" stroke-width="{lw}"/></pattern>'
-            for i, s, a, c, lw in (("h45", 9, 45, "#7a6a2f", 0.8), ("h135", 9, 135, "#5b5b66", 0.8), ("used0", 6, 45, "#1f64b5", 1.6), ("used1", 6, 135, "#b9501c", 1.6), ("unk", 12, 45, "#b0b0b0", 0.8)))
-        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {self.w} {self.h}" width="{self.w}" height="{self.h}" role="img" aria-labelledby="t d" '
-               f'''font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif">'''
-               f'<title id="t">{html.escape(plain(self.title))}</title><desc id="d">{html.escape(plain(self.caption))}</desc>'
-               f'<defs>{hatches}<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="{INK}"/></marker></defs>'
-               f'<rect width="{self.w}" height="{self.h}" fill="{PAPER}"/>' + "".join(self.parts) + "</svg>\n")
-        path = OUT / f"memory-{self.name}.svg"
-        if not path.exists() or path.read_text(encoding="utf-8") != svg:
-            path.write_text(svg, encoding="utf-8", newline="\n")
-
 
 # --- numbers from a build ---------------------------------------------------
 
@@ -218,7 +102,7 @@ def measure(elf, linker_map, symbols):
 
 def address_map(m, b):
     scale = 1.62 / KIB
-    f = Figure("map", 1200, 1010, f"Internal RAM of the {b['name']}", b["captions"]["map"])
+    f = Figure("memory-map", 1200, 1010, f"Internal RAM of the {b['name']}", b["captions"]["map"])
     x, w, y = 390, 330, 70
     f.text(x + w / 2, 40, "Internal SRAM, 512 KiB", 21, bold=True, anchor="middle")
     f.text(x - 14, 40, "Data bus", 16, SOFT, anchor="end")
@@ -306,7 +190,7 @@ def rows_of(m, b):
 def blocks(m, b):
     known = rows_of(m, b)
     total = sum(n for rows in known.values() for _, n in rows)
-    f = Figure("blocks", 1200, 1130, f"Use of the internal RAM of the {b['name']}", b["captions"]["blocks"])
+    f = Figure("memory-blocks", 1200, 1130, f"Use of the internal RAM of the {b['name']}", b["captions"]["blocks"])
     left, span, y = 150, 1010, 50
     per = 980 / total  # pixels of height for one byte over the full width
     f.text(left, 32, "Every block has an area proportional to its size. The list below follows each row from left to right, including blocks too narrow for a number.", 17, SOFT)
@@ -366,7 +250,7 @@ def cores(m, b):
     left, right, either, shared = pick("0"), pick("1"), pick("any"), b["shared"]
     row, step, top = 46, 62, 92
     rows = max(len(left), len(right) + (len(either) + 1.6 if either else 0))
-    f = Figure("cores", 1200, int(top + max(rows * row, len(shared) * step) + 18), f"Tasks and stacks of the {b['name']} on both cores", b["captions"]["cores"])
+    f = Figure("memory-cores", 1200, int(top + max(rows * row, len(shared) * step) + 18), f"Tasks and stacks of the {b['name']} on both cores", b["captions"]["cores"])
     scale = 154 / 16384
 
     def panel(x, title, tasks, y):
@@ -406,7 +290,7 @@ def cores(m, b):
 def overlap(m, b):
     o = b["overlap"]
     rows = o["cases"]
-    f = Figure("overlap", 1200, 116 + 74 * len(rows) + 62, f"Temporary heap use of the {b['name']} against the free heap", b["captions"]["overlap"])
+    f = Figure("memory-overlap", 1200, 116 + 74 * len(rows) + 62, f"Temporary heap use of the {b['name']} against the free heap", b["captions"]["overlap"])
     left, right = 330, 1040
     top = o["axis"]
     px = lambda n: left + (right - left) * n / top
@@ -441,7 +325,7 @@ def overlap(m, b):
             u = o["users"][user]
             fill, edge, _ = GROUPS[u["group"]]
             f.rect(px(x), y, px(x + u["bytes"]) - px(x), 34, fill, edge, 1.1, hatch=u.get("hatch"))
-            f.text((px(x) + px(x + u["bytes"])) / 2, y + 23, u["key"], 17, anchor="middle", bold=True, halo=bool(u.get("hatch")))
+            f.text((px(x) + px(x + u["bytes"])) / 2, y + 23, u["key"], 17, anchor="middle", bold=True, halo=True)
             x += u["bytes"]
             seen[user] = True
         f.text(f.w - 40, y + 23, sci(x), 17, anchor="end")
@@ -454,7 +338,7 @@ def overlap(m, b):
 
 def tls(b):
     t = json.loads((DATA / "tls-session.json").read_text(encoding="utf-8"))
-    f = Figure("tls", 1200, 540, "Heap use of one HTTPS session", b["captions"]["tls"])
+    f = Figure("memory-tls", 1200, 540, "Heap use of one HTTPS session", b["captions"]["tls"])
     left, right, y0, y1 = 90, 1150, 56, 480
     top = 25000
     py = lambda n: y1 - (y1 - y0) * n / top
@@ -482,53 +366,53 @@ def tls(b):
     f.save()
 
 
-TEXT = {
-    "en": {"file": "docs/MEMORY.md", "head": ("Block", "Bytes", "Core", "Used for", "Source of the number"),
-           "area": ("Area", "Bytes", "Notes"),
-           "areas": ("Program code in RAM", "Static data", "Heap area 1, main RAM", "Heap area 2, reused boot ROM area",
-                     "Heap area 3, separate SRAM", "Heap area 4, RTC fast RAM", "RTC slow RAM, in use", "Caches"),
-           "notes": ("code that must run while flash is busy", "`.data` and `.bss`", "largest area", "", "", "no DMA", None,
-                     "16 KiB instructions, 32 KiB data"),
-           "core": {"core0": "0", "core1": "1", "both": "0 and 1", "sdk": "SDK"},
-           "evidence": {"elf": "linked firmware", "source": "source code", "field": "field", "bench": "bench board",
-                        "host": "computer", "estimate": "estimate", "calculated": "calculated"}},
-    "id": {"file": "docs/id/MEMORY.md", "head": ("Blok", "Byte", "Core", "Dipakai untuk", "Asal angka"),
-           "area": ("Area", "Byte", "Catatan"),
-           "areas": ("Kode program di RAM", "Data statis", "Area heap 1, RAM utama", "Area heap 2, bekas area boot ROM",
-                     "Area heap 3, SRAM terpisah", "Area heap 4, RAM cepat RTC", "RAM lambat RTC, terpakai", "Cache"),
-           "notes": ("kode yang harus tetap jalan saat flash sibuk", "`.data` dan `.bss`", "area terbesar", "", "", "tanpa DMA", None,
-                     "16 KiB instruksi, 32 KiB data"),
-           "core": {"core0": "0", "core1": "1", "both": "0 dan 1", "sdk": "SDK"},
-           "evidence": {"elf": "firmware hasil link", "source": "kode sumber", "field": "lapangan", "bench": "board uji",
-                        "host": "komputer", "estimate": "perkiraan", "calculated": "hitungan"}},
-}
+AREAS = (("Program code in RAM", "code that must run while flash is busy"), ("Static data", "`.data` and `.bss`"),
+         ("Heap area 1, main RAM", "largest area"), ("Heap area 2, reused boot ROM area", ""), ("Heap area 3, separate SRAM", ""),
+         ("Heap area 4, RTC fast RAM", "no DMA"), ("RTC slow RAM, in use", None), ("Caches", "16 KiB instructions, 32 KiB data"))
+CORES = {"core0": "0", "core1": "1", "both": "0 and 1", "sdk": "SDK"}
+EVIDENCE = {"elf": "linked firmware", "source": "source code", "field": "field", "bench": "bench board", "host": "computer",
+            "estimate": "estimate", "calculated": "calculated"}
 
 
 def tables(m, b):
-    """Fill <!-- memory:NAME --> ... <!-- /memory --> in both languages."""
+    """Fill <!-- memory:NAME --> ... <!-- /memory --> in the reference."""
     size = lambda item: item.get("bytes") or item["stack"]
     number = lambda n: f"{n:,}".replace(",", "\u202f")
 
-    def table(name, t):
+    def table(name):
         if name == "areas":
             sizes = (m["code"], m["data"] + m["bss"], *m["heap"], m["rtcSlowStatic"], 48 * KIB)
-            head, rows = t["area"], [(a, number(n), b["rtcSlow"][t["lang"]] if note is None else note) for a, n, note in zip(t["areas"], sizes, t["notes"])]
+            head, rows = ("Area", "Bytes", "Notes"), [(area, number(n), b["rtcSlow"]["use"] if note is None else note) for (area, note), n in zip(AREAS, sizes)]
         else:
-            head, rows = t["head"], []
+            head, rows = ("Block", "Bytes", "Core", "Used for", "Source of the number"), []
             for i in sorted(b[name], key=lambda i: -size(i)):
-                core = i["core"].replace("any", t["core"]["both"]) if "core" in i else t["core"][i["group"]]
-                rows.append((i["name"], number(size(i)), core, i["use"][t["lang"]], t["evidence"][i["evidence"]]))
+                core = i["core"].replace("any", CORES["both"]) if "core" in i else CORES[i["group"]]
+                rows.append((i["name"], number(size(i)), core, i["use"], EVIDENCE[i["evidence"]]))
         rule = "|".join(" ---: " if n == 1 else " --- " for n in range(len(head)))
         return "\n".join(["| " + " | ".join(head) + " |", f"|{rule}|", *("| " + " | ".join(row) + " |" for row in rows)])
 
-    for lang, t in TEXT.items():
-        path = ROOT / t["file"]
-        if path.exists():
-            old = path.read_text(encoding="utf-8")
-            new = re.sub(r"(<!-- memory:(\w+) -->\n).*?(<!-- /memory -->)",
-                         lambda k: f"{k[1]}\n{table(k[2], dict(t, lang=lang))}\n\n{k[3]}", old, flags=re.S)
-            if new != old:
-                path.write_text(new, encoding="utf-8", newline="\n")
+    path = ROOT / "docs/REFERENCE.md"
+    write(path, re.sub(r"(<!-- memory:(\w+) -->\n).*?(<!-- /memory -->)", lambda k: f"{k[1]}\n{table(k[2])}\n\n{k[3]}",
+                       path.read_text(encoding="utf-8"), flags=re.S))
+
+
+def draw():
+    """Figures and tables from the stored numbers. Stops when a stack or queue in the source changed."""
+    b = json.loads((DATA / "budget.json").read_text(encoding="utf-8"))
+    for item in b["tasks"] + b["queues"] + b["heap"] + b["static"] + b.get("optional", []) + list(b["overlap"]["users"].values()):
+        if "check" in item and item["check"][1] not in (ROOT / item["check"][0]).read_text(encoding="utf-8"):
+            sys.exit(f"docs/memory/budget.json: '{item['check'][1]}' is no longer in {item['check'][0]}")
+    m = json.loads((DATA / "measured.json").read_text(encoding="utf-8"))
+    for item in b["static"] + b["queues"] + b["shared"]:
+        if "symbols" in item:  # a queue holds copies of an object that also exists as static data
+            item["bytes"] = item.get("slots", 1) * sum(m["symbols"][n] for n in item["symbols"])
+    address_map(m, b)
+    blocks(m, b)
+    cores(m, b)
+    overlap(m, b)
+    tls(b)
+    tables(m, b)
+
 
 
 def main():
@@ -547,19 +431,7 @@ def main():
             sys.exit(f"docs/memory/measured.json is out of date (file, build): {drift}")
         print("Memory documentation matches the build")
         return
-    for item in b["tasks"] + b["queues"] + b["heap"] + b["static"] + b.get("optional", []) + list(b["overlap"]["users"].values()):
-        if "check" in item and item["check"][1] not in (ROOT / item["check"][0]).read_text(encoding="utf-8"):
-            sys.exit(f"docs/memory/budget.json: '{item['check'][1]}' is no longer in {item['check'][0]}")
-    m = json.loads((DATA / "measured.json").read_text(encoding="utf-8"))
-    for item in b["static"] + b["queues"] + b["shared"]:
-        if "symbols" in item:  # a queue holds copies of an object that also exists as static data
-            item["bytes"] = item.get("slots", 1) * sum(m["symbols"][n] for n in item["symbols"])
-    address_map(m, b)
-    blocks(m, b)
-    cores(m, b)
-    overlap(m, b)
-    tls(b)
-    tables(m, b)
+    draw()
 
 
 if __name__ == "__main__":

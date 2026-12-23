@@ -23,7 +23,8 @@ SECRET_PATTERNS = (
 )
 SENSITIVE_NAMES = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:\.[^/]+)?|\.netrc|id_rsa|id_ed25519|secrets|credentials)"
-    r"(?:$|/)|\.(?:p12|pfx|key|pem|elf)$"
+    r"(?:$|/)|\.(?:p12|pfx|key|pem|elf|local\.h)$|"
+    r"(?:^|/)(?:gateway_credentials[^/]*\.json|client-\d+\.csv)$"
 )
 # A known test vector is public by design. Its bytes are not a production key.
 TEST_VECTOR_PATHS = {"docs/lora-v1-vector.json", "tests/native.cpp", "tools/check_lora.py"}

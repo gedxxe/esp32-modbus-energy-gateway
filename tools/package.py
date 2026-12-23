@@ -1,6 +1,9 @@
 """Build a release from the exact tracked source and compiled Heltec V3.4 (ESP32-S3) images.
 
-    python tools/package.py [--env heltec_v3|heltec_v3_adaptive|heltec_v3_adaptive_rotation]
+    python tools/package.py [--verify]
+
+The environment variable GATEWAY_RELEASE_ENV selects the image: heltec_v3
+(default), heltec_v3_adaptive or heltec_v3_adaptive_rotation.
 
 ELF/debug symbols are deliberately excluded: they may contain absolute paths
 from the machine that built them. The packaged LittleFS image is for INITIAL
@@ -60,7 +63,7 @@ def metadata(source: list[Path]) -> dict:
         "platform": lock["platform"],
         "libraries": lock["shared_libraries"],
         "protocol": lock["contract"],
-        "flash_bytes": 4194304,
+        "flash_bytes": 8388608,
         "hardware_tested": False,
         "deployment": "UNTESTED: bench and four-node PTMP validation required",
         "safety": "Do not upload littlefs.bin on an installed gateway; archives are overwritten. Preserve gw_nvs at 0xE000.",
