@@ -1,0 +1,30 @@
+# Current state
+
+Last updated: 24 December 2026. Only what is true today and what is open. Replace old facts here. History is in `git log` and [CHANGELOG.md](../CHANGELOG.md).
+
+## Versions
+
+- `main` is `LoraExperimentalv0.3.2`, merged on 23 December 2026 (`67da2b6`). CI passed on that commit.
+- The firmware still names itself `LoraExperimental v0.3.1`. v0.3.2 changed documents, one host test and an unused script. The browser flasher also shows v0.3.1.
+- Vendored: Adaptive-LoRa `c95ee94` (0.3.0-alpha.1, wire v7) and the Client contract `8da957c`. The browser flasher builds the Client from that same commit.
+- In work: shorter documents, figures from the source and `tools/check_docs.py`. No firmware change.
+
+## Measured on a board
+
+On 23 December 2026, v0.3.1 ran on one bench unit without a Client, for 26 minutes, and the final image for 4 minutes. The update of the application kept the stored data. Idle heap was 80,096 bytes free with a largest block of 31,732. The lowest free heap was 42,552 bytes. The website answered 503, because its Gateway route was not enabled, so no upload was proven.
+
+## Not proven on hardware
+
+- A record from a Client over LoRa and the Gateway to the website, with a real meter.
+- 24 hours of operation with all functions active.
+- Power cuts during uploads and during a move of records in the outbox.
+- Several Clients in the factory, radio range and collisions.
+- The duration of a storage pass that moves records, and the time server from DHCP on the site network.
+
+The [board checks](../docs/MANUAL.md#9-checks-on-a-board) are open: first hour 27 to 32, 24 hours 33 to 35, faults 36 to 44, 46 and 47. Write the results with date, image and unit into the [evidence](../docs/REFERENCE.md#evidence).
+
+## Next
+
+1. Enable the Gateway route on the website. This changes production and needs the owner.
+2. Do the first hour of the checks on a bench unit with one Client.
+3. Change no heap limit and no stack before the 24-hour check is measured.
