@@ -541,7 +541,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           <div className="device-dot" />
           <b>Heltec V3.4</b>
           <small>
-            ESP32-S3 · SX1262 915 MHz
+            ESP32-S3 · SX1262 863–928 MHz
             <br />
             Wire v{view.wire} · schedule {view.schedule} · {view.scheduler}
             <br />
