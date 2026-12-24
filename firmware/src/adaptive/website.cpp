@@ -370,7 +370,10 @@ class BindingStage {
  private:
   bool copyPrefix() {
     staged_ = LittleFS.open(kBindingTemp, "w");
-    if (!staged_) return false;
+    if (!staged_) {
+      suspectOutboxFiles();
+      return false;
+    }
     if (offset_ && (!prior_ || !prior_.seek(0))) return false;
     auto &chunk = scratch.io;
     for (size_t copied = 0; copied < offset_;) {
@@ -423,6 +426,11 @@ bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
     return false;
   out.loaded = true;
   return true;
+}
+bool activateBindings() {
+  if (LittleFS.rename(kBindingTemp, kBindingFile)) return true;
+  suspectOutboxFiles();
+  return false;
 }
 bool candidateLocked(unsigned index, Card &out) {
   if (!published.online) return false;
@@ -1734,8 +1742,10 @@ void storageInit() {
       File stage = LittleFS.open(kBindingTemp, "w");
       if (stage && stage.write(legacy.data.get(), n) == n) {
         stage.close();
-        if (loadBindingIndex(kBindingTemp, scope, cached) && !LittleFS.rename(kBindingTemp, kBindingFile))
+        if (loadBindingIndex(kBindingTemp, scope, cached) && !activateBindings())
           cached = {};
+      } else if (!stage) {
+        suspectOutboxFiles();
       }
     }
   }
@@ -2113,7 +2123,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     Lock lock;
     cachePending = false;
     if (cacheRevision == revision) {
-      if (intact && (!persist.changed || LittleFS.rename(kBindingTemp, kBindingFile))) {
+      if (intact && (!persist.changed || activateBindings())) {
         if (!persist.changed) verified.profiles = bindings.profiles;
         bindings = verified;
         candidates = std::move(persist.candidates);

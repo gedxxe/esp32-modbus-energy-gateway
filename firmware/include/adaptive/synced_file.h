@@ -5,6 +5,7 @@
 // fsync(). After a failed commit LittleFS still shows the new bytes through the
 // open handle, so a readback passes, and a power loss takes back a record that
 // was already acknowledged. Pure C++17 for the native tests.
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -53,6 +54,30 @@ class SyncedFile {
   Commit commit_;
   FILE *file_ = nullptr;
   size_t size_ = 0;
+};
+
+// The two outbox files, which stay open. LittleFS can report a change of a
+// directory as failed although the flash holds it. It then no longer keeps the
+// open files of that directory up to date: a later write succeeds and stores
+// nothing, or changes the entry of another file. So after any failed change in
+// the directory both files are closed and opened again before the next access.
+struct KeptFiles {
+  explicit KeptFiles(SyncedFile::Commit commit) : ring(commit), state(commit) {}
+  SyncedFile ring, state;
+
+  void suspect() { suspect_.store(true); }  // any task
+  bool changed(bool ok) {
+    if (!ok) suspect();
+    return ok;
+  }
+  void refresh() {  // owner of the files, before each access
+    if (!suspect_.exchange(false)) return;
+    ring.close();
+    state.close();
+  }
+
+ private:
+  std::atomic<bool> suspect_{false};
 };
 
 }  // namespace gw::adaptive

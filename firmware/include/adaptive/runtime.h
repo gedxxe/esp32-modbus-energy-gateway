@@ -96,6 +96,8 @@ struct CommandResult {
 // hardware RNG has RF entropy (esp_fill_random).
 bool start();
 void wakeWebsiteStorage();
+// A change in the directory of the outbox failed, see KeptFiles.
+void suspectOutboxFiles();
 bool status(GatewayStatus &out);
 bool status(NetworkStatus &out);
 // Copies one registry position under the snapshot lock.

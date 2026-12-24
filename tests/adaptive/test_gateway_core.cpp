@@ -399,6 +399,30 @@ static void failedCommitTests() {
   CHECK(!file.ring && !file.ring.write(0, slot, 1) && !file.ring.read(0, slot, 1));
 }
 
+// A failed change can leave LittleFS with open handles that no longer belong to
+// their file. Later writes then succeed and store nothing.
+static void keptFileTests() {
+  constexpr const char *path = "outbox-kept-test.tmp";
+  KeptFiles files([](FILE *) { return commits; });
+  uint8_t one = 1;
+  CHECK(files.ring.open(path, "w+b") && files.state.open(path, "r+b"));
+  files.refresh();
+  CHECK(files.ring && files.state);  // nothing failed, so the handles stay
+  commits = false;
+  CHECK(!files.changed(files.ring.write(0, &one, 1)));
+  commits = true;
+  files.refresh();
+  CHECK(!files.ring && !files.state);  // both: the file of the failed change does not matter
+  CHECK(files.ring.open(path, "r+b"));
+  CHECK(files.changed(files.ring.write(0, &one, 1)));
+  files.refresh();
+  CHECK(files.ring);
+  files.suspect();  // the website task saw a failed change
+  files.refresh();
+  CHECK(!files.ring);
+  std::remove(path);
+}
+
 // Storage pass of the firmware, reduced to nodes that cannot deliver.
 static uint32_t storagePass(Outbox &box, uint16_t stuckNode, uint16_t lastStuckNode = 0) {
   uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
@@ -2608,6 +2632,7 @@ int main() {
   stuckNodeTests();
   outboxStartTests();
   failedCommitTests();
+  keptFileTests();
   moveCostTests();
   interruptedMoveTests();
   damagedStateTests();
