@@ -38,7 +38,7 @@ Each decision that still applies, by topic. The date is the day it was decided o
 - `D2` (2026-12-14) The same identity with other bytes is a conflict. It is refused and never overwrites the stored record.
 - `D3` (2026-12-14) Telemetry stays in RAM. It is not a stored record.
 - `D4` (2026-12-22) A failed open is repeated every 60 seconds and never formats. Only a partition that is erased completely is formatted.
-- `D5` (2026-12-22) A slot counts as lost only after three failed reads: across two boots, or in one boot when the failures last a day. A failed file access never leads to a write.
+- `D5` (2026-12-22) A slot counts as lost only after three failed reads: across two boots, or in one boot when the failures last a day. A failed file access never leads to a write into the file. After an hour of failures the files are replaced by verified copies, but never when an unsent record cannot be read (2026-12-24).
 - `D6` (2026-12-22) A node is refused when half of the ring holds its unsent records, and earlier when three quarters of the ring are unsent. Records behind a blocked one can move to the end of the ring. The last 8 slots are reserved for this.
 - `D7` The wire-v1 archive holds 64 records that are never changed or merged. A full or damaged archive refuses new ones visibly.
 

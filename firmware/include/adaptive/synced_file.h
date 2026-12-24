@@ -5,9 +5,11 @@
 // fsync(). After a failed commit LittleFS still shows the new bytes through the
 // open handle, so a readback passes, and a power loss takes back a record that
 // was already acknowledged. Pure C++17 for the native tests.
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace gw::adaptive {
 
@@ -53,6 +55,46 @@ class SyncedFile {
   Commit commit_;
   FILE *file_ = nullptr;
   size_t size_ = 0;
+};
+
+// Copies a file in units of at most 64 bytes. A unit that cannot be read becomes
+// zeros when its bit in `needed` is clear and stops the copy when it is set.
+template <class Read, class Write>
+bool copyUnits(size_t size, size_t unit, const uint8_t *needed, Read &&read, Write &&write) {
+  uint8_t bytes[64];
+  if (!unit || unit > sizeof(bytes) || size % unit) return false;
+  for (size_t i = 0; i < size / unit; ++i) {
+    if (!read(i * unit, bytes, unit)) {
+      if (needed[i / 8] >> (i % 8) & 1) return false;
+      memset(bytes, 0, unit);
+    }
+    if (!write(i * unit, bytes, unit)) return false;
+  }
+  return true;
+}
+
+// The two outbox files, which stay open. LittleFS can report a change of a
+// directory as failed although the flash holds it. It then no longer keeps the
+// open files of that directory up to date: a later write succeeds and stores
+// nothing, or changes the entry of another file. So after any failed change in
+// the directory both files are closed and opened again before the next access.
+struct KeptFiles {
+  explicit KeptFiles(SyncedFile::Commit commit) : ring(commit), state(commit) {}
+  SyncedFile ring, state;
+
+  void suspect() { suspect_.store(true); }  // any task
+  bool changed(bool ok) {
+    if (!ok) suspect();
+    return ok;
+  }
+  void refresh() {  // owner of the files, before each access
+    if (!suspect_.exchange(false)) return;
+    ring.close();
+    state.close();
+  }
+
+ private:
+  std::atomic<bool> suspect_{false};
 };
 
 }  // namespace gw::adaptive
