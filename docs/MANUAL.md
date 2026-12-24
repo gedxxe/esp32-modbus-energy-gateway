@@ -133,19 +133,20 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 
 ### Open the dashboard and protect it
 
-1. Open the Serial Monitor at 115200 baud and press RESET. The output shows the name of the access point, `Midea-Gateway-` and four characters. The display shows it too.
-2. Connect a phone or laptop to this Wi-Fi. At the first start it is **open** and the dashboard needs no code.
+1. Switch the Gateway on. The display shows the name of the access point, `Midea-Gateway-` and four characters. The line `Wi-Fi pw` above it shows the password, 12 characters without `0`, `1`, `i`, `l` and `o`. Without a display, open the Serial Monitor at 115200 baud and press RESET. The output shows both.
+2. Connect a phone or laptop to this Wi-Fi with this password. The dashboard needs no code yet.
 3. Open `http://192.168.4.1`.
 4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Clear **Use the Wi-Fi password as the access code** and choose a different code. Otherwise everyone who knows the Wi-Fi password can also use the dashboard. Choose **Save access**.
-5. Restart the Gateway at once. The values apply only after a restart. Until then it stays open.
+5. Restart the Gateway at once. The values apply only after a restart. The password on the display then disappears.
 6. Join the Wi-Fi with the new password and log in with the new code.
-7. Save a **new** password and a **new** code in the same way, restart, and join again. The first values crossed an open Wi-Fi, where anyone in range could read them. The second ones cross an encrypted Wi-Fi.
 
-**Only then create the network, add Clients and store Wi-Fi or website credentials.** Anyone in range can use an open Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
+**Only then create the network, add Clients and store Wi-Fi or website credentials.** Until a password is saved, the display shows another one after every start, and anyone who reads it can use the Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
-If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
+The Gateway limits how often a code can be tried: one try every 20 seconds for each phone or computer, and at most 3 in a row after a pause. The first try counts from the moment when the page opened. The login page waits by itself and sends the code again. A page that is already logged in continues to work, also after a restart of the Gateway, when it waits up to 20 seconds.
 
-If the saved values cannot be read, the Gateway does not open. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
+If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the first setup begins again with a password on the display. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
+
+If the saved values cannot be read, the first setup does not begin. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
 
 ### Create the network
 
@@ -224,7 +225,7 @@ The file names the endpoint, for example `https://example.invalid/api/iot-gatewa
 
 **Dashboard, Website, Factory Wi-Fi:** enter network name and password, then choose **Save Wi-Fi**. **Forget factory Wi-Fi** removes them.
 
-The local access point changes to the channel of the factory network.
+The local access point changes to the channel of the factory network. The Gateway passes no traffic between the two networks.
 
 ### WPA2-Enterprise
 
@@ -282,7 +283,7 @@ The dashboard has the languages English and Indonesian. The button **EN / ID** c
 
 Capture times come from the clock of the Client and are shown in WIB. Reception times are ages measured by the Gateway.
 
-The display shows the radio state, frequency, network, Clients that are online, website state, access point, address and uptime. It changes between the Clients every 10 seconds.
+The display shows the radio state, frequency, network, Clients that are online, website state, access point, address and uptime. Until a password is stored, the password of the first setup replaces the website state. It changes between the Clients every 10 seconds.
 
 ### Export
 
@@ -476,8 +477,9 @@ Write the results with date, image and unit into the evidence table. Only then r
 | Symptom | Possible cause | What to do |
 | --- | --- | --- |
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
-| Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
-| Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Display shows `Wi-Fi pw` | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
+| Page does not open at the address in the factory network | The Gateway answers only on its own access point | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Login page waits some seconds | The Gateway limits how often a code can be tried | Wait. The page sends the code again by itself |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |
 | `NO_VALID_CREDENTIALS` | No network, or a damaged one | Create a network and restart |

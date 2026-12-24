@@ -516,7 +516,7 @@ test("first setup: open gateway skips login, warns, and saves a permanent passwo
     await wait(150);
     const root = () => d.getElementById("root").textContent;
     assert.ok(root().includes("ADAPTIVE-LORA"), "no login form in first setup");
-    assert.match(root(), /Gateway Wi-Fi is OPEN/);
+    assert.match(root(), /The Gateway is NOT PROTECTED/);
     [...d.querySelectorAll("nav button")].find((b) => b.textContent.includes("Provisioning")).click();
     await wait();
     const form = d.querySelector(".access-form form");
@@ -565,5 +565,60 @@ test("an offline outbox asks for a copy and a restart before any erase, in both 
     assert.match(advice(), /salinan flash.*mulai ulang.*menghapus record yang tersimpan/i);
   } finally {
     dom.window.close();
+  }
+});
+
+test("the login waits for the limit of wrong codes, and a signed-in page goes back to the form when its code is refused", async () => {
+  const status = adaptiveStatus();
+  const calls = [];
+  let answer = "wait";
+  const reply = (code, body, headers = {}) => ({
+    ok: code === 200, status: code, headers: { get: (name) => headers[name] ?? null },
+    json: async () => body, text: async () => String(body),
+  });
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.TextEncoder = TextEncoder;
+      w.fetch = async (path, options) => {
+        calls.push({ path, headers: options.headers });
+        if (!options.headers["X-Commissioning-Token"] || answer === "refuse") return reply(401, "code required");
+        if (answer === "wait") {
+          answer = "accept";
+          return reply(429, "Wait 1 s", { "Retry-After": "1" });
+        }
+        if (path !== "/api/status") return reply(200, { profiles: [], positions: [], generation: 0, replacement: false });
+        return reply(200, status, { "X-Gateway-Session": "0123456789abcdef" });
+      };
+    },
+  });
+  const w = dom.window;
+  const d = w.document;
+  try {
+    await wait(100);
+    const input = d.querySelector('input[type="password"]');
+    Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, "value").set.call(input, "test-code");
+    input.dispatchEvent(new w.Event("input", { bubbles: true }));
+    await wait();
+    d.querySelector("form").dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+    await wait();
+    assert.match(d.querySelector('[role="alert"]').textContent, /in 1 s/);
+    assert.ok(d.querySelector("button.primary").disabled, "one login at a time");
+    await wait(1200);
+    assert.match(d.getElementById("root").textContent, /ADAPTIVE-LORA/, "logged in without another click");
+    await wait(3300);
+    const polls = calls.filter((c) => c.path === "/api/status" && c.headers["X-Commissioning-Token"]);
+    assert.equal(polls.at(-1).headers["X-Gateway-Session"], "0123456789abcdef");
+    answer = "refuse";
+    await wait(3300);
+    assert.ok(d.querySelector(".login form"), "back at the form");
+    const count = calls.length;
+    await wait(3300);
+    assert.equal(calls.length, count, "a refused code is not repeated");
+    assert.equal(w.localStorage.length + w.sessionStorage.length, 0);
+  } finally {
+    w.close();
   }
 });

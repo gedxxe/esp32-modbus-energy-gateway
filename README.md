@@ -39,7 +39,7 @@ Gateway and Client must use the same radio protocol.
 
 1. Connect an antenna to both boards. **Never transmit without an antenna.**
 2. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in Chrome or Edge on a computer. Install the Gateway image and then the Client image. Erase the flash only for a first installation.
-3. Join the Wi-Fi `Midea-Gateway-…` and open `http://192.168.4.1`. Set a password and a different access code under **Provisioning, Gateway access** and restart. Then save new values once more and restart, before you create the network. The [manual](docs/MANUAL.md#open-the-dashboard-and-protect-it) explains why.
+3. Join the Wi-Fi `Midea-Gateway-…` with the password on the display and open `http://192.168.4.1`. Set your own password and a different access code under **Provisioning, Gateway access** and restart, before you create the network. The [manual](docs/MANUAL.md#open-the-dashboard-and-protect-it) shows each step.
 4. Choose **Create network** with the regional profile of your site, and **Add Client**. Download the Client file, install it on the Client and delete it. Restart both boards.
 5. Wait for the first contact. A network with the Indonesian profile needs about 61 minutes before its first transmission.
 6. For the website, install `gateway_credentials.json` and the factory Wi-Fi under **Website**.
@@ -80,7 +80,7 @@ Firmware ini menjadikan **Heltec WiFi LoRa 32 V3.4** sebagai penerima LoRa untuk
 
 1. Pasang antena di kedua board. **Jangan memancar tanpa antena.**
 2. Buka [flasher USB](https://gedxxe.github.io/esp32-modbus-energy-gateway/) dengan Chrome atau Edge di komputer. Pasang firmware Gateway, lalu firmware Client. Hapus seluruh flash hanya pada pemasangan pertama.
-3. Sambungkan ke Wi-Fi `Midea-Gateway-…`, buka `http://192.168.4.1`, lalu atur password di **Provisioning, Akses gateway**.
+3. Sambungkan ke Wi-Fi `Midea-Gateway-…` dengan password yang tampil di layar Gateway, buka `http://192.168.4.1`, lalu atur password di **Provisioning, Akses gateway**.
 4. Pilih **Buat jaringan** sesuai profil regional lokasi, lalu **Tambah Client**. Unduh file Client, pasang di Client, hapus file unduhannya, dan nyalakan ulang kedua board.
 5. Tunggu kontak pertama. Jaringan dengan profil Indonesia memerlukan sekitar 61 menit sebelum transmisi pertama.
 6. Untuk situs web, pasang `gateway_credentials.json` dan Wi-Fi pabrik di halaman **Situs web**.

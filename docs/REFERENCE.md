@@ -65,7 +65,11 @@ The settings are stored in plain NVS. Flash encryption is not configured. A pers
 
 ### Local API
 
-The dashboard is reachable only on the address of the Gateway's own access point. A request from the station network receives 403. The connection is HTTP without encryption. When an access code is set, every data and command request needs it in the header `X-Commissioning-Token`.
+The dashboard is reachable only on the address of the Gateway's own access point. The web server closes a connection from the station network before it reads from it. The connection is HTTP without encryption. When an access code is set, every data and command request needs it in the header `X-Commissioning-Token`.
+
+Without a stored password (first setup) the access point uses WPA2 with a random password of 12 characters, about 59 bits, for this start. The display and the serial output show it. The dashboard then needs no code, but it answers only when the browser opened `192.168.4.1` itself, so that a website cannot use the browser of the operator.
+
+A wrong code costs time (`code_limiter.h`). Each address on the access point earns one try every 20 seconds, beginning with its first contact, and keeps at most 3. Only a wrong code uses a try up. Without a try the answer is 429 with `Retry-After`, and the code is not compared. The Gateway keeps 4 addresses and forgets the one that was silent for the longest time, so all addresses together have at most 4 tries in 20 seconds, about 17,000 a day. A restart begins without a try and gives an attacker nothing. The answer to a correct code carries the header `X-Gateway-Session` with a random value of this start. A page that returns it with the code never waits. Someone on the access point can still disturb the dashboard with many or slow connections. Radio, storage and uploads are other tasks and continue.
 
 | Route | Adaptive | Wire v1 | Content |
 | --- | --- | --- | --- |
@@ -623,6 +627,7 @@ The Adaptive images refuse a network outside the limits of its profile. They add
 | ArduinoJson | 7.3.1 | MIT |
 | Adafruit SSD1306, GFX, BusIO | 2.5.13, 1.11.11, 1.17.0 | BSD, BSD, MIT |
 | React, React DOM | 18.3.1 | MIT |
+| ESP Web Tools (browser flasher), unchanged copy | 10.5.2 | Apache-2.0 |
 | esbuild, jsdom (computer only) | 0.25.12, 26.1.0 | MIT |
 | Adaptive-LoRa, vendored | `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` | GPL-3.0-only |
 | Client headers (`StationContract`), vendored | `8da957ce3559611b13aa9241a086476d99b5a55a` | GPL-3.0-only |
@@ -641,6 +646,7 @@ The Adaptive images build their own ESP-IDF libraries from `firmware/sdkconfig.a
 | Dynamic Wi-Fi receive buffers | 12 | Limits the heap during a burst |
 | A-MPDU | Off | Limits the heap |
 | TCP send buffer | 2,872 bytes | Limits the heap |
+| IP forwarding and NAT | Off | A device on the access point reaches the Gateway and not the factory network behind it |
 | PSRAM | Off | The board has none |
 
 `python tools/check_sdkconfig.py heltec_v3_adaptive` compares the built SDK with the approved options. The first build takes longer because it compiles the SDK. The path of the staging folder must not contain spaces. Do not commit generated SDK files.

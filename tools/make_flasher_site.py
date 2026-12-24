@@ -3,7 +3,8 @@
 """Assemble same-origin ESP Web Tools assets from locally built firmware.
 
 Build both FRESHNESS images and run the Client's PlatformIO 'idedata' target.
-Pass the Client firmware project directory with --client-project.
+Pass the Client firmware project directory with --client-project. --check only
+verifies the page, its version and the copy of ESP Web Tools, without a build.
 """
 import argparse
 import hashlib
@@ -120,12 +121,37 @@ def check_gateway_version(source):
             f"flasher/ does not name the Gateway version {version}")
 
 
+def check_web_tools(source):
+    """The page runs only the listed files of ESP Web Tools, unchanged, from its own site."""
+    folder = source / "esp-web-tools"
+    listed = dict(reversed(line.split("  ", 1)) for line in
+                  (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines())
+    present = {path.name for path in folder.iterdir()} - {"SHA256SUMS", ".gitattributes"}
+    require(present == set(listed), f"flasher/esp-web-tools/ differs from its list: {sorted(present ^ set(listed))}")
+    for name, digest in listed.items():
+        content = (folder / name).read_bytes()
+        require(hashlib.sha256(content).hexdigest() == digest, f"flasher/esp-web-tools/{name} was changed")
+        for target in re.findall(r"""(?:\bfrom|\bimport\(?)\s*["']([^"']+)["']""", content.decode("utf-8")):
+            require(name == "LICENSE" or target.removeprefix("./") in listed, f"{name} loads {target}, which is not listed")
+    page = (source / "index.html").read_text(encoding="utf-8")
+    require(re.findall(r"<script\b[^>]*>", page) ==
+            ['<script type="module" src="./esp-web-tools/install-button.js">'] and
+            "default-src 'none'; script-src 'self';" in page, "flasher/index.html may load another script")
+    return sorted(listed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client-project", required=True, type=Path, help="pinned Client firmware/ directory")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--client-project", type=Path, help="pinned Client firmware/ directory")
+    mode.add_argument("--check", action="store_true", help="only verify flasher/")
     args = parser.parse_args()
     source = ROOT / "flasher"
     check_gateway_version(source)
+    web_tools = check_web_tools(source)
+    if args.check:
+        print(f"PASS flasher/ and {len(web_tools)} files of ESP Web Tools")
+        return
     target = ROOT / ".build" / "flasher-site"
     gateway_build = ROOT / "firmware" / ".pio" / "build" / "heltec_v3_adaptive"
     plans = dict(images(gateway_build, args.client_project.resolve()))
@@ -147,7 +173,8 @@ def main():
         dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
-    for name in ("index.html", "gateway.json", "client.json"):
+    (target / "esp-web-tools").mkdir(exist_ok=True)
+    for name in ("index.html", "gateway.json", "client.json", *(f"esp-web-tools/{name}" for name in web_tools)):
         shutil.copyfile(source / name, target / name)
     print("PASS assembled .build/flasher-site/")
 

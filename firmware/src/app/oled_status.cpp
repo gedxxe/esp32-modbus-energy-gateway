@@ -18,6 +18,7 @@ constexpr uint8_t kAddress = 0x3C;
 constexpr uint32_t kPeriodMs = 1000;
 constexpr uint64_t kOnlineUs = 300000000ULL;  // Same 5 min window as the dashboard.
 char apName[33] = {};
+char setupPassword[13] = {};  // Empty when the owner has saved a password.
 Adafruit_SSD1306 *display = nullptr;
 
 void line(uint8_t row, const char *text) {
@@ -99,6 +100,12 @@ void task(void *) {
 #else
     line(1, "Wire v1 gateway");
 #endif
+    if (setupPassword[0]) {
+      // 21 characters, the full width. It replaces the website state.
+      display->fillRect(0, 5 * 8, 128, 8, SSD1306_BLACK);
+      line(5, "Wi-Fi pw ");
+      display->print(setupPassword);
+    }
     line(6, apName);
     char ip[24];
     snprintf(ip, sizeof(ip), "%s  up %lum", WiFi.softAPIP().toString().c_str(), (unsigned long)(millis() / 60000));
@@ -109,9 +116,10 @@ void task(void *) {
 }
 } // namespace
 
-void startOledStatus(const char *ssid) {
+void startOledStatus(const char *ssid, const char *password) {
   if (display) return;
   snprintf(apName, sizeof(apName), "%s", ssid ? ssid : "");
+  snprintf(setupPassword, sizeof(setupPassword), "%s", password ? password : "");
   // Vext powers the OLED; the panel needs a reset pulse after power-up.
   pinMode(board::vext, OUTPUT);
   digitalWrite(board::vext, LOW);

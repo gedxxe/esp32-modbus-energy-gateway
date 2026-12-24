@@ -60,8 +60,10 @@ Each decision that still applies, by topic. The date is the day it was decided o
 
 ## Access and dashboard
 
-- `A1` (2026-12-14) On the first start of an Adaptive image the access point is open. The operator then sets a password and an access code, restarts, and sets new ones over the encrypted Wi-Fi, because the first ones crossed an open Wi-Fi. Network, Clients and credentials come after that. Holding PRG for 3 seconds at power-up clears both. A stored record that cannot be read never opens the access point (2026-12-24): the Gateway uses random values for that start and prints them on USB serial.
+- `A1` (2026-12-14) The access point is never open (2026-12-24). Without a stored password an Adaptive image uses a random one for each start and shows it on the display and on USB serial. The dashboard needs no code then. The operator sets a password and an access code and restarts. Network, Clients and credentials come after that. Holding PRG for 3 seconds at power-up clears both. A stored record that cannot be read never begins the first setup: the Gateway uses random values for that start and prints them on USB serial.
 - `A2` Every data request and command needs the access code when one is set. The browser keeps it in RAM only.
+- `A7` (2026-12-24) Wrong access codes cost time and never lock anyone out: one try every 20 seconds for each address, 4 addresses, no try at a start. A page that is logged in is not affected.
+- `A8` (2026-12-24) IP forwarding and NAT stay off in `sdkconfig.adaptive.ini`, as in the Client. `tools/check_sdkconfig.py` refuses an SDK that has them.
 - `A3` Flash encryption is not configured. A person with the board can read its keys.
 - `A4` The dashboard is one bundled React page. It shows no invented loss rate. Wire v1 has no fixed offline time. The Adaptive page shows a Client as connected for three schedule cycles after its last authenticated packet, at least 5 minutes.
 - `A5` (2026-12-15) The Client heartbeat carries status and its fingerprint, never a measurement. A Client without a meter can therefore be connected.
