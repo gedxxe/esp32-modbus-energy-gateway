@@ -73,7 +73,7 @@ The dashboard is reachable only on the address of the Gateway's own access point
 | `GET /api/status` | yes | yes | Status, counters and Clients |
 | `POST /api/command` | yes | yes | One command as JSON |
 | `GET /api/logs` | yes | yes | Event log, 32 lines of 112 bytes, lost at a restart |
-| `GET /api/records?after=N` | yes | no | 16 stored records after sequence N |
+| `GET /api/records?after=N` | yes | no | 16 stored records after sequence N. `unread` marks a waiting record that could not be read |
 | `GET /api/pairing` | yes | no | Profiles, capacity and positions |
 | `GET /api/website/candidates` | yes | no | Website cards that can be bound |
 | `GET /api/archives`, `/api/archive?slot=N` | no | yes | List and content of checkpoint archives |
@@ -251,7 +251,7 @@ A record can still be lost after its acknowledgement when the flash damages a ve
 A record is sent only for the website card whose fingerprint equals the fingerprint of the record. Otherwise the Gateway keeps the record in quarantine and never sends it under another card. The record continues to use a slot.
 
 - `record_identity_mismatch`: the fingerprint is 0 or belongs to another device, or the record comes from an earlier network.
-- `record_profile_mismatch`: the reading does not fit the meter profile of the card.
+- `record_profile_mismatch`: the reading does not fit the meter profile of the card. The Gateway checks these records again after a restart and after each change of the bindings. It releases a record when fingerprint, network and profile of the current card all fit.
 
 When a Client reports its first fingerprint under a credential, its records without a fingerprint from the same credential receive that fingerprint. The event log names the Client and the number of records.
 
@@ -261,7 +261,7 @@ The Gateway cannot detect one case: a Client moves to another meter with the sam
 
 The website task runs one HTTPS exchange at a time. A sync reports the Clients and receives the bindings and up to 16 free cards. The website sets the interval between 5 and 3,600 seconds, with 60 seconds as default. The storage task stores the bindings in `/alora/website.cache` and verifies them before they are used. They belong to one endpoint, one Gateway ID and one network. A binding row that cannot be read is skipped and counted in `skippedBindings`. Its Client keeps the earlier binding.
 
-Pairing requests are stored before they are sent, so they survive a restart. When a request cannot hold all Clients, the next sync starts with those that were left out.
+Pairing requests are stored before they are sent, so they survive a restart. While the bindings are not loaded or the row of a Client cannot be read, the Gateway keeps its request and refuses to unassign it with `website_binding_not_known`. When a request cannot hold all Clients, the next sync starts with those that were left out.
 
 ### Answers of the website
 
@@ -290,7 +290,7 @@ The Gateway gives up a record only when the website refused exactly this record 
 | Refusing Clients after 5 refusals in a row | 2 s | 300 s |
 | Not enough memory | 10 s | 10 s |
 
-The delays double, except the one for memory. `Retry-After` is read as a number of seconds.
+The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`).
 
 A lost answer or a restart can send a record twice. The website recognises it by device ID and event ID. Live values are sent only while the fingerprint matches the card, and a lost live value is not repeated.
 

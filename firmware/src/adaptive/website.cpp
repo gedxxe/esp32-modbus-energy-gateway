@@ -231,6 +231,7 @@ struct BindingRow { uint32_t offset = 0; uint16_t length = 0; };
 struct BindingIndex {
   uint32_t generation = 0;
   bool loaded = false;
+  ProfileRecheck profiles;  // the marks of an unfitting profile, compared with these cards
   BindingRow rows[kLastNode + 1]{};
   uint32_t tags[kLastNode + 1]{};
 };
@@ -314,6 +315,12 @@ bool bindingLocked(uint32_t generation, uint16_t node, Card &card) {
       card.fingerprint == bindings.tags[node];
 }
 
+Bound boundLocked(uint32_t generation, uint16_t node, Card &card) {
+  const bool loaded = bindings.loaded && bindings.generation == generation;
+  const bool row = loaded && nodeId(node) && bindings.rows[node].length;
+  return boundState(activeScope != 0, loaded, row, row && bindingLocked(generation, node, card));
+}
+
 // Compare the streamed snapshot against the active file. Open the staging
 // file only at the first difference, so an unchanged poll does not erase
 // flash. The storage owner validates the complete result before activation.
@@ -380,9 +387,10 @@ class BindingStage {
   size_t offset_ = 0;
 };
 
-// Storage task only: loadBindingIndex() and resolveQuarantine() use it in turn.
-// Neither calls the other, and neither keeps a value in it between two calls.
+// Storage task only: loadBindingIndex(), resolveQuarantine() and the scan of
+// storageTick() use them in turn. None keeps a value in them between two calls.
 Card storageCard;
+fort::iot::Event storageEvent;
 
 bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
   File file = LittleFS.open(path, "r");
@@ -1792,25 +1800,32 @@ bool cancelIntent(uint16_t node) {
   return true;
 }
 
-bool unassign(uint16_t node, uint32_t generation) {
-  if (!nodeId(node)) return false;
+bool bindingKnown(uint16_t node, uint32_t generation) {
+  Lock lock;
+  Card current;
+  return boundLocked(generation, node, current) != Bound::Unknown;
+}
+
+const char *unassign(uint16_t node, uint32_t generation) {
+  constexpr const char *kFailed = "website_unbind_intent_write_failed";
+  if (!nodeId(node)) return kFailed;
   Intent intent{};
-  bool bound, pending;
+  Removal action;
   {
     Lock lock;
     Card current;
-    bound = bindingLocked(generation, node, current);
-    pending = pendingLocked(node, generation);
+    action = removal(boundLocked(generation, node, current), pendingLocked(node, generation));
     intent.generation = generation;
     intent.scope = activeScope;
     intent.unbind = 1;
-    if (bound) {
+    if (action == Removal::UnbindCard) {
       strlcpy(intent.device, current.identity.device, sizeof(intent.device));
     }
   }
+  if (action == Removal::Refuse) return "website_binding_not_known";
+  if (action == Removal::DropRequest) return cancelIntent(node) ? nullptr : kFailed;
   char key[10]; keyFor(key, 'i', node);
-  if (!bound) {
-    if (!pending) return cancelIntent(node);
+  if (action == Removal::UnbindRequested) {
     // A bind could already be in flight while the operator unassigns. Keep an
     // unbind intent for the same device until a subsequent sync confirms it.
     Intent previous{};
@@ -1818,14 +1833,14 @@ bool unassign(uint16_t node, uint32_t generation) {
     if (!prefs.begin(kNamespace, true, kPartition) ||
         prefs.getBytes(key, &previous, sizeof(previous)) != sizeof(previous) ||
         !memchr(previous.device, 0, sizeof(previous.device)) ||
-        !fort::iot::identifier(previous.device)) return false;
+        !fort::iot::identifier(previous.device)) return kFailed;
     strlcpy(intent.device, previous.device, sizeof(intent.device));
   }
-  if (!writeVerified(key, &intent, sizeof(intent))) return false;
+  if (!writeVerified(key, &intent, sizeof(intent))) return kFailed;
   Lock lock;
   intents[node] = {intent.generation, intent.scope, true};
   ++revision;
-  return true;
+  return nullptr;
 }
 
 void reportFingerprint(uint16_t node, uint32_t generation, uint32_t fingerprint) {
@@ -1940,7 +1955,7 @@ void resolveQuarantine(Outbox &outbox, uint32_t generation, const QuarantineJob 
   // Storage task only. Attach validates the archived bytes against this card
   // without keeping a card and event on the storage task's stack.
   Card &target = storageCard;
-  static fort::iot::Event event;
+  fort::iot::Event &event = storageEvent;
   uint32_t tags[kLastNode + 1]{};
   uint32_t attachment = 0;
   {
@@ -2099,6 +2114,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     cachePending = false;
     if (cacheRevision == revision) {
       if (intact && (!persist.changed || LittleFS.rename(kBindingTemp, kBindingFile))) {
+        if (!persist.changed) verified.profiles = bindings.profiles;
         bindings = verified;
         candidates = std::move(persist.candidates);
         published.candidatesUnavailable = persist.candidatesUnavailable;
@@ -2133,8 +2149,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
             activeScope == job.intent.scope && bindRevision == revision;
         if (eligible) {
           Card current;
-          const bool bound = bindingLocked(job.intent.generation, bindNode, current);
-          const bool sameDevice = bound && !strcmp(current.identity.device, job.intent.device);
+          const Bound bound = boundLocked(job.intent.generation, bindNode, current);
+          const bool sameDevice = bound == Bound::Yes && !strcmp(current.identity.device, job.intent.device);
           action = bindIntent(job.intent.unbind, bound, sameDevice);
         }
       }
@@ -2146,7 +2162,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         }
         Lock lock;
         bindingReply = std::move(job);
-      } else if (eligible) forwardState(bindNode, "bind_card_unavailable");
+      } else if (eligible && action == BindIntent::NodeOccupied) forwardState(bindNode, "bind_card_unavailable");
     }
   }
   fileTurn.leave();
@@ -2218,6 +2234,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     Lock lock;
     if (ok) {
       if (finished.profileMismatch) {
+        // The cards can have changed while this write failed.
+        if (nextWriteTry) bindings.profiles = {};
         forwards[finished.node].state = "record_profile_mismatch";
       } else if (finished.kind == Retired::Accepted) {
         published.lastForward = utc();
@@ -2275,8 +2293,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   uint16_t pinnedNode = 0, awaitingNode = 0;
   const char *pinnedReason = nullptr;
   const bool crowded = outbox.unconsumed() >= outbox.capacity() / 2;
+  bool recheck = false, cardTried = false, cardRead = false;
+  ProfileRecheck::Pass profilePass;
   {
     Lock lock;
+    recheck = generation && bindings.loaded && bindings.generation == generation;
     found.begin(holds.round());
     awaitingMarker = completion.sequence;
     awaitingNode = completion.node;
@@ -2301,6 +2322,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     SlotState recordState;
     const SlotRead disposition = outbox.inspectState(uint32_t(seq), recordState);
     if (disposition != SlotRead::Valid) {
+      if (disposition == SlotRead::IoError) profilePass.failed = true;
       if (disposition == SlotRead::Damaged && !damagedState) {
         damagedState = true;
         if (outbox.noteDamagedState(uint32_t(seq)))
@@ -2319,6 +2341,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       StoredRecord record;
       const SlotRead result = outbox.inspect(uint32_t(seq), record);
       if (result != SlotRead::Valid) leading = false;
+      if (result == SlotRead::IoError) profilePass.failed = true;
       if (head && result != SlotRead::Valid) {
         pinnedSequence = uint32_t(seq);
         pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
@@ -2334,6 +2357,20 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         const auto node = record.client;
         fort::lora_app::Record content;
         if (fort::lora_app::decode(record.bytes, record.length, content)) backlog.waiting(node, content.captured);
+        // Only this task changes `bindings`, so it reads them without the lock.
+        if (recheck && recordState.profileMismatch && bindings.profiles.checks(node, profilePass)) {
+          const Resolution result = recheckProfile(outbox, record, recordState, generation, tags[node], [&] {
+            if (!cardTried) {  // one Client in each scan, so one card
+              cardTried = true;
+              Lock lock;
+              cardRead = bindingLocked(generation, node, storageCard);
+              if (!cardRead) profilePass.failed = true;
+            }
+            return cardRead && buildDurableEvent(record, storageCard.identity, storageEvent);
+          });
+          if (result == Resolution::Applied) ++profilePass.released;
+          else if (result == Resolution::StorageError) profilePass.failed = true;
+        }
         const char *reason = quarantineReason(record, recordState, generation, tags[node]);
         if (leading) {
           Lock lock;
@@ -2418,6 +2455,11 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     quarantineBusy = false;
     windowDirty = moved > 0;
   }
+  if (profilePass.released) {
+    char message[64];
+    snprintf(message, sizeof(message), "Records released, profile fits the card: %u", unsigned(profilePass.released));
+    logEvent(message);
+  }
   backlog.unsent = outbox.unsent();
   backlog.used = outbox.lastSequence() - outbox.consumed();
   backlog.capacity = outbox.capacity();
@@ -2431,6 +2473,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     logEvent(message);
   }
   Lock lock;
+  if (recheck && bindings.profiles.finish(profilePass)) windowDirty = true;
   published.backlog = backlog;
   published.lostRecords = lostTotal;
   published.pinnedSequence = pinnedSequence;

@@ -167,7 +167,7 @@ If the saved values cannot be read, the Gateway does not open. It uses a random 
 
 You can add more Clients later and existing Clients continue to work.
 
-**Unassign** makes a position free and removes its website card. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
+**Unassign** makes a position free and removes its website card. If the Gateway does not know the card yet, it changes nothing and shows an error. Try again after the next website sync. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
 
 ### Wait for airtime
 
@@ -289,7 +289,7 @@ The display shows the radio state, frequency, network, Clients that are online, 
 **Dashboard, Received data:** choose **Load newer records** and then **Download CSV**. One click loads up to 1,024 records. Repeat it until no more appear. The page keeps the latest 2,048.
 
 - **With a website credential** the website releases the records. The CSV is a copy.
-- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. This releases them for good, so check the CSV first. When the outbox is full, further records stay on the Clients.
+- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. The button works only after **Download CSV**, and again after each reload of the page. It releases the records of the last CSV for good, so check the file first. Records that arrive later stay. If the page names records that it could not read, the release ends before the first of them. Choose **Load newer records** and download again. The Gateway refuses a release that passes a record it has not shown since its last start. Reload the page and download again in that case. When the outbox is full, further records stay on the Clients.
 
 In the wire v1 image, export the JSON of each day under **Checkpoints**. It stores 64 days and takes no more when it is full.
 
@@ -303,7 +303,7 @@ The outbox has 2,048 slots, of which 8 stay free. One Client can use at most hal
 
 ### Records in quarantine
 
-The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit.
+The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit. If only the meter profile of the card was wrong, correct the card on the website. The Gateway releases the records after the next website sync.
 
 1. Save the records with **Received data, Download CSV**.
 2. **Serial Monitor input:** `website-quarantine` lists sequence, Client, identity and reason.
