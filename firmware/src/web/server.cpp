@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include <esp_system.h>
 #include <Preferences.h>
+#include <nvs.h>
 #include "core/access_settings.h"
 #include "app/oled_status.h"
 #include "chunk_writer.h"
@@ -562,6 +563,18 @@ esp_err_t archiveRecord(httpd_req_t *req) {
 #else
 #include "adaptive_api.inc"
 #endif
+// Preferences does not tell a missing record from a failed read. NVS does.
+access::Read readAccess(uint8_t (&record)[access::kRecordMax], size_t &size) {
+  nvs_handle_t handle;
+  esp_err_t error = nvs_open(access::kNamespace, NVS_READONLY, &handle);
+  if (error == ESP_OK) {
+    size = sizeof(record);
+    error = nvs_get_blob(handle, access::kKey, record, &size);
+    nvs_close(handle);
+  }
+  return error == ESP_OK ? access::Read::Found
+         : error == ESP_ERR_NVS_NOT_FOUND ? access::Read::Missing : access::Read::Error;
+}
 } // namespace
 void startWeb() {
 #if defined(GATEWAY_STACK_ADAPTIVE)
@@ -576,6 +589,7 @@ void startWeb() {
   // and the dashboard needs no code (first setup). Holding the PRG button
   // (GPIO0) for 3 s while powering up clears it and returns to first setup.
   char password[access::kMaxLength + 1]{};
+  access::Start start = access::Start::FirstSetup;
   {
     Preferences prefs;
     pinMode(0, INPUT_PULLUP);
@@ -586,12 +600,13 @@ void startWeb() {
       prefs.clear();
       prefs.end();
       Serial.println("OUTPUT: PRG held at power-up: saved Wi-Fi password and access code cleared (first setup)");
-    } else if (prefs.begin(access::kNamespace, true)) {
-      uint8_t record[access::kRecordMax];
-      const size_t n = prefs.isKey(access::kKey) ? prefs.getBytes(access::kKey, record, sizeof(record)) : 0;
-      prefs.end();
+    } else {
+      uint8_t record[access::kRecordMax]{};
+      size_t n = 0;
       access::Settings saved;
-      if (n && access::decode(record, n, saved)) {
+      const access::Read read = readAccess(record, n);
+      start = access::startMode(read, record, n, saved);
+      if (start == access::Start::Saved) {
         memcpy(password, saved.ap, sizeof(saved.ap));
         memcpy(accessCode, saved.code, sizeof(saved.code));
         accessStored = true;
@@ -600,11 +615,15 @@ void startWeb() {
       wipe(&saved, sizeof(saved));
     }
   }
-#if !defined(GATEWAY_STACK_ADAPTIVE)
   // The wire-v1 image has no Access form: never run it open. Without saved
-  // values it keeps the previous random per-boot password and access code.
-  bool randomAccess = false;
-  if (!accessStored) {
+  // values it uses a random password and access code for this start. The
+  // Adaptive image does the same when its saved record cannot be read.
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  const bool randomAccess = start == access::Start::Unreadable;
+#else
+  const bool randomAccess = !accessStored;
+#endif
+  if (randomAccess) {
     uint8_t random[32];
     esp_fill_random(random, sizeof(random));
     constexpr char alphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
@@ -613,9 +632,8 @@ void startWeb() {
       snprintf(accessCode + 2 * i, 3, "%02x", random[i + 16]);
     }
     wipe(random, sizeof(random));
-    accessStored = randomAccess = true;
+    accessStored = true;
   }
-#endif
   char ssid[33];
   snprintf(ssid, sizeof(ssid), "Midea-Gateway-%04X", unsigned(ESP.getEfuseMac() & 0xffff));
   if (!WiFi.softAP(ssid, accessStored ? password : nullptr, 1, false, 4)) {
@@ -623,14 +641,15 @@ void startWeb() {
     return;
   }
   startOledStatus(ssid);
-#if !defined(GATEWAY_STACK_ADAPTIVE)
+  if (start == access::Start::Unreadable)
+    Serial.println("OUTPUT: the saved Wi-Fi password and access code cannot be read. The access point stays closed "
+                   "with random values for this start. To return to first setup, press RESET, then hold PRG at once "
+                   "for more than 3 s");
   if (randomAccess)
     Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: AP password (this boot): %s\nOUTPUT: Open "
                   "http://192.168.4.1\nOUTPUT: Commissioning access code (this boot): %s\n",
                   ssid, password, accessCode);
-  else
-#endif
-  if (accessStored)
+  else if (accessStored)
     Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: Wi-Fi password and access code: saved from the dashboard "
                   "(hold PRG for 3 s while powering up to clear them)\nOUTPUT: Open http://192.168.4.1\n", ssid);
   else

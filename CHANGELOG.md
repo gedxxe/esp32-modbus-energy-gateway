@@ -2,6 +2,11 @@
 
 This file lists what a user or an integrator notices. The versions belong to the Adaptive images. The radio protocol has its own version number. The [evidence table](docs/REFERENCE.md#evidence) shows what was tested on a board.
 
+## Unreleased
+
+- When the saved Wi-Fi password and access code cannot be read, the access point stays closed. The Gateway uses random values for that start and prints them on USB serial. Before, it opened.
+- The browser flasher publishes an image only after CI passed on the same commit of `main`.
+
 ## v0.3.2, 2026-12-23
 
 - Tests and documents only. The firmware is the same as v0.3.1 and still reports `LoraExperimental v0.3.1`.

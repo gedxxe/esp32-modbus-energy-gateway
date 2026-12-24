@@ -145,6 +145,8 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 
 If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
 
+If the saved values cannot be read, the Gateway does not open. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
+
 ### Create the network
 
 **Another network makes every existing Client file invalid and deletes the stored airtime.** Send or download the stored records first, because records of the earlier network go into quarantine. A profile with a duty cycle waits about 61 minutes again. The dashboard asks for the word `CONFIRM`.
@@ -192,7 +194,7 @@ Paste `gateway-1.csv` under **Provisioning, Advanced · paste Gateway CSV**, cho
 Use `heltec_v3` only for Clients that still use wire v1. It has no website connection.
 
 1. Only for an empty board, install the file system once. **This deletes all stored records, also those of an Adaptive image.** Use `-e heltec_v3 -t uploadfs`, then upload the application.
-2. The Serial Monitor shows the Wi-Fi password and the access code. Both change at every start, unless values from an Adaptive image are stored.
+2. The Serial Monitor shows the Wi-Fi password and the access code. Both change at every start, unless readable values from an Adaptive image are stored.
 3. **Dashboard, Node inventory, Add node:** enter network, node ID, name and the key of the node, 32 bytes in hexadecimal. Each node needs its own key. Stored keys cannot be read again.
 4. **Dashboard, Gateway & radio:** set the same radio values as on the node, enable the radio and save. The defaults are in the [reference](REFERENCE.md#limits-of-wire-v1).
 5. Choose **Request live** once and compare the value with the display of the node. **Request checkpoint** reads the ten points of one day. Day 0 is the current day of the node.
