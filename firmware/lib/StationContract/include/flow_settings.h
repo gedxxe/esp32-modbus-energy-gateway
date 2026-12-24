@@ -142,21 +142,38 @@ inline bool sameAlarms(const AlarmSettings &a, const AlarmSettings &b) {
     return true;
 }
 
+// What the two settings banks hold. Damaged is never treated as None: a
+// station whose saved mode cannot be read stops reading until an operator
+// saves a mode again.
+enum class SavedMode : uint8_t { Saved, None, Damaged };
+
+// Reads the current bank, or the older source_a/source_b bank when no
+// current bank exists. A damaged current bank never falls back to the older one.
 template<class Store>
-bool loadSettings(Store &store, SettingsBank<SETTINGS_BYTES> &bank,
-                  Settings &out, bool &legacyDegraded) {
+SavedMode loadSavedMode(Store &store, SettingsBank<SETTINGS_BYTES> &bank,
+                        Settings &out, bool &legacyDegraded) {
     auto validate = [](const uint8_t *bytes, size_t size) {
         Settings value;
         return decodeSettings(bytes, size, value);
     };
     legacyDegraded = false;
-    if (!bank.load(store, SETTINGS_A, SETTINGS_B, validate)) return false;
-    if (bank.present) return decodeSettings(bank.payload(), SETTINGS_BYTES, out);
-
+    if (!bank.load(store, SETTINGS_A, SETTINGS_B, validate)) return SavedMode::Damaged;
+    if (bank.present)
+        return decodeSettings(bank.payload(), SETTINGS_BYTES, out) ? SavedMode::Saved
+                                                                   : SavedMode::Damaged;
     SettingsBank<SETTINGS_V1_BYTES> legacy;
     const bool healthy = legacy.load(store, LEGACY_SETTINGS_A, LEGACY_SETTINGS_B, validate);
     legacyDegraded = legacy.degraded;
-    return healthy && (!legacy.present || decodeSettings(legacy.payload(), SETTINGS_V1_BYTES, out));
+    if (!healthy) return SavedMode::Damaged;
+    if (!legacy.present) return SavedMode::None;
+    return decodeSettings(legacy.payload(), SETTINGS_V1_BYTES, out) ? SavedMode::Saved
+                                                                    : SavedMode::Damaged;
+}
+
+template<class Store>
+bool loadSettings(Store &store, SettingsBank<SETTINGS_BYTES> &bank,
+                  Settings &out, bool &legacyDegraded) {
+    return loadSavedMode(store, bank, out, legacyDegraded) != SavedMode::Damaged;
 }
 
 }} // namespace fort::flow_meter

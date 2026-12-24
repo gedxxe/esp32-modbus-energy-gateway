@@ -64,4 +64,8 @@ The artifact `adaptive-memory-map` has the ELF and map file of the FRESHNESS bui
 
 The page runs only scripts of its own site. `flasher/esp-web-tools/` is the folder `dist/web` of the npm package `esp-web-tools`, unchanged, with its hashes in `SHA256SUMS`. `python tools/make_flasher_site.py --check` compares them. For another version, compare the package with its integrity value on npm, replace all files, and write the list again.
 
+`new_install_prompt_erase` must be `true` in both manifests. Without it ESP Web Tools erases the whole flash and does not ask. The same check refuses another value.
+
+For another Client, copy its headers into `StationContract` with `provenance.json`, and change `CLIENT_COMMIT` and `CLIENT_VERSION` in `tools/check_vendor.py`. The checks name the other places. The commit must stay reachable from a branch or tag of the Client repository, because CI clones it.
+
 `.github/workflows/flasher-pages.yml` starts when CI ended on a push to `main`. It publishes only if CI passed, and only if `firmware/`, `dashboard/`, `flasher/` or its own tools changed since the last commit that passed CI. It checks out exactly the commit that CI tested. It builds the FRESHNESS Gateway and the Client pinned in `tools/check_vendor.py`, and publishes both on GitHub Pages. A merge of such a change therefore publishes an image. A start by hand on `main` publishes the commit only if CI passed on it. On another branch it only builds. Afterwards read the result of the workflow and the version on the page. To go back, revert the commit through a pull request.

@@ -1461,7 +1461,7 @@ const RecordPage *records(uint32_t after) {
   return ready ? &recordPage : nullptr;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "8da957ce3559611b13aa9241a086476d99b5a55a"; }
+const char *clientCommit() { return "d7ede3140f594f2282fabe1e14e677088a3d867a"; }
 
 } // namespace adaptive
 } // namespace gw

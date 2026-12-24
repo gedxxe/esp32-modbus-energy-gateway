@@ -1,7 +1,7 @@
 {
-  "name": "Midea Energy Station Client · LoraExperimental v0.2.0 FRESHNESS",
-  "version": "8da957ce3559611b13aa9241a086476d99b5a55a",
-  "new_install_prompt_erase": false,
+  "name": "Midea Energy Station Client · Adaptive FRESHNESS",
+  "version": "4.2.0-rc.17",
+  "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP32-S3",

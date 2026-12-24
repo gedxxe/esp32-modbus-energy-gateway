@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 
-from check_vendor import CLIENT_COMMIT
+from check_vendor import CLIENT_COMMIT, CLIENT_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 FLASH_BYTES = 0x800000
@@ -121,6 +121,19 @@ def check_gateway_version(source):
             f"flasher/ does not name the Gateway version {version}")
 
 
+def check_client_version(source):
+    require(json.loads((source / "client.json").read_text(encoding="utf-8"))["version"] == CLIENT_VERSION and
+            f"Flash Client ({CLIENT_VERSION} " in (source / "index.html").read_text(encoding="utf-8"),
+            f"flasher/ does not name the Client version {CLIENT_VERSION}")
+
+
+def check_erase_question(source):
+    """Without this option ESP Web Tools erases the whole flash and does not ask."""
+    for name in ("gateway.json", "client.json"):
+        manifest = json.loads((source / name).read_text(encoding="utf-8"))
+        require(manifest.get("new_install_prompt_erase") is True, f"flasher/{name} would erase the board without a question")
+
+
 def check_web_tools(source):
     """The page runs only the listed files of ESP Web Tools, unchanged, from its own site."""
     folder = source / "esp-web-tools"
@@ -148,6 +161,8 @@ def main():
     args = parser.parse_args()
     source = ROOT / "flasher"
     check_gateway_version(source)
+    check_client_version(source)
+    check_erase_question(source)
     web_tools = check_web_tools(source)
     if args.check:
         print(f"PASS flasher/ and {len(web_tools)} files of ESP Web Tools")
@@ -159,7 +174,6 @@ def main():
     for role, parts in plans.items():
         manifest_name = f"{role}.json"
         manifest = json.loads((source / manifest_name).read_text(encoding="utf-8"))
-        require(manifest["new_install_prompt_erase"] is (role == "gateway"), f"invalid erase policy for {role}")
         (build,) = manifest["builds"]
         require(build["chipFamily"] == "ESP32-S3", f"invalid chip family for {role}")
         expected = {offset: f"firmware/{role}/{path.name}" for offset, path in parts.items()}

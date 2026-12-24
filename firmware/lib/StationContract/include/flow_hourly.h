@@ -63,6 +63,13 @@ struct HourGate {
     void retry(uint32_t hour) {
         if (hour && attempted == hour) attempted = 0;
     }
+
+    // After a good reading: true when it is the record of `hour`. Without an
+    // end time it is not, and the hour is read again inside the window.
+    bool finish(uint32_t hour, uint32_t started, uint32_t captured) {
+        if (!captured) retry(hour);
+        return captured && admitted(hour, started, captured);
+    }
 };
 
 struct HourlyRecord {

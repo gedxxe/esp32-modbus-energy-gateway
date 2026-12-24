@@ -746,7 +746,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                   {view.adaptiveLoRa} · {String(view.upstreamCommit).slice(0, 7)}
                 </dd>
                 <dt>Client contract</dt>
-                <dd className="mono">LoraExperimental v0.2.0 · {String(view.clientCommit).slice(0, 7)}</dd>
+                <dd className="mono">4.2.0-rc.17 · {String(view.clientCommit).slice(0, 7)}</dd>
                 <dt>Credential generation</dt>
                 <dd className="mono">{view.config?.generation || "—"}</dd>
                 <dt>PHY</dt>

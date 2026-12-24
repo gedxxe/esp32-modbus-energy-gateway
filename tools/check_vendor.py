@@ -25,7 +25,8 @@ STATION = ROOT / "firmware/lib/StationContract"
 UPSTREAM_REPOSITORY = "https://github.com/gedxxe/Adaptive-LoRa.git"
 UPSTREAM_COMMIT = "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"
 CLIENT_REPOSITORY = "https://github.com/gedxxe/esp32-modbus-energy.git"
-CLIENT_COMMIT = "8da957ce3559611b13aa9241a086476d99b5a55a"
+CLIENT_COMMIT = "d7ede3140f594f2282fabe1e14e677088a3d867a"
+CLIENT_VERSION = "4.2.0-rc.17"  # FIRMWARE_VERSION of that commit
 LEDGER_PATH = "firmware/include/airtime_ledger.h"
 LEDGER_SHA256 = "73efb6323427b73577329c8607be3071571187f449bec75461066fc85db5e6c6"
 STRESS_PATH = "firmware/include/app/self_http_stress.h"
@@ -90,9 +91,18 @@ def verify_ledger(contents):
     verify_shared(LEDGER_PATH, contents)
 
 
+def verify_client_texts():
+    """The firmware and the dashboard name the pinned Client."""
+    for path, text in (("firmware/src/adaptive/runtime.cpp", f'clientCommit() {{ return "{CLIENT_COMMIT}"; }}'),
+                       ("dashboard/src/Adaptive.jsx", f"{CLIENT_VERSION} · {{String(view.clientCommit)")):
+        if text not in (ROOT / path).read_text(encoding="utf-8"):
+            raise ValueError(f"{path} does not name Client {CLIENT_VERSION} ({CLIENT_COMMIT[:7]})")
+
+
 def compare_with_checkouts(upstream=None, client=None):
     adaptive = verify_adaptive()
     station = verify_station()
+    verify_client_texts()
     for path in SHARED:
         verify_shared(path, (ROOT / path).read_bytes())
     # Owner-approved local patches are listed in provenance.json with the hash
@@ -107,6 +117,9 @@ def compare_with_checkouts(upstream=None, client=None):
             elif blob != (ADAPTIVE / name).read_bytes():
                 raise ValueError(f"AdaptiveLoRa/{name} differs from upstream {UPSTREAM_COMMIT[:7]}")
     if client:
+        header = _blob(client, CLIENT_COMMIT, "firmware/include/version.h").decode("utf-8")
+        if f'FIRMWARE_VERSION[] = "{CLIENT_VERSION}"' not in header:
+            raise ValueError(f"Client {CLIENT_COMMIT[:7]} is not version {CLIENT_VERSION}")
         for name in adaptive:
             if _blob(client, CLIENT_COMMIT, f"firmware/lib/AdaptiveLoRa/{name}") != (ADAPTIVE / name).read_bytes():
                 raise ValueError(f"AdaptiveLoRa/{name} differs from the Client vendored copy")
