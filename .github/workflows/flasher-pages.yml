@@ -8,8 +8,7 @@ on:
     types: [completed]
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   select:
@@ -77,6 +76,8 @@ jobs:
     if: needs.select.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
+    permissions:
+      contents: read
     concurrency:
       group: browser-flasher-build
       cancel-in-progress: false
