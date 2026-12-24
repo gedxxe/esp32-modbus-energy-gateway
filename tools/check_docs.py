@@ -46,8 +46,7 @@ def exact_case(path):
 
 
 def read(path):
-    """A few old files have bytes that are not UTF-8."""
-    return path.read_text(encoding="utf-8", errors="replace")
+    return path.read_text(encoding="utf-8")
 
 
 def prose(text):

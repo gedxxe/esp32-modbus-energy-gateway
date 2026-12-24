@@ -63,7 +63,8 @@ tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode("u
 not_utf8 = []
 for name in filter(None, tracked):
     path = ROOT / name
-    if name.startswith("firmware/lib/") or path.suffix.lower() in BINARY or not path.is_file():
+    vendored = name.startswith("firmware/lib/") and path.name != "PROVENANCE.md"  # that text is ours
+    if vendored or path.suffix.lower() in BINARY or not path.is_file():
         continue
     for number, line in enumerate(path.read_bytes().split(b"\n"), 1):
         if "\ufffd" in line.decode("utf-8", errors="replace"):
