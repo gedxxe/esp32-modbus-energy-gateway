@@ -479,7 +479,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | --- | --- | --- |
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
 | Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
-| Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Page does not open at the address in the factory network | The Gateway answers only on its own access point | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
 | Login page waits some seconds | The Gateway limits how often a code can be tried | Wait. The page sends the code again by itself |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |
