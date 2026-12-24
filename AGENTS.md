@@ -85,7 +85,7 @@ A new instruction of the owner wins over this file and [agentic/decisions.md](ag
 - Deletion of stored records, or `website-discard` on a unit in use.
 - A new runtime dependency, or a licence change.
 
-Only the coordinator merges, after an audit and with every check green on that exact commit. A merge that changes firmware, dashboard or flasher files publishes the image in the browser flasher. After the merge the branch becomes a tag and is deleted.
+Only the coordinator merges, after an audit and with every check green on that exact commit. A merge that changes firmware, dashboard or flasher files publishes the image in the browser flasher as soon as CI passed on the commit in `main`. After the merge the branch becomes a tag and is deleted.
 
 Never force push, rewrite `main`, move a tag, weaken a check, or delete a branch, tag or folder that you did not create.
 

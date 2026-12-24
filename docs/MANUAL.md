@@ -52,7 +52,7 @@ The flasher contains the production image `heltec_v3_adaptive` and a matching Cl
 4. For the **first installation**, choose to erase the flash. For an **update**, do not erase.
 5. Repeat the steps for each Client with the Client image. It offers no erase.
 
-Every change that is merged into `main` publishes the Gateway image there.
+A change of the firmware, the dashboard or the flasher in `main` is published there after CI passed on it.
 
 ### Build with PlatformIO
 

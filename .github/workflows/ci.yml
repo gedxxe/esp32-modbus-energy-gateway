@@ -1,3 +1,4 @@
+# flasher-pages.yml waits for this workflow by its name.
 name: Gateway PlatformIO and PTMP validation
 
 on:
