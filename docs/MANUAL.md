@@ -225,7 +225,7 @@ The file names the endpoint, for example `https://example.invalid/api/iot-gatewa
 
 **Dashboard, Website, Factory Wi-Fi:** enter network name and password, then choose **Save Wi-Fi**. **Forget factory Wi-Fi** removes them.
 
-The local access point changes to the channel of the factory network.
+The local access point changes to the channel of the factory network. The Gateway passes no traffic between the two networks.
 
 ### WPA2-Enterprise
 

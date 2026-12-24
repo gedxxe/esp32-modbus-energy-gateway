@@ -646,6 +646,7 @@ The Adaptive images build their own ESP-IDF libraries from `firmware/sdkconfig.a
 | Dynamic Wi-Fi receive buffers | 12 | Limits the heap during a burst |
 | A-MPDU | Off | Limits the heap |
 | TCP send buffer | 2,872 bytes | Limits the heap |
+| IP forwarding and NAT | Off | A device on the access point reaches the Gateway and not the factory network behind it |
 | PSRAM | Off | The board has none |
 
 `python tools/check_sdkconfig.py heltec_v3_adaptive` compares the built SDK with the approved options. The first build takes longer because it compiles the SDK. The path of the staging folder must not contain spaces. Do not commit generated SDK files.
