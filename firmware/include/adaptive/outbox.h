@@ -566,6 +566,8 @@ class Outbox {
       setFlag(rows, index, true);
       setFlag(slots, index, !flag(retired_, index));
     }
+    // An interrupted append will be finished with the state row it already wrote.
+    if (unfinished_ != Unfinished::No) setFlag(rows, last_ % slots_, true);
     if (!file_->renew(slots, rows)) return "Outbox storage keeps failing and could not be copied";
     failing_ = false;
     return "Outbox storage copied after repeated access errors";

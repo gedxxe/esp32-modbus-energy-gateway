@@ -513,6 +513,58 @@ static void brokenChainTests() {
   }
 }
 
+// A move failed after its slot was verified. Its state row holds the identity
+// that the operator gave, and a copy of the files must not lose this row.
+struct FailedMove final : OutboxFile {
+  MemoryFile inner;
+  bool failLast = false;
+  size_t unreadableRow = SIZE_MAX;
+  FileStatus open(size_t &size) override { return inner.open(size); }
+  bool create(size_t n) override { return inner.create(n); }
+  bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
+  bool write(size_t o, const uint8_t *b, size_t n) override { return inner.write(o, b, n); }
+  FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
+  bool writeCursor(uint32_t v) override { return inner.writeCursor(v); }
+  bool readState(size_t i, uint8_t *b, size_t n) override { return i != unreadableRow && inner.readState(i, b, n); }
+  bool writeState(size_t i, const uint8_t *b, size_t n) override { return inner.writeState(i, b, n); }
+  FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
+  bool writeLast(uint32_t v) override { return !failLast && inner.writeLast(v); }
+  bool renew(const uint8_t *, const uint8_t *rows) override {
+    std::vector<uint8_t> copy;
+    if (!copyUnits(inner.metadata.size(), kOutboxStateBytes, rows,
+                   [&](size_t o, uint8_t *b, size_t n) { return readState(o / n, b, n); },
+                   [&](size_t, const uint8_t *b, size_t n) { copy.insert(copy.end(), b, b + n); return true; })) return false;
+    inner.metadata = copy;
+    unreadableRow = SIZE_MAX;
+    return true;
+  }
+};
+static void copyDuringMoveTests() {
+  static Outbox box;
+  FailedMove f;
+  SlotState attached;
+  attached.attachment = 77;
+  CHECK(!box.begin(f, 16) && box.admit(stored(2, bytes(checkpoint(DAY, 0, 1)))) == Admit::STORED);
+  CHECK(box.updateState(1, attached) && box.admit(stored(3, bytes(checkpoint(DAY, 0, 1)))) == Admit::STORED);
+  box.renew(0);
+  f.failLast = true;
+  CHECK(box.relocate(1) == Admit::IO_ERROR && box.renew(100) == nullptr);
+  f.unreadableRow = 2;  // the row of the copy, number 3
+  CHECK(box.relocate(1) == Admit::IO_ERROR && box.renew(100 + Outbox::kRenewSeconds) != nullptr);
+  f.failLast = false;
+  f.unreadableRow = SIZE_MAX;
+  CHECK(box.relocate(1) == Admit::STORED);
+  unsigned copies = 0;
+  for (uint32_t s = 1; s <= box.lastSequence(); ++s) {
+    SlotState state;
+    StoredRecord r;
+    if (!box.readState(s, state) || state.retired != Retired::None || !box.read(s, r) || r.client != 2) continue;
+    ++copies;
+    CHECK(state.attachment == 77);
+  }
+  CHECK(copies == 1);
+}
+
 // Storage pass of the firmware, reduced to nodes that cannot deliver.
 static uint32_t storagePass(Outbox &box, uint16_t stuckNode, uint16_t lastStuckNode = 0) {
   uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
@@ -2724,6 +2776,7 @@ int main() {
   failedCommitTests();
   keptFileTests();
   brokenChainTests();
+  copyDuringMoveTests();
   moveCostTests();
   interruptedMoveTests();
   damagedStateTests();

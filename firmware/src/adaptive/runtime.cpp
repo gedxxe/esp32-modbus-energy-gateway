@@ -386,7 +386,8 @@ class FsOutboxFile final : public OutboxFile {
   static bool replaceByCopy(const char *path, size_t unit, const uint8_t *needed) {
     size_t size = 0, copied = 0;
     const FileStatus status = probe(path, size);
-    if (status != FileStatus::Present) return status == FileStatus::Missing;
+    // Only the state file can be missing. A missing ring is a loss, not a copy.
+    if (status != FileStatus::Present) return status == FileStatus::Missing && path == kStatePath;
     Descriptor from(path, O_RDONLY);
     if (from.fd < 0) return false;
     const auto read = [&](size_t at, uint8_t *bytes, size_t n) { return from.read(at, bytes, n); };
