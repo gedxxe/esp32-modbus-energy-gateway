@@ -310,7 +310,9 @@ class FsOutboxFile final : public OutboxFile {
     return ringOpen() && outboxFiles.ring.read(offset, bytes, length);
   }
   bool write(size_t offset, const uint8_t *bytes, size_t length) override {
-    return outboxFiles.changed(ringOpen() && outboxFiles.ring.write(offset, bytes, length));
+    // A failed slot write keeps the files open: append() repeats the slot through
+    // the same handle. Opening again here lost such a slot when errors came back.
+    return ringOpen() && outboxFiles.ring.write(offset, bytes, length);
   }
   FileStatus readCursor(uint32_t &value) override {
     return readSequence(kCursorPath, value);
