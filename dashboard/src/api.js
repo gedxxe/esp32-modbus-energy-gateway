@@ -1,6 +1,9 @@
 // One bounded attempt. A dropped Wi-Fi frame or a reset socket surfaces as a
 // plain TypeError ("Failed to fetch"); report it in words the operator can act on.
-async function request(token, path, body, timeoutMs = 12000) {
+// The Gateway answers the first correct code with a session value. A page that
+// returns it never waits for the limit of wrong codes. Kept in RAM only.
+let session = "";
+export async function request(token, path, body, timeoutMs = 12000) {
   const abort = typeof AbortController === "function" ? new AbortController() : null;
   const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : null;
   let r;
@@ -10,6 +13,7 @@ async function request(token, path, body, timeoutMs = 12000) {
       cache: "no-store",
       headers: {
         "X-Commissioning-Token": token,
+        ...(session ? { "X-Gateway-Session": session } : {}),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -22,12 +26,17 @@ async function request(token, path, body, timeoutMs = 12000) {
   } finally {
     if (timer) clearTimeout(timer);
   }
-  if (!r.ok)
-    throw new Error(
+  if (!r.ok) {
+    const error = new Error(
       r.status === 401
         ? "Access code rejected. Check Serial Monitor OUTPUT."
         : await r.text(),
     );
+    error.rejected = r.status === 401;
+    if (r.status === 429) error.wait = Number(r.headers.get("Retry-After")) || 5;
+    throw error;
+  }
+  session = r.headers?.get("X-Gateway-Session") || session;
   return r;
 }
 export async function api(token, path, body) {

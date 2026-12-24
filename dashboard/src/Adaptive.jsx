@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api } from "./api.js";
+import { api, request } from "./api.js";
 import { Icon, Badge, Stat, Empty, download } from "./ui.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
 import { PowerMeters } from "./PowerMeters.jsx";
@@ -541,7 +541,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           <div className="device-dot" />
           <b>Heltec V3.4</b>
           <small>
-            ESP32-S3 · SX1262 915 MHz
+            ESP32-S3 · SX1262 863–928 MHz
             <br />
             Wire v{view.wire} · schedule {view.schedule} · {view.scheduler}
             <br />
@@ -596,8 +596,8 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           {view.accessConfigured === false && (
             <div className="alert error" role="alert">
               {lang === "id"
-                ? "Wi-Fi gateway TERBUKA dan dashboard tanpa kode. Atur password di Provisioning → Akses gateway, lalu reboot."
-                : "Gateway Wi-Fi is OPEN and the dashboard needs no code. Set a password under Provisioning → Gateway access, then reboot."}
+                ? "Gateway BELUM DILINDUNGI: dashboard tanpa kode, dan password Wi-Fi berubah setiap kali dinyalakan. Atur keduanya di Provisioning → Akses gateway, lalu reboot."
+                : "The Gateway is NOT PROTECTED: the dashboard needs no code, and the Wi-Fi password changes at every start. Set both under Provisioning → Gateway access, then reboot."}
             </div>
           )}
           {view.rebootRequired && (
@@ -746,7 +746,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                   {view.adaptiveLoRa} · {String(view.upstreamCommit).slice(0, 7)}
                 </dd>
                 <dt>Client contract</dt>
-                <dd className="mono">LoraExperimental v0.2.0 · {String(view.clientCommit).slice(0, 7)}</dd>
+                <dd className="mono">4.2.0-rc.17 · {String(view.clientCommit).slice(0, 7)}</dd>
                 <dt>Credential generation</dt>
                 <dd className="mono">{view.config?.generation || "—"}</dd>
                 <dt>PHY</dt>
@@ -906,8 +906,7 @@ function Diagnostics({ view, w, token, onError }) {
   const r = view.resources || {};
   async function logs() {
     try {
-      const res = await fetch("/api/logs", { headers: { "X-Commissioning-Token": token } });
-      if (!res.ok) throw Error(await res.text());
+      const res = await request(token, "/api/logs");
       download(await res.text(), "gateway-log.txt", "text/plain");
     } catch (e) {
       onError(e.message);

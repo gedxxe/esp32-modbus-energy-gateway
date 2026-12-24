@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, age, fresh } from "./api.js";
+import { api, request, age, fresh } from "./api.js";
 import { Icon, Field, Badge, Stat, Empty, Modal, download } from "./ui.jsx";
 import { NodeForm } from "./Nodes.jsx";
 import { NodeGrid, CheckpointForm, nodeWords } from "./NodeCards.jsx";
@@ -28,6 +28,7 @@ const copy = {
       "Register a node with its own pairing key, match its radio settings, then enable the gateway.",
     connect: "Open gateway",
     code: "Commissioning access code",
+    wait: "The Gateway limits how often a code can be tried. This page sends it again in {s} s.",
     intro:
       "Connect your device to the gateway access point, then enter the commissioning code printed on the Serial Monitor at 115200 baud. This local dashboard does not require internet access.",
     disabled: "Radio disabled",
@@ -58,6 +59,7 @@ const copy = {
       "Daftarkan node dengan pairing key tersendiri, cocokkan radio, lalu aktifkan gateway.",
     connect: "Buka gateway",
     code: "Kode akses commissioning",
+    wait: "Gateway membatasi seberapa sering kode dapat dicoba. Halaman ini mengirimnya lagi dalam {s} detik.",
     intro:
       "Hubungkan perangkat ke access point gateway, kemudian masukkan kode commissioning yang tampil di Serial Monitor pada 115200 baud. Dashboard lokal ini tidak membutuhkan akses internet.",
     disabled: "Radio nonaktif",
@@ -137,8 +139,16 @@ function App() {
         failures = 0;
         setLinkDown(false);
       } catch (e) {
+        // A rejected code stays rejected: go back to the form, do not repeat it.
+        if (e.rejected) {
+          setToken("");
+          setView(null);
+          setError(e.message);
+          return;
+        }
         failures++;
-        if (!e.network) setError(e.message);
+        if (e.wait) failures = 2; // After a restart of the Gateway. Try again quietly.
+        else if (!e.network) setError(e.message);
         else if (failures >= 3) setLinkDown(true);
       }
       if (!stopped) timer = setTimeout(tick, failures ? Math.min(2000 * failures, 10000) : 3000);
@@ -176,20 +186,25 @@ function App() {
   async function login(e) {
     e.preventDefault();
     setError("");
-    try {
-      await refresh(code);
-      setToken(code);
-      setCode("");
-    } catch (e) {
-      setError(e.message);
+    setBusy(true);
+    for (let done = false; !done; ) {
+      try {
+        await refresh(code);
+        setToken(code);
+        setCode("");
+        setError("");
+        done = true;
+      } catch (e) {
+        setError(e.wait ? t.wait.replace("{s}", e.wait) : e.message);
+        done = !e.wait;
+        if (e.wait) await new Promise((resume) => setTimeout(resume, e.wait * 1000));
+      }
     }
+    setBusy(false);
   }
   async function exportLogs() {
     try {
-      const r = await fetch("/api/logs", {
-        headers: { "X-Commissioning-Token": token },
-      });
-      if (!r.ok) throw Error(await r.text());
+      const r = await request(token, "/api/logs");
       download(await r.text(), "gateway-log.txt", "text/plain");
     } catch (e) {
       setError(e.message);
@@ -229,10 +244,10 @@ function App() {
               {error}
             </div>
           )}
-          <button className="primary">
+          <button className="primary" disabled={busy}>
             {t.connect} <span>↗</span>
           </button>
-          <small>Heltec WiFi LoRa 32 V3.4 · ESP32-S3 · SX1262 915 MHz · Energy Station v1 or Adaptive-LoRa v7</small>
+          <small>Heltec WiFi LoRa 32 V3.4 · ESP32-S3 · SX1262 863–928 MHz · Energy Station v1 or Adaptive-LoRa v7</small>
         </form>
         <div className="login-footer">
           <span>Midea Engineering · Local commissioning</span>

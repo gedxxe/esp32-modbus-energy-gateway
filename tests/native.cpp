@@ -3,6 +3,7 @@
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
 #include "core/access_settings.h"
+#include "code_limiter.h"
 #include "../firmware/include/adaptive/enterprise_profile.h"
 #include "adaptive/website_endpoint.h"
 #include "storage/sequences.h"
@@ -1155,8 +1156,143 @@ void accessStart() {
     record[i] ^= 1;
   }
   CHECK(!out.ap[0] && !out.code[0]);
+  // The random password of a first setup: valid for WPA2 and easy to read.
+  char password[kMaxLength + 1];
+  uint8_t random[kSetupLength];
+  for (unsigned seed = 0; seed < 256; ++seed) {
+    for (size_t i = 0; i < kSetupLength; ++i) random[i] = uint8_t(seed + 37 * i);
+    setupPassword(random, password);
+    CHECK(strlen(password) == kSetupLength && valid(password) && !strpbrk(password, "01ilo"));
+  }
+  CHECK(ownHost("192.168.4.1") && ownHost("192.168.4.1:80"));
+  for (const char *host : {"", "192.168.4.1.example.invalid", "example.invalid", "192.168.4.1.", "192.168.4.1:8080"})
+    CHECK(!ownHost(host));
 }
 
+// Wrong access codes cost time, the owner is never locked out.
+void accessCodeLimit() {
+  constexpr uint64_t T = CodeLimiter::kAttemptMs;
+  constexpr uint32_t owner = 1;
+  {
+    CodeLimiter limit;
+    CHECK(limit.waitMs(owner, 5000) == T);  // Also after a restart.
+    CHECK(limit.waitMs(owner, 5000 + T - 1) == 1);
+    CHECK(limit.waitMs(owner, 5000 + T) == 0);
+    CHECK(limit.waitMs(owner, 5000 + T) == 0);  // A correct code costs nothing.
+    limit.wrong(owner, 5000 + T);
+    CHECK(limit.waitMs(owner, 5000 + T) == T);
+    CHECK(limit.waitMs(owner, 5000 + 2 * T) == 0);
+    // Old attempts do not add up without a limit.
+    const uint64_t later = 1000 * T;
+    for (unsigned i = 0; i < CodeLimiter::kBurst; ++i) {
+      CHECK(limit.waitMs(owner, later) == 0);
+      limit.wrong(owner, later);
+    }
+    CHECK(limit.waitMs(owner, later) == T);
+  }
+  // Attackers that try every 100 ms, with changing addresses, for 6 hours.
+  for (uint32_t addresses : {1u, 3u, 4u, 5u, 200u}) {
+    CodeLimiter limit;
+    uint64_t compared = 0, ownerWait = 0;
+    const uint64_t end = 6 * 3600000ull;
+    for (uint64_t now = 0, n = 0; now < end; now += 100, ++n) {
+      const uint32_t peer = 100 + uint32_t(n % addresses);
+      if (!limit.waitMs(peer, now)) {
+        ++compared;
+        limit.wrong(peer, now);
+      }
+      if (addresses < CodeLimiter::kPeers && now >= T) ownerWait = std::max(ownerWait, limit.waitMs(owner, now));
+      else if (addresses < CodeLimiter::kPeers) limit.waitMs(owner, now);
+    }
+    CHECK(compared <= CodeLimiter::kPeers * (end / T));
+    CHECK(ownerWait == 0);
+    // A restart every 21 s gives no more attempts than waiting.
+    uint64_t restarted = 0;
+    for (unsigned boot = 0; boot < 100; ++boot) {
+      CodeLimiter fresh;
+      for (uint64_t now = 0; now < T + 1000; now += 100)
+        if (!fresh.waitMs(100, now)) { ++restarted; fresh.wrong(100, now); }
+    }
+    CHECK(restarted == 100);
+  }
+}
+
+// Somebody records every packet of a node and sends old ones again at any time, also
+// after a restart of the Gateway. A shown value is always newer than all before it.
+void recordedPackets() {
+  uint64_t state = 88172645463325252ull;
+  auto random = [&](uint32_t n) {
+    state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+    return uint32_t((state >> 32) % n);
+  };
+  Memory flash;
+  uint8_t key[32]{7};
+  Config c;
+  c.enabled = true;
+  c.nodes[0].occupied = c.nodes[0].enabled = true;
+  memcpy(c.nodes[0].key, key, 32);
+  std::vector<std::vector<uint8_t>> tape;
+  uint32_t sequence = 0, reading = 0, newest = 0, lastPoll = 0;
+  unsigned shown = 0;
+  for (unsigned start = 0; start < 60; ++start) {
+    Banks banks(flash, "a", "b", 2);
+    Sequences numbers(banks);
+    CHECK(numbers.load(start == 0));
+    IO io;
+    Gateway g(io);
+    g.configure(c);
+    uint64_t now = 1000;
+    uint32_t question = 0;
+    for (unsigned step = 0; step < 600; ++step) {
+      now += random(4000);
+      const uint32_t what = random(6);
+      if (what < 3 && !tape.empty()) {
+        const auto &old = tape[random(uint32_t(tape.size()))];
+        g.receive(old.data(), old.size(), now);
+      } else if (what == 3 || what == 4) {
+        Frame f;
+        f.type = what == 3 ? Hello : Telemetry;
+        f.length = what == 3 ? 24 : 32;
+        f.network = 1, f.source = 2, f.destination = 1, f.session = 9, f.sequence = ++sequence;
+        if (what == 3) {
+          f.payload[0] = 3, f.payload[1] = 7, f.payload[2] = 'x';
+        } else {
+          p32(f.payload, question);  // 0: a reading that nobody asked for
+          p32(f.payload + 20, ++reading);
+          question = 0;
+        }
+        std::vector<uint8_t> packet(MaxPacket);
+        packet.resize(encode(f, key, packet.data()));
+        tape.push_back(packet);
+        if (random(4)) g.receive(packet.data(), packet.size(), now);  // the attacker can hold it back
+      } else {
+        g.poll(0, 0, 0, now);
+      }
+      g.tick(now);
+      for (const auto &r : io.reservations) {
+        uint32_t number = 0;
+        const bool ok = numbers.take(r.network, r.node, r.session, number);
+        g.sequenceReady(r.index, r.token, ok, number, now);
+      }
+      io.reservations.clear();
+      TxJob job;
+      while (g.nextTx(now, job)) {
+        if (job.frame.type == Poll) {
+          CHECK(job.frame.sequence > lastPoll);
+          lastPoll = question = job.frame.sequence;
+        }
+        g.transmitted(job, true, now, 1);
+        now += 100;
+      }
+      if (g.nodes[0].hasLive && g.nodes[0].live.revision != newest) {
+        CHECK(g.nodes[0].live.revision > newest);
+        newest = g.nodes[0].live.revision;
+        ++shown;
+      }
+    }
+  }
+  CHECK(shown > 100);
+}
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1203,5 +1339,7 @@ int main(int argc, char **argv) {
   enterpriseProfileAndRetry();
   websiteEndpoint();
   accessStart();
+  accessCodeLimit();
+  recordedPackets();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

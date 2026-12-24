@@ -44,14 +44,14 @@ Status: binding contract for the three coordinated changes on branch `LoraExperi
 
 ## 5. Gateway API (device credentials, not cookies)
 
-`POST /api/iot-gateway`, headers `X-Gateway-Id: <gateway_id>`, `Authorization: Bearer <43 chars>`, `Content-Type: application/json`, body at most 16 KiB. 401 `GATEWAY_UNAUTHORIZED` for any credential problem, 429 `RATE_LIMITED` above 600 requests per minute per gateway, 503 `IOT_GATEWAY_NOT_CONFIGURED` when the feature is off.
+`POST /api/iot-gateway`, headers `X-Gateway-Id: <gateway_id>`, `Authorization: Bearer <43 chars>`, `Content-Type: application/json`, body at most 16 KiB, or 32 KiB for a `sync` with `diagnostics` or per-node counters (413 `BODY_TOO_LARGE` above). 401 `GATEWAY_UNAUTHORIZED` for any credential problem, 429 `RATE_LIMITED` above 600 requests per minute per gateway, 503 `IOT_GATEWAY_NOT_CONFIGURED` when the feature is off.
 
 | action | request | response |
 | --- | --- | --- |
 | `sync` | `firmware`, `network_id`, `region`, `frequency_khz`, `nodes`: array of `{lora_node_id, seen_age_s, rssi, snr, status_flags, device_fingerprint}` for nodes heard since boot (fingerprint may be `null`) | 200 `{server_time, poll_interval_s, bindings:[{lora_node_id, device_id, plant, meter_id, meter_profile, display_name, location, device_fingerprint}], candidates:[{device_id, plant, meter_id, meter_profile, display_name, location}]}`. `candidates` are the owner's active, unbound, non-archived cards. Updates gateway `last_seen_at` and node state. |
-| `bind` | `lora_node_id`, `device_id`, `lora_credential` (Client LoRa file text, at most 8 KiB) | 201 binding, 409 `NODE_TAKEN` or `DEVICE_BOUND`, 403 owner mismatch, 404 unknown card |
+| `bind` | `lora_node_id`, `device_id`, `lora_credential` (Client LoRa file text, at most 8 KiB) | 201 binding, 409 `NODE_TAKEN` or `DEVICE_BOUND`, `DEVICE_INACTIVE`, 403 owner mismatch, 404 unknown card, 400 `INVALID_INPUT`. A repeat after a lost answer gives 409 `NODE_TAKEN`; the next `sync` confirms the binding |
 | `unbind` | `lora_node_id` | 200 |
-| `ingest` | `lora_node_id`, `event` (exactly the JSON the Client would POST to `/api/iot-ingest`) | Same status codes and bodies as `/api/iot-ingest` for that event (201 stored, 200 duplicate, 409 conflict, 4xx invalid). The website checks: active gateway, binding exists, `event.device_id/meter_id/meter_profile` match the bound card, then stores through the same code path as `/api/iot-ingest`. Sets `last_transport='lora'`, `last_gateway_id`, `last_lora_at`. |
+| `ingest` | `lora_node_id`, `event` (exactly the JSON the Client would POST to `/api/iot-ingest`) | Same status codes and bodies as `/api/iot-ingest` for that event (201 stored, 200 duplicate, 409 conflict, 4xx invalid). The website checks: active gateway, binding exists, `event.device_id/meter_id/meter_profile` match the bound card, then stores through the same code path as `/api/iot-ingest`. A missing binding, a revoked card or another card gives 403 `DEVICE_BINDING_MISMATCH`. Sets `last_transport='lora'`, `last_gateway_id`, `last_lora_at`. |
 
 `/api/iot-ingest` (unchanged contract) additionally sets `last_transport='wifi'` and `last_wifi_at`.
 
@@ -61,9 +61,9 @@ STATION_STATUS grows from 13 to 17 bytes: offset 13 is `u32 device_fingerprint` 
 
 ## 7. Gateway firmware (v0.2.0)
 
-- Wi-Fi AP stays for the local dashboard; a station connection to the factory Wi-Fi (SSID/password set on the dashboard, verified NVS write) gives internet access. Clock from SNTP. TLS with the ESP-IDF certificate bundle. The radio worker, its SPI ownership and the storage owner rules are unchanged; all website traffic runs in its own low-priority task with bounded timeouts and never blocks HTTP handlers or the radio.
+- Wi-Fi AP stays for the local dashboard; a station connection to the factory Wi-Fi (SSID/password set on the dashboard, verified NVS write) gives internet access. Clock from SNTP (saved host, DHCP or public server) or from the operator. TLS with the ESP-IDF certificate bundle. The radio worker, its SPI ownership and the storage owner rules are unchanged; all website traffic runs in its own low-priority task with bounded timeouts and never blocks HTTP handlers or the radio.
 - Website tab: upload `gateway_credentials.json`, see connection state, last sync, last error.
-- `sync` every `poll_interval_s` (default 60 s) and after every pairing change; binding cache kept in RAM and a verified NVS copy so names and locations survive offline reboots.
+- `sync` every `poll_interval_s` (default 60 s) and after every pairing change; binding cache kept in RAM and a verified copy in flash so names and locations survive offline reboots.
 - Forwarding: durable outbox records are converted with the vendored Client codec (`lora_app::toWebsiteEvent` with the binding's device/meter/profile) and sent with `ingest`; a record is marked consumed only after 201 or 200. Telemetry is sent best effort (latest per node). Status heartbeats are reported in `sync`, not ingested.
 - Pairing: Add Client lists website `candidates` when the website is reachable; choosing one assigns a node, generates the Client LoRa file as today, and calls `bind` with that file. Offline pairing still works with a local label and is bound later.
 - Dashboard, OLED: each Client shows its card name, location, device ID, fingerprint check, last LoRa contact and website forwarding state.
@@ -98,10 +98,10 @@ The Gateway reads a bounded response body (at most 1 KiB) and classifies each du
 | --- | --- |
 | 200 or 201 with a JSON body whose `event_id` equals the submitted event's | Consume (advance the cursor) |
 | 400 `INVALID_IOT_EVENT`, 409 `EVENT_CONFLICT` | Release the record as rejected. Count it and keep the last rejected event ID and code visible on the dashboard and in `sync`. After five such records in a row, keep the next ones (see below). |
-| 425 `IOT_EVENT_TOO_EARLY` (new, `ingest` only) | Hold this record for at least `Retry-After` seconds. The delay starts at 60 s and doubles with each refusal up to 900 s. Other records continue. |
+| 425 `IOT_EVENT_TOO_EARLY` (new, `ingest` only) | Hold this record for at least `Retry-After` seconds, at most 3,600. The delay starts at 60 s and doubles with each refusal up to 900 s. Other records continue. |
 | 403 (any code), 404, 503 `IOT_GAS_NOT_READY` | Hold this node; other nodes continue. Re-evaluated after every successful `sync`. |
 | Any other 4xx except 401, 408 and 429 | Hold this record with the same growing delay. Never release it. Other records continue. |
-| 401, 408, 429, other 5xx, any other status, a body that is not the expected JSON, or a transport error | Retry for the whole Gateway with backoff, honouring `Retry-After`. Never release. |
+| 401, 408, 429, other 5xx, any other status, a body that is not the expected JSON, or a transport error | Retry for the whole Gateway with backoff, honouring `Retry-After` up to 3,600 s. Never release. A failed `sync` uses its backoff only. |
 
 A 400 or 409 is final only while the website accepts other records. The Gateway counts such refusals per node and for all nodes together. After five records of one node in a row, the next ones of that node are held like another 4xx until a record of that node is accepted. After five different refused records in a row over all nodes, with 425 and other 4xx answers included, no record is released as rejected until the website accepts one; further refusals then delay the records of the refusing nodes; other nodes and live readings continue. This delay starts at 2 s, doubles up to 300 s and ends when a record of a refusing node is accepted. Both counts are kept in RAM and start again after a restart, so no record is released as rejected in the first hour after a start; it is held instead.
 
@@ -116,7 +116,7 @@ A 5xx can also come from a single record. A record with three server errors, mis
 ### 10.3 Identity of durable records
 
 - The Gateway keeps, per node, the last device fingerprint reported in STATION_STATUS, in RAM and in a verified NVS copy, so it survives a reboot.
-- Each durable record is tagged at admission with that node's last known fingerprint (0 when none is known). The outbox format carries a version; records written by an older format read as tag 0.
+- Each durable record is tagged at admission with that node's last known fingerprint (0 when none is known). After each start the Client holds its durable records and live values until a STATION_STATUS of this start was accepted, so the tag is not that of an earlier card. After 20 statuses without acceptance, about 10 minutes, it sends them anyway and shows this on its page. The outbox format carries a version; records written by an older format read as tag 0.
 - A record is forwarded only to a binding whose fingerprint equals the record's tag. A record whose tag differs from the current binding, or is 0, is quarantined: held, counted, and shown on the dashboard with its node and tag. It is never released silently and never sent under another card.
 - When a node reports its first fingerprint under a LoRa credential, its unsent records with tag 0 from the same credential are attached to that fingerprint automatically. Records of an earlier credential and records that the operator has attached stay as they are. The Gateway logs the node, the fingerprint and the number of records.
 - Remaining case: if a node moves to another meter with the same profile before its first STATION_STATUS, and without new LoRa credentials, its earlier records are sent to the new card. The Gateway cannot detect this. Provision new credentials when a node moves, or let it report its status once before the move.
@@ -126,7 +126,7 @@ A 5xx can also come from a single record. A record with three server errors, mis
 
 ### 10.4 Forwarding window
 
-One held node or record must not stop other nodes. The window refill skips held, quarantined and finished records. A completed record is never posted again. The contiguous release cursor advances past a slot only after it has been consumed, released as rejected, discarded by the operator, or confirmed unreadable. That means three failed CRC checks across at least two boots, or three within one boot when the slot is still unreadable 24 hours after the most recent slot began to fail. A failed file access does not count. Unreadable slots are counted and shown as lost. A node may hold at most half of the outbox ring, counting only records that still have to be sent. When three quarters of the ring are unsent, a node with more than 32 unsent records is refused before it reaches that half. Beyond these limits its new records are not admitted (`NOT_ADMITTED`), so healthy nodes keep their capacity.
+One held node or record must not stop other nodes. The window refill skips held, quarantined and finished records. A completed record is never posted again. The contiguous release cursor advances past a slot only after it has been consumed, released as rejected, discarded by the operator, or confirmed unreadable. That means three failed CRC checks across at least two boots, or three within one boot when the slot is still unreadable 24 hours after the most recent slot began to fail. A failed file access does not count. Unreadable slots are counted and shown as lost. A node may hold at most half of the outbox ring, counting only records that still have to be sent. When three quarters of the ring are unsent, a node with more than 32 unsent records is refused before it reaches that half. Beyond these limits its new records are refused (see 10.6), so healthy nodes keep their capacity.
 
 ### 10.5 Client transport choice
 
@@ -149,8 +149,9 @@ The website stores the latest `diagnostics` object and the per-node counters (mi
 
 ### 10.7 Re-audit decisions (2026-12-16, evening)
 
-- **Offline backoff (Client).** When a Wi-Fi turn and the following LoRa turn both end without success, the next turn's failure window doubles: 10, 20, 40, then at most 60 min. Any success resets it to 10 min. The backoff step is kept with the retained mode in RTC memory and has the same single owner. A retained Wi-Fi turn is written only when a station network is configured.
+- **Offline backoff (Client).** When a Wi-Fi turn and the following LoRa turn both end without success, the next turn's failure window doubles: 10, 20, 40, then at most 60 min. Any success resets it to 10 min. A LoRa turn in which no Beacon was heard always ends after 10 min. The backoff step is kept with the retained mode in RTC memory and has the same single owner. A retained Wi-Fi turn is written only when a station network is configured.
 - **Wi-Fi turn and durable records (Client).** The Wi-Fi switch decision uses the current age of the oldest unaccepted durable record directly; a heartbeat accepted earlier does not extend it.
+- **Refused offers (Client).** After three refused offers in a row, or a record that is too large for a turn, the Client makes one offer every 15 minutes until one is admitted. Before 4.2.0-rc.17 it stopped until a restart.
 - **Undeliverable durable record (Gateway).** A record whose stored bytes cannot be converted into a website event for the bound card (for example a meter profile that differs from the card's) is quarantined like an identity mismatch (10.3), with reason `record_profile_mismatch`, and later records continue. Its original bytes are kept.
 - **Outbox file safety (Gateway).** An existing outbox ring is never recreated or truncated after an open or read error. It is created only when the file is confirmed absent and no persisted cursor or last sequence exists. One exception: a ring left over from an interrupted creation is created again. It must be shorter than expected, contain only zeros, and have no cursor and no last-sequence file. No record was ever acknowledged from such a ring.
 - **Per-node diagnostics (website).** `sync` may carry counters for only some nodes. The website merges them per node (a node absent from a request keeps its last stored counters). A counter value of 0 clears that node's counter.

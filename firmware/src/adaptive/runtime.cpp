@@ -288,20 +288,79 @@ bool storeAirtimeRecord(const airtime_ledger::Record &record) {
 }
 
 // --------------------------------------------------------- LittleFS adapter
+bool commitFile(FILE *file) { return fsync(fileno(file)) == 0; }
+KeptFiles outboxFiles{commitFile};  // Storage task only, except suspect().
+
 class FsOutboxFile final : public OutboxFile {
  public:
   FileStatus open(size_t &size) override {
-    file_.close();
+    outboxFiles.ring.close();
     const FileStatus status = probe(kOutboxPath, size);
     if (status != FileStatus::Present) return status;
-    return openFile(file_, kOutboxPath, "r+") ? FileStatus::Present : FileStatus::Error;
+    return ringOpen() ? FileStatus::Present : FileStatus::Error;
   }
-  bool removeUnused() override {
-    file_.close();
-    return noMetadata() && LittleFS.remove(kOutboxPath);
+  FileStatus removeUnused() override {
+    outboxFiles.ring.close();
+    const FileStatus other = metadata();
+    if (other != FileStatus::Missing) return other;
+    return outboxFiles.changed(LittleFS.remove(kOutboxPath)) ? FileStatus::Missing : FileStatus::Error;
   }
-  bool create(size_t bytes) override {
-    if (!noMetadata()) return false;
+  bool create(size_t bytes) override { return outboxFiles.changed(createRing(bytes)); }
+  bool read(size_t offset, uint8_t *bytes, size_t length) override {
+    return ringOpen() && outboxFiles.ring.read(offset, bytes, length);
+  }
+  bool write(size_t offset, const uint8_t *bytes, size_t length) override {
+    // A failed slot write keeps the files open: append() repeats the slot through
+    // the same handle. Opening again here lost such a slot when errors came back.
+    return ringOpen() && outboxFiles.ring.write(offset, bytes, length);
+  }
+  FileStatus readCursor(uint32_t &value) override {
+    return readSequence(kCursorPath, value);
+  }
+  bool writeCursor(uint32_t value) override {
+    return outboxFiles.changed(writeSequence(kCursorPath, kCursorTemp, value));
+  }
+  FileStatus readLast(uint32_t &value) override {
+    return readSequence("/alora/last", value);
+  }
+  bool writeLast(uint32_t value) override {
+    return outboxFiles.changed(writeSequence("/alora/last", "/alora/last.tmp", value));
+  }
+  bool readState(size_t index, uint8_t *bytes, size_t length) override {
+    const size_t offset = index * length;
+    const FileStatus status = stateOpen();
+    if (status == FileStatus::Error) return false;
+    if (status == FileStatus::Missing || offset >= outboxFiles.state.size()) { memset(bytes, 0, length); return true; }
+    return outboxFiles.state.read(offset, bytes, length);
+  }
+  bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
+    return outboxFiles.changed(writeRow(index * length, bytes, length));
+  }
+
+ private:
+  static bool ringOpen() {
+    outboxFiles.refresh();
+    return outboxFiles.ring || outboxFiles.changed(openFile(outboxFiles.ring, kOutboxPath, "r+"));
+  }
+  static FileStatus stateOpen() {
+    outboxFiles.refresh();
+    if (outboxFiles.state) return FileStatus::Present;
+    size_t size = 0;
+    const FileStatus status = probe(kStatePath, size);
+    if (status != FileStatus::Present) return status;
+    return outboxFiles.changed(openFile(outboxFiles.state, kStatePath, "r+")) ? FileStatus::Present : FileStatus::Error;
+  }
+  static bool writeRow(size_t offset, const uint8_t *bytes, size_t length) {
+    FileStatus status = stateOpen();
+    if (status == FileStatus::Missing) {
+      const int fd = exclusiveCreate(kStatePath);
+      if (fd < 0 || ::close(fd) != 0) return false;
+      status = stateOpen();
+    }
+    return status == FileStatus::Present && outboxFiles.state.write(offset, bytes, length);
+  }
+  static bool createRing(size_t bytes) {
+    if (metadata() != FileStatus::Missing) return false;
     LittleFS.mkdir("/alora");
     const int fd = exclusiveCreate(kOutboxPath);
     if (fd < 0) return false;
@@ -314,61 +373,17 @@ class FsOutboxFile final : public OutboxFile {
     }
     return ::close(fd) == 0 && written == bytes;
   }
-  bool read(size_t offset, uint8_t *bytes, size_t length) override {
-    return file_.read(offset, bytes, length);
-  }
-  bool write(size_t offset, const uint8_t *bytes, size_t length) override {
-    return file_.write(offset, bytes, length);
-  }
-  FileStatus readCursor(uint32_t &value) override {
-    return readSequence(kCursorPath, value);
-  }
-  bool writeCursor(uint32_t value) override {
-    return writeSequence(kCursorPath, kCursorTemp, value);
-  }
-  FileStatus readLast(uint32_t &value) override {
-    return readSequence("/alora/last", value);
-  }
-  bool writeLast(uint32_t value) override {
-    return writeSequence("/alora/last", "/alora/last.tmp", value);
-  }
-  bool readState(size_t index, uint8_t *bytes, size_t length) override {
-    const size_t offset = index * length;
-    if (!state_) {
-      size_t size = 0;
-      const FileStatus status = probe(kStatePath, size);
-      if (status == FileStatus::Missing) { memset(bytes, 0, length); return true; }
-      if (status == FileStatus::Error) return false;
-      if (!openFile(state_, kStatePath, "r+")) return false;
-    }
-    if (offset >= state_.size()) { memset(bytes, 0, length); return true; }
-    return state_.read(offset, bytes, length);
-  }
-  bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
-    if (!state_) {
-      size_t size = 0;
-      const FileStatus status = probe(kStatePath, size);
-      if (status == FileStatus::Error) return false;
-      if (status == FileStatus::Missing) {
-        const int fd = exclusiveCreate(kStatePath);
-        if (fd < 0 || ::close(fd) != 0) return false;
-      }
-      if (!openFile(state_, kStatePath, "r+")) return false;
-    }
-    return state_.write(index * length, bytes, length);
-  }
-
- private:
-  static bool commit(FILE *file) { return fsync(fileno(file)) == 0; }
   static bool openFile(SyncedFile &file, const char *path, const char *mode) {
     char absolute[64];
     return absolutePath(path, absolute) && file.open(absolute, mode);
   }
-  static bool noMetadata() {
+  static FileStatus metadata() {
     size_t ignored = 0;
-    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath})
-      if (probe(path, ignored) != FileStatus::Missing) return false;
-    return true;
+    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath}) {
+      const FileStatus status = probe(path, ignored);
+      if (status != FileStatus::Missing) return status;
+    }
+    return FileStatus::Missing;
   }
   static bool absolutePath(const char *path, char (&absolute)[64]) {
     strlcpy(absolute, kLittleFsMount, sizeof(absolute));
@@ -408,13 +423,11 @@ class FsOutboxFile final : public OutboxFile {
     put32(b, value);
     put32(b + 4, crc32(b, 4));
     // Only a committed file may replace the last good one.
-    SyncedFile f(commit);
+    SyncedFile f(commitFile);
     const bool ok = openFile(f, temp, "w") && f.write(0, b, sizeof(b));
     f.close();
     return ok && LittleFS.rename(temp, path);
   }
-
-  SyncedFile file_{commit}, state_{commit};  // both stay open
 };
 
 // ----------------------------------------------------------------- shared
@@ -1425,6 +1438,7 @@ bool lastResult(CommandResult &out) {
   xSemaphoreGive(viewMutex);
   return true;
 }
+void suspectOutboxFiles() { outboxFiles.suspect(); }
 void wakeWebsiteStorage() {
   if (!storageQ) return;
   StorageJob job;
@@ -1447,7 +1461,7 @@ const RecordPage *records(uint32_t after) {
   return ready ? &recordPage : nullptr;
 }
 const char *upstreamCommit() { return "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe"; }
-const char *clientCommit() { return "8da957ce3559611b13aa9241a086476d99b5a55a"; }
+const char *clientCommit() { return "d7ede3140f594f2282fabe1e14e677088a3d867a"; }
 
 } // namespace adaptive
 } // namespace gw

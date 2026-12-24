@@ -47,6 +47,9 @@ SHARED = {
     "CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": "12",
     "CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT": "y",
     "CONFIG_ESP_WIFI_MBEDTLS_TLS_CLIENT": "y",
+    "CONFIG_LWIP_IP_FORWARD": "n",
+    "CONFIG_LWIP_IPV4_NAPT": "n",
+    "CONFIG_LWIP_IPV4_NAPT_PORTMAP": "n",
     "CONFIG_LWIP_TCP_SND_BUF_DEFAULT": "2872",
     "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE": "y",
     "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL": "y",
@@ -348,6 +351,9 @@ CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=y
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
 CONFIG_BT_ENABLED=y
 CONFIG_LWIP_MAX_SOCKETS=10
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+CONFIG_LWIP_IPV4_NAPT_PORTMAP=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
@@ -418,6 +424,21 @@ CONFIG_CAMERA_TASK_STACK_SIZE=4096
         self.after["CONFIG_MBEDTLS_DYNAMIC_BUFFER"] = "n"
         self.after[SYMMETRIC] = "16384"
         self.assertEqual(len(self.inspect()[0]), 4)
+
+    def test_access_point_is_no_router(self):
+        # Without forwarding, Kconfig leaves the two NAT options out.
+        for key in ("CONFIG_LWIP_IPV4_NAPT", "CONFIG_LWIP_IPV4_NAPT_PORTMAP"):
+            self.after.pop(key)
+        self.after["CONFIG_LWIP_IP_FORWARD"] = "n"
+        self.assertEqual(self.inspect()[0], [])
+        self.after["CONFIG_LWIP_IP_FORWARD"] = "y"
+        self.assertEqual(len(self.inspect()[0]), 1)
+        options = configparser.ConfigParser(interpolation=None)
+        options.read(Path(__file__).parents[1] / "firmware" / "sdkconfig.adaptive.ini", encoding="utf-8")
+        for line in options["tls-record-budget"]["custom_sdkconfig"].split():
+            key, value = line.split("=")
+            self.assertEqual(SHARED.get(key), value, key)
+        self.assertIn("CONFIG_LWIP_IP_FORWARD=n", options["tls-record-budget"]["custom_sdkconfig"])
 
     def test_protected_keys_and_unknown_changes(self):
         for key in self.before[0].keys() - SHARED.keys() - {SYMMETRIC}:

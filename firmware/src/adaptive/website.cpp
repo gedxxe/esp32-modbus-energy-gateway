@@ -370,7 +370,10 @@ class BindingStage {
  private:
   bool copyPrefix() {
     staged_ = LittleFS.open(kBindingTemp, "w");
-    if (!staged_) return false;
+    if (!staged_) {
+      suspectOutboxFiles();
+      return false;
+    }
     if (offset_ && (!prior_ || !prior_.seek(0))) return false;
     auto &chunk = scratch.io;
     for (size_t copied = 0; copied < offset_;) {
@@ -423,6 +426,11 @@ bool loadBindingIndex(const char *path, uint32_t scope, BindingIndex &out) {
     return false;
   out.loaded = true;
   return true;
+}
+bool activateBindings() {
+  if (LittleFS.rename(kBindingTemp, kBindingFile)) return true;
+  suspectOutboxFiles();
+  return false;
 }
 bool candidateLocked(unsigned index, Card &out) {
   if (!published.online) return false;
@@ -1734,8 +1742,10 @@ void storageInit() {
       File stage = LittleFS.open(kBindingTemp, "w");
       if (stage && stage.write(legacy.data.get(), n) == n) {
         stage.close();
-        if (loadBindingIndex(kBindingTemp, scope, cached) && !LittleFS.rename(kBindingTemp, kBindingFile))
+        if (loadBindingIndex(kBindingTemp, scope, cached) && !activateBindings())
           cached = {};
+      } else if (!stage) {
+        suspectOutboxFiles();
       }
     }
   }
@@ -1747,6 +1757,12 @@ void storageInit() {
         fort::iot::identifier(entry.device))
       storedIntents[id] = {entry.generation, entry.scope, true};
   }
+  prefs.end();
+  // Earlier versions kept up to 24,000 bytes of bindings in NVS. Once the file
+  // is in use, that copy only takes the space that settings and identities need.
+  bool removed = false;
+  if (cached.loaded && removeSetting(kCache, removed) && removed)
+    Serial.println("[Website] old copy of the bindings removed from NVS");
   Lock lock;
   credentials = remote; wifi = sta;
   memcpy(ntpHost, savedNtp, sizeof(ntpHost));
@@ -2113,7 +2129,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
     Lock lock;
     cachePending = false;
     if (cacheRevision == revision) {
-      if (intact && (!persist.changed || LittleFS.rename(kBindingTemp, kBindingFile))) {
+      if (intact && (!persist.changed || activateBindings())) {
         if (!persist.changed) verified.profiles = bindings.profiles;
         bindings = verified;
         candidates = std::move(persist.candidates);
@@ -2325,6 +2341,9 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
       if (disposition == SlotRead::IoError) profilePass.failed = true;
       if (disposition == SlotRead::Damaged && !damagedState) {
         damagedState = true;
+        // After a failed read LittleFS can give wrong bytes from its cache as
+        // good ones. Read again from the flash before the row is written.
+        suspectOutboxFiles();
         if (outbox.noteDamagedState(uint32_t(seq)))
           Serial.printf("[Outbox] state row of record %lu was damaged and is written again\n", (unsigned long)seq);
       }
@@ -2347,6 +2366,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         pinnedReason = result == SlotRead::Damaged ? "slot_damaged" : "slot_read_error";
       }
       if (result == SlotRead::Damaged) {
+        if (recordState.failedReads < 3) suspectOutboxFiles();  // as above; each opening writes to the flash
         outbox.noteDamaged(uint32_t(seq), recordState, now);
       } else if (result == SlotRead::Valid && nodeId(record.client)) {
         if (recordState.failedReads) {

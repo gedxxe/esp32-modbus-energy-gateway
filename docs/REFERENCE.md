@@ -65,7 +65,11 @@ The settings are stored in plain NVS. Flash encryption is not configured. A pers
 
 ### Local API
 
-The dashboard is reachable only on the address of the Gateway's own access point. A request from the station network receives 403. The connection is HTTP without encryption. When an access code is set, every data and command request needs it in the header `X-Commissioning-Token`.
+The dashboard is reachable only on the address of the Gateway's own access point. The web server closes a connection from the station network before it reads from it. The connection is HTTP without encryption. When an access code is set, every data and command request needs it in the header `X-Commissioning-Token`.
+
+Without a stored password (first setup) the access point uses WPA2 with a random password of 12 characters, about 59 bits, for this start. The display and the serial output show it. The dashboard then needs no code, but it answers only when the browser opened `192.168.4.1` itself, so that a website cannot use the browser of the operator.
+
+A wrong code costs time (`code_limiter.h`). Each address on the access point earns one try every 20 seconds, beginning with its first contact, and keeps at most 3. Only a wrong code uses a try up. Without a try the answer is 429 with `Retry-After`, and the code is not compared. The Gateway keeps 4 addresses and forgets the one that was silent for the longest time, so all addresses together have at most 4 tries in 20 seconds, about 17,000 a day. A restart begins without a try and gives an attacker nothing. The answer to a correct code carries the header `X-Gateway-Session` with a random value of this start. A page that returns it with the code never waits. Someone on the access point can still disturb the dashboard with many or slow connections, or keep others from logging in with 4 or more addresses at the same time. Radio, storage and uploads are other tasks and continue.
 
 | Route | Adaptive | Wire v1 | Content |
 | --- | --- | --- | --- |
@@ -155,7 +159,7 @@ A durable record therefore needs at least two turns of its Client. In large netw
 
 - The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, the low byte of the credential generation, and the device fingerprint. The same reading with another fingerprint is a separate record.
 - The same identity with the same bytes is a duplicate and is acknowledged again.
-- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it, and an operator has to decide.
+- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it and sends nothing else over LoRa, so an operator has to decide.
 - A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The Client sees `MISSING`, not `NOT_ADMITTED`, so it never stops after repeated refusals. The record stays on the Client.
 - Live power and station status are acknowledged when they arrive and are kept in RAM only. An older live value never replaces a later one.
 
@@ -240,6 +244,8 @@ One record that cannot be sent holds all finished records behind it. When 1,792 
 
 - A slot counts as lost only after three failed reads in at least two starts, or after one day of failed reads in one start. The dashboard shows the number of lost records.
 - A read or write error of the file system leaves the record pending.
+- A damaged block pointer in the ring file, for which LittleFS has no checksum, can make slots unreadable or impossible to write for ever, and it is not repaired: a copy of the file during returning flash errors could take the whole outbox offline.
+- After failed writes or erases of the flash LittleFS keeps the failed bytes in its cache. When such errors come back within a few writes, an acknowledged record can be missing after a restart. A model of the storage found no such case in 25,710 sampled cases, but it did not try every pair of errors. Power cuts alone do not cause it. A new mount after a failed write removes the cause and is not built yet.
 - A state row with a wrong CRC is written again as empty after three scans. Its record is sent again.
 - The Gateway creates the ring only when the file is missing and no cursor or last sequence exists. A short file is created again only when it contains zeros and none of the other files exists. In every other case the outbox stays offline and the file stays as it is.
 - The state file has no second copy. The scan of a large ring is not divided over several turns of the storage task, so slow flash can delay an admission.
@@ -255,7 +261,9 @@ A record is sent only for the website card whose fingerprint equals the fingerpr
 
 When a Client reports its first fingerprint under a credential, its records without a fingerprint from the same credential receive that fingerprint. The event log names the Client and the number of records.
 
-The Gateway cannot detect one case: a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+The Gateway cannot detect two cases. In the first, a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+
+In the second, a Client gets another card, keeps its credential, and its first status after the start is lost on the air. The Gateway then gives its next records the earlier fingerprint, until a status arrives. When the earlier card is still bound, these records go to that card. When the new card is bound already, they go into quarantine. Therefore change the card of the position before the Client starts with the new card, and look at the quarantine afterwards.
 
 ### Sync and binding
 
@@ -290,7 +298,7 @@ The Gateway gives up a record only when the website refused exactly this record 
 | Refusing Clients after 5 refusals in a row | 2 s | 300 s |
 | Not enough memory | 10 s | 10 s |
 
-The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`).
+The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path or of one record longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`). A failed sync does not use it and follows its own backoff. It never makes the wait of refusing Clients longer, so their good records go on.
 
 A lost answer or a restart can send a record twice. The website recognises it by device ID and event ID. Live values are sent only while the fingerprint matches the card, and a lost live value is not repeated.
 
@@ -623,9 +631,10 @@ The Adaptive images refuse a network outside the limits of its profile. They add
 | ArduinoJson | 7.3.1 | MIT |
 | Adafruit SSD1306, GFX, BusIO | 2.5.13, 1.11.11, 1.17.0 | BSD, BSD, MIT |
 | React, React DOM | 18.3.1 | MIT |
+| ESP Web Tools (browser flasher), unchanged copy | 10.5.2 | Apache-2.0 |
 | esbuild, jsdom (computer only) | 0.25.12, 26.1.0 | MIT |
 | Adaptive-LoRa, vendored | `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` | GPL-3.0-only |
-| Client headers (`StationContract`), vendored | `8da957ce3559611b13aa9241a086476d99b5a55a` | GPL-3.0-only |
+| Client headers (`StationContract`), vendored | `d7ede3140f594f2282fabe1e14e677088a3d867a` (4.2.0-rc.17) | GPL-3.0-only |
 
 Never edit the vendored folders by hand. `python tools/check_vendor.py --self-test` compares every file with its hash. Run the radio and compatibility tests again before you change RadioLib.
 
@@ -641,6 +650,7 @@ The Adaptive images build their own ESP-IDF libraries from `firmware/sdkconfig.a
 | Dynamic Wi-Fi receive buffers | 12 | Limits the heap during a burst |
 | A-MPDU | Off | Limits the heap |
 | TCP send buffer | 2,872 bytes | Limits the heap |
+| IP forwarding and NAT | Off | A device on the access point reaches the Gateway and not the factory network behind it |
 | PSRAM | Off | The board has none |
 
 `python tools/check_sdkconfig.py heltec_v3_adaptive` compares the built SDK with the approved options. The first build takes longer because it compiles the SDK. The path of the staging folder must not contain spaces. Do not commit generated SDK files.

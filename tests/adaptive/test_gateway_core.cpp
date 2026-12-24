@@ -338,11 +338,12 @@ struct PowerFile final : OutboxFile {
     }
     return true;
   }
-  bool removeUnused() override {
-    if (inner.cursorExists || inner.last || !inner.metadata.empty() || !step()) return false;
+  FileStatus removeUnused() override {
+    if (inner.cursorExists || inner.last || !inner.metadata.empty()) return FileStatus::Present;
+    if (!step()) return FileStatus::Error;
     inner.exists = false;
     inner.data.clear();
-    return true;
+    return FileStatus::Missing;
   }
   bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
   bool write(size_t o, const uint8_t *b, size_t n) override {
@@ -396,6 +397,30 @@ static void failedCommitTests() {
   CHECK(!file.ring.read(100 * kSlotBytes, slot, sizeof(slot)));
   file.ring.close();
   CHECK(!file.ring && !file.ring.write(0, slot, 1) && !file.ring.read(0, slot, 1));
+}
+
+// A failed change can leave LittleFS with open handles that no longer belong to
+// their file. Later writes then succeed and store nothing.
+static void keptFileTests() {
+  constexpr const char *path = "outbox-kept-test.tmp";
+  KeptFiles files([](FILE *) { return commits; });
+  uint8_t one = 1;
+  CHECK(files.ring.open(path, "w+b") && files.state.open(path, "r+b"));
+  files.refresh();
+  CHECK(files.ring && files.state);  // nothing failed, so the handles stay
+  commits = false;
+  CHECK(!files.changed(files.ring.write(0, &one, 1)));
+  commits = true;
+  files.refresh();
+  CHECK(!files.ring && !files.state);  // both: the file of the failed change does not matter
+  CHECK(files.ring.open(path, "r+b"));
+  CHECK(files.changed(files.ring.write(0, &one, 1)));
+  files.refresh();
+  CHECK(files.ring);
+  files.suspect();  // the website task saw a failed change
+  files.refresh();
+  CHECK(!files.ring);
+  std::remove(path);
 }
 
 // Storage pass of the firmware, reduced to nodes that cannot deliver.
@@ -858,6 +883,18 @@ static void outboxStartTests() {
   large.inner.create(17 * kSlotBytes);
   CHECK(!strcmp(box.begin(large, 16), "outbox_size_mismatch") && !Outbox::retryable("outbox_size_mismatch"));
   CHECK(!Outbox::retryable("outbox_active_range_invalid") && !Outbox::retryable("outbox_missing_with_sequence"));
+  // The repair of a short file fails once. That is no reason to stay offline.
+  for (const bool readFails : {false, true}) {
+    PowerFile p;
+    p.inner.create(5 * kSlotBytes);
+    p.left = 0;
+    p.inner.failRead = readFails;
+    const char *error = box.begin(p, 16);
+    CHECK(Outbox::retryable(error));
+    p.left = UINT32_MAX;
+    p.inner.failRead = false;
+    CHECK(box.begin(p, 16) == nullptr);
+  }
   // One failed open, then a normal attempt in the same boot.
   MemoryFile f;
   CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::STORED);
@@ -1687,6 +1724,17 @@ static void retryScopeTests() {
     CHECK(judge(holds, streak, r, Delivery::Retry, 429, 120, 0).minimum == 120);
     judge(holds, streak, r, Delivery::Retry, 422, 300, 1000);
     CHECK(holds.until(5) == 1300);
+    // One answer cannot put the record aside for longer than the path.
+    judge(holds, streak, r, Delivery::HoldRecord, 425, 31536000, 1000);
+    CHECK(holds.until(5) == 1000 + Backoff::kLongestWait);
+    // It holds only the refused records. The good ones of the same node go on
+    // after the pause of refusing nodes, which has its own delay.
+    ForwardingHolds many;
+    RefusalStreak refusals;
+    for (r.sequence = 1; r.sequence <= 6; ++r.sequence) judge(many, refusals, r, Delivery::HoldRecord, 425, 3600, 1000);
+    r.sequence = 20;
+    CHECK(!many.ready(r, 1001) && many.ready(r, 1002));
+    r.sequence = 5;
     // The delay doubles up to its limit and the record is never given up.
     ForwardingHolds growing;
     for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {
@@ -2592,6 +2640,7 @@ int main() {
   stuckNodeTests();
   outboxStartTests();
   failedCommitTests();
+  keptFileTests();
   moveCostTests();
   interruptedMoveTests();
   damagedStateTests();

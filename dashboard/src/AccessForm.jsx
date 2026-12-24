@@ -5,7 +5,7 @@ import React, { useState } from "react";
 const text = {
   en: {
     title: "Gateway access",
-    help: "Set a permanent Wi-Fi password and dashboard access code (8-63 characters, no spaces). Until they are set, the gateway Wi-Fi is open and the dashboard needs no code. New values apply after the next reboot. To clear them, hold the PRG button for 3 s while powering the gateway up.",
+    help: "Set a permanent Wi-Fi password and dashboard access code (8-63 characters, no spaces). Until they are set, the gateway shows a new Wi-Fi password on its display at every start and the dashboard needs no code. New values apply after the next reboot. To clear them, hold the PRG button for 3 s while powering the gateway up.",
     password: "Wi-Fi password",
     code: "Dashboard access code",
     same: "Use the Wi-Fi password as the access code",
@@ -15,7 +15,7 @@ const text = {
   },
   id: {
     title: "Akses gateway",
-    help: "Atur password Wi-Fi dan kode akses dashboard yang tetap (8-63 karakter, tanpa spasi). Sebelum diatur, Wi-Fi gateway terbuka dan dashboard tanpa kode. Nilai baru berlaku setelah reboot berikutnya. Untuk menghapusnya, tahan tombol PRG 3 detik saat gateway dinyalakan.",
+    help: "Atur password Wi-Fi dan kode akses dashboard yang tetap (8-63 karakter, tanpa spasi). Sebelum diatur, gateway menampilkan password Wi-Fi baru di layarnya setiap kali dinyalakan dan dashboard tanpa kode. Nilai baru berlaku setelah reboot berikutnya. Untuk menghapusnya, tahan tombol PRG 3 detik saat gateway dinyalakan.",
     password: "Password Wi-Fi",
     code: "Kode akses dashboard",
     same: "Pakai password Wi-Fi sebagai kode akses",

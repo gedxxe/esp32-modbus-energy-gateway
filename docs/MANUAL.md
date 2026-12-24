@@ -49,8 +49,8 @@ The flasher contains the production image `heltec_v3_adaptive` and a matching Cl
 1. Connect the antenna and one board with a USB data cable. Install the CP210x driver when no serial port appears.
 2. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in Chrome or Edge on a computer.
 3. Choose the Gateway and the serial port. Check the label of the board.
-4. For the **first installation**, choose to erase the flash. For an **update**, do not erase.
-5. Repeat the steps for each Client with the Client image. It offers no erase.
+4. The installer asks about erasing. For the **first installation**, tick **Erase device**. For an **update**, leave the box empty: only then do the records, settings and keys stay.
+5. Repeat the steps for each Client with the Client image. The same question appears. This image has no website key, so it is not for a Client that sends to the website over its own Wi-Fi.
 
 A change of the firmware, the dashboard or the flasher in `main` is published there after CI passed on it.
 
@@ -133,19 +133,20 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 
 ### Open the dashboard and protect it
 
-1. Open the Serial Monitor at 115200 baud and press RESET. The output shows the name of the access point, `Midea-Gateway-` and four characters. The display shows it too.
-2. Connect a phone or laptop to this Wi-Fi. At the first start it is **open** and the dashboard needs no code.
+1. Switch the Gateway on. The display shows the name of the access point, `Midea-Gateway-` and four characters. The line `Wi-Fi pw` above it shows the password, 12 characters without `0`, `1`, `i`, `l` and `o`. Without a display, open the Serial Monitor at 115200 baud and press RESET. The output shows both.
+2. Connect a phone or laptop to this Wi-Fi with this password. The dashboard needs no code yet.
 3. Open `http://192.168.4.1`.
 4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Clear **Use the Wi-Fi password as the access code** and choose a different code. Otherwise everyone who knows the Wi-Fi password can also use the dashboard. Choose **Save access**.
-5. Restart the Gateway at once. The values apply only after a restart. Until then it stays open.
+5. Restart the Gateway at once. The values apply only after a restart. The password on the display then disappears.
 6. Join the Wi-Fi with the new password and log in with the new code.
-7. Save a **new** password and a **new** code in the same way, restart, and join again. The first values crossed an open Wi-Fi, where anyone in range could read them. The second ones cross an encrypted Wi-Fi.
 
-**Only then create the network, add Clients and store Wi-Fi or website credentials.** Anyone in range can use an open Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
+**Only then create the network, add Clients and store Wi-Fi or website credentials.** Until a password is saved, the display shows another one after every start, and anyone who reads it can use the Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
-If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
+The Gateway limits how often a code can be tried: one try every 20 seconds for each phone or computer, and at most 3 in a row after a pause. The first try counts from the moment when the page opened. The login page waits by itself and sends the code again. A page that is already logged in continues to work, also after a restart of the Gateway, when it waits up to 20 seconds. When the login page never gets through, another device on the access point is trying codes: change the Wi-Fi password.
 
-If the saved values cannot be read, the Gateway does not open. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
+If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the first setup begins again with a password on the display. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
+
+If the saved values cannot be read, the first setup does not begin. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
 
 ### Create the network
 
@@ -224,7 +225,7 @@ The file names the endpoint, for example `https://example.invalid/api/iot-gatewa
 
 **Dashboard, Website, Factory Wi-Fi:** enter network name and password, then choose **Save Wi-Fi**. **Forget factory Wi-Fi** removes them.
 
-The local access point changes to the channel of the factory network.
+The local access point changes to the channel of the factory network. The Gateway passes no traffic between the two networks.
 
 ### WPA2-Enterprise
 
@@ -282,7 +283,7 @@ The dashboard has the languages English and Indonesian. The button **EN / ID** c
 
 Capture times come from the clock of the Client and are shown in WIB. Reception times are ages measured by the Gateway.
 
-The display shows the radio state, frequency, network, Clients that are online, website state, access point, address and uptime. It changes between the Clients every 10 seconds.
+The display shows the radio state, frequency, network, Clients that are online, website state, access point, address and uptime. Until a password is stored, the password of the first setup replaces the website state. It changes between the Clients every 10 seconds.
 
 ### Export
 
@@ -309,6 +310,16 @@ The Gateway holds a record when it does not belong to the current card of the Cl
 2. **Serial Monitor input:** `website-quarantine` lists sequence, Client, identity and reason.
 3. If the records belong to the current card, enter `website-attach <node> <device_id>`. The card must be the confirmed card of this Client.
 4. **This step gives up all quarantined records of the Client for good.** If they must not be sent, enter `website-discard <node>`.
+
+### A record that cannot be read
+
+**Record blocking outbox release** with `slot_read_error` or `disposition_unreadable` means that the flash does not return this record. The Gateway keeps it and goes on with the records behind it, but it cannot reuse their places. When the ring is full, the Clients keep their new records.
+
+If the message stays for a day:
+
+1. Download the records as described under [Export](#export). The page names the records that it could not read.
+2. Save the flash as described below.
+3. Replace the board as described under [Replace a Gateway](#replace-a-gateway).
 
 ### Outbox offline
 
@@ -412,8 +423,8 @@ Before you start, CI must be green for the exact commit, and the steps of [Updat
 
 | No. | Check | Passed when |
 | --- | --- | --- |
-| 27 | Outbox after an update, `status` | `Durable outbox online`, and `outbox_unsent` as before. Otherwise install the old image again. The outbox stayed online in one update on 2026-12-23. The check with waiting records is open |
-| 28 | Time from start to `Durable outbox online`, old and other image | Less than 5 s longer. This limit is an estimate |
+| 27 | Outbox after an update, `status` | `storage_online=1`, and `outbox_unsent` as before. Otherwise install the old image again. The outbox stayed online in one update on 2026-12-23. The check with waiting records is open |
+| 28 | Time from start to `Durable outbox online` in the event log of the dashboard, old and other image | Less than 5 s longer. This limit is an estimate |
 | 29 | Idle heap, `heap` | At least 50,176 free and a block of 17,396. **Passed on 2026-12-23** with 80,096 and 31,732 with 802.1X. The value without 802.1X, 87,000, is calculated |
 | 30 | Exchanges start, `/api/status` | `website.syncRescues` is 0 and `website.heapSkips` nearly constant |
 | 31 | Clock, `status` | `clock_source` names a source. Otherwise use `wifi-ntp` |
@@ -476,8 +487,9 @@ Write the results with date, image and unit into the evidence table. Only then r
 | Symptom | Possible cause | What to do |
 | --- | --- | --- |
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
-| Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
-| Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Display shows `Wi-Fi pw` | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
+| Page does not open at the address in the factory network | The Gateway answers only on its own access point | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Login page waits some seconds | The Gateway limits how often a code can be tried | Wait. The page sends the code again by itself |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |
 | `NO_VALID_CREDENTIALS` | No network, or a damaged one | Create a network and restart |
@@ -485,7 +497,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | `RADIO_RECOVERY` stays | Radio or supply fault | Switch the board off and on, check the supply, then use another board |
 | `BEACONING_NO_CLIENT_YET` | The Client is off, waits for airtime, or has another file | Read the serial output of the Client. Load the file of the present network again |
 | Client was connected and then refuses the Gateway | The session number was lost after an erase | Create another network, or restore the session floor |
-| `durable_conflict_refused` | The Client offers other data for a stored record | Save both versions and find the cause at the Client. The stored record stays |
+| `durable_conflict_refused` | The Client offers other data for a stored record | Save both versions and find the cause at the Client. The stored record stays. Until then the Client sends no other record or live value over LoRa. A Client with Wi-Fi goes on over Wi-Fi |
 | `quota_not_admitted` | Many records of this Client wait | Look at its card, fingerprint and quarantine |
 | Website **Waiting for factory Wi-Fi** | Wrong name or password, 5 GHz network, or login locked | Check the network and `wifi-enterprise-status` |
 | Enterprise `needs_ca` or `needs_time` | Certificate or clock is missing | Enter the certificate again, or set the time |

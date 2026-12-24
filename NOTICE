@@ -13,6 +13,9 @@ gateway session, replay, scheduling, local persistence and commissioning UI.
 docs/lora-v1-vector.json and tools/check_lora.py are copied from that baseline.
 The public key appears only in the test fixture/tests, never deployment defaults.
 
+The browser flasher includes ESP Web Tools 10.5.2 (ESPHome maintainers),
+Apache-2.0, unchanged from the npm package. See flasher/esp-web-tools/.
+
 Bundled dashboard includes React 18.3.1 / React DOM 18.3.1 (Meta Platforms,
 Inc. and affiliates), MIT license. See licenses/REACT.txt. Generated bundle
 retains legal comments. RadioLib 7.8.1 is MIT (Jan Gromes); ArduinoJson 7.3.1

@@ -6,6 +6,7 @@
 // touches the radio, SPI or flash. A missing display is reported once and the
 // gateway keeps running.
 namespace gw {
-// Copies the access-point name; call after the access point is up.
-void startOledStatus(const char *ssid);
+// Copies the access-point name; call after the access point is up. `password`
+// is the random Wi-Fi password of a first setup, else null. The display shows it.
+void startOledStatus(const char *ssid, const char *password);
 } // namespace gw

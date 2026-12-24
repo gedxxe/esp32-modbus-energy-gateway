@@ -2,6 +2,32 @@
 
 This file lists what a user or an integrator notices. The versions belong to the Adaptive images. The radio protocol has its own version number. The [evidence table](docs/REFERENCE.md#evidence) shows what was tested on a board.
 
+## v0.3.4, 2026-12-24
+
+Not run on a board.
+
+**Records**
+
+- An acknowledged record could disappear after an error of the flash file system, because later writes went to a wrong place. The storage files are now opened again after any such error.
+- After a failed read, a healthy record state could look damaged. The Gateway now reads it from the flash again before it writes anything.
+- The old copy of the bindings is deleted from the settings memory. It took more than half of the space that new Clients need.
+- A first start that failed on one flash access tries again by itself.
+- A single record waits at most one hour, also when the website asks for longer.
+- `Retry-After` holds only the refused record. Before, the good records of the same Client could wait for hours too.
+
+**Security**
+
+- Wrong access codes are slowed down. Only a device that knows the Wi-Fi password and uses several addresses can keep others out, and only while it is connected.
+- Before the first setup, the access point has a random password that the OLED shows. **After the update this also applies to a Gateway without a stored password.**
+- The page answers only when it is opened by its IP address.
+- The access point no longer forwards packets to the factory network.
+- The browser flasher loads all of its files from its own site.
+
+**Browser flasher**
+
+- The page erased a Client completely and did not ask. Records, settings and pairing were lost, also in an update. It now asks, as for the Gateway. **For an update, leave the box "Erase device" empty.**
+- The page installs Client 4.2.0-rc.17. Before, it installed 4.2.0-rc.12.
+
 ## v0.3.3, 2026-12-24
 
 - When the saved Wi-Fi password and access code cannot be read, the access point stays closed. The Gateway uses random values for that start and prints them on USB serial. Before, it opened.
