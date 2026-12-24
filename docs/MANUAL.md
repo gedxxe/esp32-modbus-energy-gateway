@@ -49,8 +49,8 @@ The flasher contains the production image `heltec_v3_adaptive` and a matching Cl
 1. Connect the antenna and one board with a USB data cable. Install the CP210x driver when no serial port appears.
 2. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in Chrome or Edge on a computer.
 3. Choose the Gateway and the serial port. Check the label of the board.
-4. For the **first installation**, choose to erase the flash. For an **update**, do not erase.
-5. Repeat the steps for each Client with the Client image. It offers no erase.
+4. The installer asks about erasing. For the **first installation**, tick **Erase device**. For an **update**, leave the box empty: only then do the records, settings and keys stay.
+5. Repeat the steps for each Client with the Client image. The same question appears. This image has no website key, so it is not for a Client that sends to the website over its own Wi-Fi.
 
 A change of the firmware, the dashboard or the flasher in `main` is published there after CI passed on it.
 

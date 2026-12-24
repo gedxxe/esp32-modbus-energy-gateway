@@ -38,10 +38,12 @@
     <div class="cards">
       <article>
         <h2>Gateway</h2>
-        <p>The board that receives data and hosts the pairing dashboard. Choose erase on first installation
-          to this layout. Erasing deletes all data on the Gateway.</p>
-        <p lang="id">Board penerima yang menyediakan dasbor pairing. Pilih hapus flash saat pemasangan pertama
-          dengan layout ini. Opsi tersebut menghapus semua data Gateway.</p>
+        <p>The board that receives data and hosts the pairing dashboard. The installer asks about erasing.
+          <strong>For an update, leave the box "Erase device" empty. Only then do the records, settings and pairing stay.</strong>
+          Tick it only on the first installation to this layout: it deletes all data on the Gateway.</p>
+        <p lang="id">Board penerima yang menyediakan dasbor pairing. Pemasang akan menanyakan penghapusan.
+          <strong>Untuk pembaruan, biarkan kotak "Erase device" kosong. Hanya dengan begitu catatan, pengaturan, dan pairing tetap ada.</strong>
+          Centang hanya saat pemasangan pertama dengan layout ini: semua data Gateway akan dihapus.</p>
         <esp-web-install-button manifest="./gateway.json">
           <button slot="activate">Flash Gateway (LoraExperimental v0.3.4 FRESHNESS)</button>
           <span slot="unsupported">Use desktop Chrome or Edge.</span>
@@ -50,9 +52,19 @@
       <article>
         <h2>Client</h2>
         <p>The board connected to the meter. Flash each Client in turn using this same image.
-          Full erase is disabled to preserve production archives and settings.</p>
+          The installer asks about erasing. <strong>For an update, leave the box "Erase device" empty.
+          Only then do the records, settings and pairing stay.</strong> Tick it only on a new board: it deletes everything.</p>
+        <p>This image has no website key. A station that sends to the website over its own Wi-Fi needs its private image:
+          with this one its uploads stop. Before an update, compare the RS485 wires with the
+          <a href="https://github.com/gedxxe/esp32-modbus-energy/blob/main/docs/MANUAL.md">Client manual</a>:
+          they changed in 4.2.0-rc.9. Do not press USER while the Client starts.</p>
         <p lang="id">Board yang terhubung ke meter. Flash setiap Client bergantian dengan firmware yang sama.
-          Opsi hapus seluruh flash dinonaktifkan untuk menjaga arsip produksi dan pengaturan.</p>
+          Pemasang akan menanyakan penghapusan. <strong>Untuk pembaruan, biarkan kotak "Erase device" kosong.
+          Hanya dengan begitu catatan, pengaturan, dan pairing tetap ada.</strong> Centang hanya pada board baru: semua data akan dihapus.</p>
+        <p lang="id">Firmware ini tidak berisi kunci website. Stasiun yang mengirim ke website lewat Wi-Fi sendiri memerlukan firmware
+          pribadinya: dengan firmware ini pengirimannya berhenti. Sebelum pembaruan, cocokkan kabel RS485 dengan
+          <a href="https://github.com/gedxxe/esp32-modbus-energy/blob/main/docs/MANUAL.md">manual Client</a>:
+          kabelnya berubah pada 4.2.0-rc.9. Jangan tekan USER saat Client mulai menyala.</p>
         <esp-web-install-button manifest="./client.json">
           <button slot="activate">Flash Client (LoraExperimental v0.2.0 FRESHNESS)</button>
           <span slot="unsupported">Use desktop Chrome or Edge.</span>
