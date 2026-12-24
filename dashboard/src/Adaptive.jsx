@@ -596,8 +596,8 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           {view.accessConfigured === false && (
             <div className="alert error" role="alert">
               {lang === "id"
-                ? "Wi-Fi gateway TERBUKA dan dashboard tanpa kode. Atur password di Provisioning → Akses gateway, lalu reboot."
-                : "Gateway Wi-Fi is OPEN and the dashboard needs no code. Set a password under Provisioning → Gateway access, then reboot."}
+                ? "Gateway BELUM DILINDUNGI: dashboard tanpa kode, dan password Wi-Fi berubah setiap kali dinyalakan. Atur keduanya di Provisioning → Akses gateway, lalu reboot."
+                : "The Gateway is NOT PROTECTED: the dashboard needs no code, and the Wi-Fi password changes at every start. Set both under Provisioning → Gateway access, then reboot."}
             </div>
           )}
           {view.rebootRequired && (

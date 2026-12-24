@@ -516,7 +516,7 @@ test("first setup: open gateway skips login, warns, and saves a permanent passwo
     await wait(150);
     const root = () => d.getElementById("root").textContent;
     assert.ok(root().includes("ADAPTIVE-LORA"), "no login form in first setup");
-    assert.match(root(), /Gateway Wi-Fi is OPEN/);
+    assert.match(root(), /The Gateway is NOT PROTECTED/);
     [...d.querySelectorAll("nav button")].find((b) => b.textContent.includes("Provisioning")).click();
     await wait();
     const form = d.querySelector(".access-form form");

@@ -136,8 +136,20 @@ bool authorized(httpd_req_t *req) {
 #if defined(GATEWAY_STACK_ADAPTIVE)
   if (!localDashboard(req)) { text(req, 403, "Connect to the Gateway access point"); return false; }
 #endif
-  // First-setup mode (nothing saved yet): no access code, like the open AP.
-  if (!accessStored) return true;
+#if defined(GATEWAY_STACK_ADAPTIVE)
+  // First setup (nothing saved yet): no access code. A page from the internet
+  // that points its own name at this address must not use that.
+  if (!accessStored) {
+#if !defined(GATEWAY_STRESS)
+    char host[32]{};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !access::ownHost(host)) {
+      text(req, 403, "Open http://192.168.4.1");
+      return false;
+    }
+#endif
+    return true;
+  }
+#endif
   const bool signedIn = headerEquals(req, "X-Gateway-Session", webSession);
   const bool missing = !httpd_req_get_hdr_value_len(req, "X-Commissioning-Token");
   const uint32_t peer = peerAddress(req);
@@ -624,8 +636,8 @@ void startWeb() {
   esp_fill_random(entropy, sizeof(entropy));
   commandId = u32(entropy);
   hex64(u64(entropy + 4), webSession);
-  // Owner-set access (dashboard > Provisioning > Gateway access). Until it is saved the AP is open
-  // and the dashboard needs no code (first setup). Holding the PRG button
+  // Owner-set access (dashboard > Provisioning > Gateway access). Until it is saved the Wi-Fi password
+  // is random for each start and the dashboard needs no code (first setup). Holding the PRG button
   // (GPIO0) for 3 s while powering up clears it and returns to first setup.
   char password[access::kMaxLength + 1]{};
   access::Start start = access::Start::FirstSetup;
@@ -654,32 +666,32 @@ void startWeb() {
       wipe(&saved, sizeof(saved));
     }
   }
-  // The wire-v1 image has no Access form: never run it open. Without saved
-  // values it uses a random password and access code for this start. The
-  // Adaptive image does the same when its saved record cannot be read.
+  // Without saved values the Wi-Fi password is random for this start, so the
+  // first own password never crosses an open Wi-Fi. The display and the serial
+  // output show it. The wire-v1 image has no Access form and also uses a random
+  // access code, and so does the Adaptive image when its record is unreadable.
 #if defined(GATEWAY_STACK_ADAPTIVE)
   const bool randomAccess = start == access::Start::Unreadable;
 #else
   const bool randomAccess = !accessStored;
 #endif
-  if (randomAccess) {
-    uint8_t random[32];
+  if (!accessStored) {
+    uint8_t random[access::kSetupLength + 16];
     esp_fill_random(random, sizeof(random));
-    constexpr char alphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
-    for (unsigned i = 0; i < 16; i++) {
-      password[i] = alphabet[random[i] % (sizeof(alphabet) - 1)];
-      snprintf(accessCode + 2 * i, 3, "%02x", random[i + 16]);
+    access::setupPassword(random, password);
+    if (randomAccess) {
+      for (unsigned i = 0; i < 16; i++) snprintf(accessCode + 2 * i, 3, "%02x", random[access::kSetupLength + i]);
+      accessStored = true;
     }
     wipe(random, sizeof(random));
-    accessStored = true;
   }
   char ssid[33];
   snprintf(ssid, sizeof(ssid), "Midea-Gateway-%04X", unsigned(ESP.getEfuseMac() & 0xffff));
-  if (!WiFi.softAP(ssid, accessStored ? password : nullptr, 1, false, 4)) {
+  if (!WiFi.softAP(ssid, password, 1, false, 4)) {
     Serial.println("OUTPUT: AP startup failed");
     return;
   }
-  startOledStatus(ssid);
+  startOledStatus(ssid, accessStored ? nullptr : password);
   if (start == access::Start::Unreadable)
     Serial.println("OUTPUT: the saved Wi-Fi password and access code cannot be read. The access point stays closed "
                    "with random values for this start. To return to first setup, press RESET, then hold PRG at once "
@@ -692,8 +704,9 @@ void startWeb() {
     Serial.printf("OUTPUT: AP SSID: %s\nOUTPUT: Wi-Fi password and access code: saved from the dashboard "
                   "(hold PRG for 3 s while powering up to clear them)\nOUTPUT: Open http://192.168.4.1\n", ssid);
   else
-    Serial.printf("OUTPUT: AP SSID: %s (OPEN, first setup: no password)\nOUTPUT: Open http://192.168.4.1 "
-                  "and set a Wi-Fi password and access code under Provisioning, Gateway access\n", ssid);
+    Serial.printf("OUTPUT: AP SSID: %s (first setup)\nOUTPUT: AP password (this boot): %s\nOUTPUT: Open "
+                  "http://192.168.4.1 and set a Wi-Fi password and access code under Provisioning, Gateway access\n",
+                  ssid, password);
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.stack_size = 9216;

@@ -1156,6 +1156,17 @@ void accessStart() {
     record[i] ^= 1;
   }
   CHECK(!out.ap[0] && !out.code[0]);
+  // The random password of a first setup: valid for WPA2 and easy to read.
+  char password[kMaxLength + 1];
+  uint8_t random[kSetupLength];
+  for (unsigned seed = 0; seed < 256; ++seed) {
+    for (size_t i = 0; i < kSetupLength; ++i) random[i] = uint8_t(seed + 37 * i);
+    setupPassword(random, password);
+    CHECK(strlen(password) == kSetupLength && valid(password) && !strpbrk(password, "01ilo"));
+  }
+  CHECK(ownHost("192.168.4.1") && ownHost("192.168.4.1:80"));
+  for (const char *host : {"", "192.168.4.1.example.invalid", "example.invalid", "192.168.4.1.", "192.168.4.1:8080"})
+    CHECK(!ownHost(host));
 }
 
 // Wrong access codes cost time, the owner is never locked out.

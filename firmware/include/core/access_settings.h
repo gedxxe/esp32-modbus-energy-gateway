@@ -3,9 +3,10 @@
 // Owner-chosen, persistent access-point password and dashboard access code.
 // Never compiled into the firmware: the owner sets them once from the
 // dashboard; they live only in the device's NVS. Without a stored
-// record the gateway runs in first-setup mode: open Wi-Fi and no access code,
-// with a dashboard banner asking the owner to set them. A stored record that
-// cannot be read keeps it closed, see startMode().
+// record the gateway runs in first-setup mode: a random Wi-Fi password for each
+// start and no access code, with a dashboard banner asking the owner to set
+// them. With a stored record that cannot be read it also needs a random code,
+// see startMode().
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -74,9 +75,23 @@ inline bool decode(const uint8_t *p, size_t n, Settings &out) {
   return true;
 }
 
+// The Wi-Fi password of a start without a stored record. 12 characters of 31
+// are 59 bits, enough against a recorded login, and fit on one display line.
+constexpr size_t kSetupLength = 12;
+inline void setupPassword(const uint8_t *random, char (&out)[kMaxLength + 1]) {
+  constexpr char alphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
+  for (size_t i = 0; i < kSetupLength; ++i) out[i] = alphabet[random[i] % (sizeof(alphabet) - 1)];
+  out[kSetupLength] = 0;
+}
+
+// The Host header of a page that was opened at the address of the Gateway.
+inline bool ownHost(const char *host) {
+  return !strcmp(host, "192.168.4.1") || !strcmp(host, "192.168.4.1:80");
+}
+
 // How the Gateway starts its access point. Only a unit without a record may
-// open it. A record that exists but cannot be read or decoded means that the
-// owner had closed this Gateway, so it stays closed.
+// work without an access code. A record that exists but cannot be read or
+// decoded means that the owner had closed this Gateway, so it stays closed.
 enum class Read : uint8_t { Missing, Found, Error };
 enum class Start : uint8_t { FirstSetup, Saved, Unreadable };
 inline Start startMode(Read read, const uint8_t *record, size_t size, Settings &out) {
