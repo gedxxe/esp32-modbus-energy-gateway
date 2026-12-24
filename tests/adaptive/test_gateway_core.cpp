@@ -1687,6 +1687,9 @@ static void retryScopeTests() {
     CHECK(judge(holds, streak, r, Delivery::Retry, 429, 120, 0).minimum == 120);
     judge(holds, streak, r, Delivery::Retry, 422, 300, 1000);
     CHECK(holds.until(5) == 1300);
+    // One answer cannot put the record aside for longer than the path.
+    judge(holds, streak, r, Delivery::HoldRecord, 425, 31536000, 1000);
+    CHECK(holds.until(5) == 1000 + Backoff::kLongestWait);
     // The delay doubles up to its limit and the record is never given up.
     ForwardingHolds growing;
     for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {

@@ -169,6 +169,7 @@ class ForwardingHolds {
     if (!seq) return;
     Hold &h = entry(seq);
     h.client = client;
+    if (minimum > Backoff::kLongestWait) minimum = Backoff::kLongestWait;
     const uint32_t delay = h.refusals >= 4 ? kLongestHold : kFirstHold << h.refusals;
     if (h.refusals < 4) ++h.refusals;
     h.strikes = 0;
