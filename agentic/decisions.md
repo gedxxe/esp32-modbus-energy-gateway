@@ -67,6 +67,10 @@ Each decision that still applies, by topic. The date is the day it was decided o
 - `A5` (2026-12-15) The Client heartbeat carries status and its fingerprint, never a measurement. A Client without a meter can therefore be connected.
 - `A6` (2026-12-15) The OLED reads the published snapshot only. A missing display does not stop the Gateway.
 
+## Documents
+
+- `N1` (2026-12-24) Every figure has the style of the memory heap map, which the owner chose for all future figures: [figure style](figure-style.md). Figures come from `tools/generate_docs.py`. Never edit an SVG by hand.
+
 ## Evidence
 
 - `E1` Software checks never replace radio tests. Name the kind of evidence for each claim.

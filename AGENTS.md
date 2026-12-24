@@ -153,4 +153,5 @@ Compile the host tests with a current GCC before you push. An older compiler acc
 - [agentic/operations.md](agentic/operations.md): before a build, flash, serial session or release.
 - [agentic/guardrails.md](agentic/guardrails.md): before you go near a board or stored records.
 - [agentic/current-state.md](agentic/current-state.md): at the start of a session.
+- [agentic/figure-style.md](agentic/figure-style.md): before you draw or change a figure.
 - [CHANGELOG.md](CHANGELOG.md): when something changed, or to prepare a release.
