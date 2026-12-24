@@ -1,6 +1,6 @@
 {
   "name": "Midea Energy Station Gateway · Adaptive FRESHNESS",
-  "version": "LoraExperimental v0.3.3",
+  "version": "LoraExperimental v0.3.4",
   "new_install_prompt_erase": true,
   "builds": [
     {

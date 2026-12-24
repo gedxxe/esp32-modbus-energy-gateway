@@ -2,6 +2,26 @@
 
 This file lists what a user or an integrator notices. The versions belong to the Adaptive images. The radio protocol has its own version number. The [evidence table](docs/REFERENCE.md#evidence) shows what was tested on a board.
 
+## v0.3.4, 2026-12-24
+
+Not run on a board.
+
+**Records**
+
+- An acknowledged record could disappear after an error of the flash file system, because later writes went to a wrong place. The storage files are now opened again after any such error.
+- When accesses to the storage files fail for an hour, the Gateway replaces the files with verified copies. It does nothing when a record that was not sent cannot be read.
+- The old copy of the bindings is deleted from the settings memory. It took more than half of the space that new Clients need.
+- A first start that failed on one flash access tries again by itself.
+- A single record waits at most one hour, also when the website asks for longer.
+
+**Security**
+
+- Wrong access codes are slowed down. The owner cannot be locked out for ever.
+- Before the first setup, the access point has a random password that the OLED shows. **After the update this also applies to a Gateway without a stored password.**
+- The page answers only when it is opened by its IP address.
+- The access point no longer forwards packets to the factory network.
+- The browser flasher loads all of its files from its own site.
+
 ## v0.3.3, 2026-12-24
 
 - When the saved Wi-Fi password and access code cannot be read, the access point stays closed. The Gateway uses random values for that start and prints them on USB serial. Before, it opened.
