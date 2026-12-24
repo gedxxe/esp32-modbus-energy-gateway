@@ -67,6 +67,8 @@ The settings are stored in plain NVS. Flash encryption is not configured. A pers
 
 The dashboard is reachable only on the address of the Gateway's own access point. A request from the station network receives 403. The connection is HTTP without encryption. When an access code is set, every data and command request needs it in the header `X-Commissioning-Token`.
 
+A wrong code costs time (`code_limiter.h`). Each address on the access point earns one try every 20 seconds, beginning with its first contact, and keeps at most 3. Only a wrong code uses a try up. Without a try the answer is 429 with `Retry-After`, and the code is not compared. The Gateway keeps 4 addresses and forgets the one that was silent for the longest time, so all addresses together have at most 4 tries in 20 seconds, about 17,000 a day. A restart begins without a try and gives an attacker nothing. The answer to a correct code carries the header `X-Gateway-Session` with a random value of this start. A page that returns it with the code never waits. Someone on the access point can still disturb the dashboard with many or slow connections. Radio, storage and uploads are other tasks and continue.
+
 | Route | Adaptive | Wire v1 | Content |
 | --- | --- | --- | --- |
 | `GET /` | yes | yes | Dashboard, included in the firmware |

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api } from "./api.js";
+import { api, request } from "./api.js";
 import { Icon, Badge, Stat, Empty, download } from "./ui.jsx";
 import { MideaBrand } from "./MideaBrand.jsx";
 import { PowerMeters } from "./PowerMeters.jsx";
@@ -906,8 +906,7 @@ function Diagnostics({ view, w, token, onError }) {
   const r = view.resources || {};
   async function logs() {
     try {
-      const res = await fetch("/api/logs", { headers: { "X-Commissioning-Token": token } });
-      if (!res.ok) throw Error(await res.text());
+      const res = await request(token, "/api/logs");
       download(await res.text(), "gateway-log.txt", "text/plain");
     } catch (e) {
       onError(e.message);

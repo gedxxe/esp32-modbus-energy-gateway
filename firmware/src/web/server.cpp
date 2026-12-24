@@ -10,12 +10,13 @@
 #include "core/access_settings.h"
 #include "app/oled_status.h"
 #include "chunk_writer.h"
+#include "code_limiter.h"
 #include "serial_line.h"
 #include <cstddef>
+#include <lwip/sockets.h>
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
-#include <lwip/sockets.h>
 #include "adaptive/heap_admission.h"
 #include "adaptive/heap_trace.h"
 #include "adaptive/pairing_assignments.h"
@@ -30,6 +31,10 @@ namespace {
 httpd_handle_t server = nullptr;
 char accessCode[access::kMaxLength + 1]{};
 bool accessStored = false;
+// A page that sent the correct code gets this value, new at every start, and
+// returns it with each request. It never waits for the limit of wrong codes.
+char webSession[17]{};
+CodeLimiter codeLimiter;  // Only the HTTP task uses it.
 uint32_t commandId = 0;
 #if !defined(GATEWAY_STACK_ADAPTIVE)
 View view;
@@ -67,10 +72,10 @@ class ProvisionAllocator final : public ArduinoJson::Allocator {
 };
 
 #if defined(GATEWAY_STACK_ADAPTIVE)
-bool localDashboard(httpd_req_t *req) {
+bool localSocket(int socket) {
   sockaddr_storage local{};
   socklen_t size = sizeof(local);
-  if (getsockname(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr *>(&local), &size) != 0) return false;
+  if (getsockname(socket, reinterpret_cast<sockaddr *>(&local), &size) != 0) return false;
   uint32_t address;
   if (local.ss_family == AF_INET) address = reinterpret_cast<const sockaddr_in &>(local).sin_addr.s_addr;
 #if CONFIG_LWIP_IPV6
@@ -89,9 +94,30 @@ bool localDashboard(httpd_req_t *req) {
   return false;
 #endif
 }
+bool localDashboard(httpd_req_t *req) { return localSocket(httpd_req_to_sockfd(req)); }
 #endif
+bool headerEquals(httpd_req_t *req, const char *name, const char *expected) {
+  char value[access::kMaxLength + 2]{};
+  const size_t size = strlen(expected);
+  return size && size < sizeof(value) && httpd_req_get_hdr_value_len(req, name) == size &&
+         httpd_req_get_hdr_value_str(req, name, value, sizeof(value)) == ESP_OK &&
+         equal(reinterpret_cast<const uint8_t *>(value), reinterpret_cast<const uint8_t *>(expected), size);
+}
+// The last four bytes of the address of the client, IPv4 or IPv6.
+uint32_t peerAddress(httpd_req_t *req) {
+  sockaddr_storage peer{};
+  socklen_t size = sizeof(peer);
+  uint32_t address = 0;
+  if (getpeername(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr *>(&peer), &size) != 0) return 0;
+  if (peer.ss_family == AF_INET) address = reinterpret_cast<const sockaddr_in &>(peer).sin_addr.s_addr;
+#if CONFIG_LWIP_IPV6
+  else memcpy(&address, reinterpret_cast<const sockaddr_in6 &>(peer).sin6_addr.s6_addr + 12, sizeof(address));
+#endif
+  return address;
+}
 esp_err_t text(httpd_req_t *req, int status, const char *body) {
   httpd_resp_set_status(req, status == 401   ? "401 Unauthorized"
+                             : status == 429 ? "429 Too Many Requests"
                              : status == 503 ? "503 Service Unavailable"
                              : status == 202 ? "202 Accepted"
                              : status == 413 ? "413 Payload Too Large"
@@ -107,18 +133,26 @@ bool authorized(httpd_req_t *req) {
 #if defined(GATEWAY_STACK_ADAPTIVE)
   if (!localDashboard(req)) { text(req, 403, "Connect to the Gateway access point"); return false; }
 #endif
-  char token[access::kMaxLength + 2]{};
   // First-setup mode (nothing saved yet): no access code, like the open AP.
-  if (!accessStored)
-    return true;
-  const size_t expected = strlen(accessCode);
-  if (!expected || httpd_req_get_hdr_value_len(req, "X-Commissioning-Token") != expected ||
-      httpd_req_get_hdr_value_str(req, "X-Commissioning-Token", token, sizeof(token)) != ESP_OK ||
-      !equal(reinterpret_cast<const uint8_t *>(token),
-             reinterpret_cast<const uint8_t *>(accessCode), expected)) {
+  if (!accessStored) return true;
+  const bool signedIn = headerEquals(req, "X-Gateway-Session", webSession);
+  const bool missing = !httpd_req_get_hdr_value_len(req, "X-Commissioning-Token");
+  const uint32_t peer = peerAddress(req);
+  const uint64_t waitMs = signedIn ? 0 : codeLimiter.waitMs(peer, mono());
+  if (waitMs && !missing) {
+    char seconds[12], message[64];
+    snprintf(seconds, sizeof(seconds), "%u", unsigned((waitMs + 999) / 1000));
+    snprintf(message, sizeof(message), "Wait %s s before the access code is checked", seconds);
+    httpd_resp_set_hdr(req, "Retry-After", seconds);
+    text(req, 429, message);
+    return false;
+  }
+  if (!headerEquals(req, "X-Commissioning-Token", accessCode)) {
+    if (!signedIn && !missing) codeLimiter.wrong(peer, mono());
     text(req, 401, "Commissioning access code required");
     return false;
   }
+  if (!signedIn) httpd_resp_set_hdr(req, "X-Gateway-Session", webSession);
   return true;
 }
 esp_err_t json(httpd_req_t *req, JsonDocument &doc, int status = 200) {
@@ -138,6 +172,7 @@ esp_err_t index(httpd_req_t *req) {
 #if defined(GATEWAY_STACK_ADAPTIVE)
   if (!localDashboard(req)) return text(req, 403, "Connect to the Gateway access point");
 #endif
+  codeLimiter.waitMs(peerAddress(req), mono());  // The wait passes while the operator types.
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -582,9 +617,10 @@ void startWeb() {
 #endif
   WiFi.mode(WIFI_AP);
   WiFi.setSleep(false);
-  uint8_t entropy[4];
+  uint8_t entropy[12];
   esp_fill_random(entropy, sizeof(entropy));
   commandId = u32(entropy);
+  hex64(u64(entropy + 4), webSession);
   // Owner-set access (dashboard > Provisioning > Gateway access). Until it is saved the AP is open
   // and the dashboard needs no code (first setup). Holding the PRG button
   // (GPIO0) for 3 s while powering up clears it and returns to first setup.

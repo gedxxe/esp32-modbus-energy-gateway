@@ -3,6 +3,7 @@
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
 #include "core/access_settings.h"
+#include "code_limiter.h"
 #include "../firmware/include/adaptive/enterprise_profile.h"
 #include "adaptive/website_endpoint.h"
 #include "storage/sequences.h"
@@ -1157,6 +1158,54 @@ void accessStart() {
   CHECK(!out.ap[0] && !out.code[0]);
 }
 
+// Wrong access codes cost time, the owner is never locked out.
+void accessCodeLimit() {
+  constexpr uint64_t T = CodeLimiter::kAttemptMs;
+  constexpr uint32_t owner = 1;
+  {
+    CodeLimiter limit;
+    CHECK(limit.waitMs(owner, 5000) == T);  // Also after a restart.
+    CHECK(limit.waitMs(owner, 5000 + T - 1) == 1);
+    CHECK(limit.waitMs(owner, 5000 + T) == 0);
+    CHECK(limit.waitMs(owner, 5000 + T) == 0);  // A correct code costs nothing.
+    limit.wrong(owner, 5000 + T);
+    CHECK(limit.waitMs(owner, 5000 + T) == T);
+    CHECK(limit.waitMs(owner, 5000 + 2 * T) == 0);
+    // Old attempts do not add up without a limit.
+    const uint64_t later = 1000 * T;
+    for (unsigned i = 0; i < CodeLimiter::kBurst; ++i) {
+      CHECK(limit.waitMs(owner, later) == 0);
+      limit.wrong(owner, later);
+    }
+    CHECK(limit.waitMs(owner, later) == T);
+  }
+  // Attackers that try every 100 ms, with changing addresses, for 6 hours.
+  for (uint32_t addresses : {1u, 3u, 4u, 5u, 200u}) {
+    CodeLimiter limit;
+    uint64_t compared = 0, ownerWait = 0;
+    const uint64_t end = 6 * 3600000ull;
+    for (uint64_t now = 0, n = 0; now < end; now += 100, ++n) {
+      const uint32_t peer = 100 + uint32_t(n % addresses);
+      if (!limit.waitMs(peer, now)) {
+        ++compared;
+        limit.wrong(peer, now);
+      }
+      if (addresses < CodeLimiter::kPeers && now >= T) ownerWait = std::max(ownerWait, limit.waitMs(owner, now));
+      else if (addresses < CodeLimiter::kPeers) limit.waitMs(owner, now);
+    }
+    CHECK(compared <= CodeLimiter::kPeers * (end / T));
+    CHECK(ownerWait == 0);
+    // A restart every 21 s gives no more attempts than waiting.
+    uint64_t restarted = 0;
+    for (unsigned boot = 0; boot < 100; ++boot) {
+      CodeLimiter fresh;
+      for (uint64_t now = 0; now < T + 1000; now += 100)
+        if (!fresh.waitMs(100, now)) { ++restarted; fresh.wrong(100, now); }
+    }
+    CHECK(restarted == 100);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1203,5 +1252,6 @@ int main(int argc, char **argv) {
   enterpriseProfileAndRetry();
   websiteEndpoint();
   accessStart();
+  accessCodeLimit();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

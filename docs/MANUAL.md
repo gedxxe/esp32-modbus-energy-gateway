@@ -143,6 +143,8 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 
 **Only then create the network, add Clients and store Wi-Fi or website credentials.** Anyone in range can use an open Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
+The Gateway limits how often a code can be tried: one try every 20 seconds for each phone or computer, and at most 3 in a row after a pause. The first try counts from the moment when the page opened. The login page waits by itself and sends the code again. A page that is already logged in continues to work, also after a restart of the Gateway, when it waits up to 20 seconds.
+
 If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
 
 If the saved values cannot be read, the Gateway does not open. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
@@ -478,6 +480,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
 | Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
 | Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
+| Login page waits some seconds | The Gateway limits how often a code can be tried | Wait. The page sends the code again by itself |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |
 | `NO_VALID_CREDENTIALS` | No network, or a damaged one | Create a network and restart |
