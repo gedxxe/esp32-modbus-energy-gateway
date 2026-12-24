@@ -61,6 +61,7 @@ class SyncedFile {
 // open files of that directory up to date: a later write succeeds and stores
 // nothing, or changes the entry of another file. So after any failed change in
 // the directory both files are closed and opened again before the next access.
+// A failed write of a state row counts as well, a failed write of a slot does not.
 struct KeptFiles {
   explicit KeptFiles(SyncedFile::Commit commit) : ring(commit), state(commit) {}
   SyncedFile ring, state;
