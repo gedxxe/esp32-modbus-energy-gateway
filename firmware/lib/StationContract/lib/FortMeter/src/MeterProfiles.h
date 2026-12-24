@@ -48,7 +48,7 @@ inline const Profile &get(uint8_t id){
       {0x64,1,U16,.01},{0x61,1,U16,.1},{0x67,1,I16,.001},
       {0x77,1,U16,.01},{0x47,2,F32,1},0,0x47,0,NO_RATIO,38400,
       {0x64,1,U16,.01},{0x73,1,U16,.01},{0x4B,2,F32,1},FIELD_PF|FIELD_FREQUENCY|FIELD_ENERGY|FIELD_REACTIVE,true},
-    {ACREL_APM,"acrel-apm","Acrel APM800/801/810","A / B labels","APM PDF p63 table; p74 conflicting example",
+    {ACREL_APM,"acrel-apm","Acrel APM800/801/810","21 / A1 · 22 / B1","APM PDF p63 table; p74 conflicting example",
       {1100,2,I32,.001},{1120,2,I32,.1},{1156,2,F32,.00001},
       {252,1,I16,.01},{3000,2,F32,.001},0,3000,0,NO_RATIO,38400,
       {252,1,I16,.01},{1183,1,I16,.001},{3004,2,F32,.001},FIELD_PF|FIELD_FREQUENCY|FIELD_ENERGY|FIELD_REACTIVE,true},

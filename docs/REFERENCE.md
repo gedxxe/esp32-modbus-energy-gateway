@@ -634,7 +634,7 @@ The Adaptive images refuse a network outside the limits of its profile. They add
 | ESP Web Tools (browser flasher), unchanged copy | 10.5.2 | Apache-2.0 |
 | esbuild, jsdom (computer only) | 0.25.12, 26.1.0 | MIT |
 | Adaptive-LoRa, vendored | `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` | GPL-3.0-only |
-| Client headers (`StationContract`), vendored | `8da957ce3559611b13aa9241a086476d99b5a55a` | GPL-3.0-only |
+| Client headers (`StationContract`), vendored | `d7ede3140f594f2282fabe1e14e677088a3d867a` (4.2.0-rc.17) | GPL-3.0-only |
 
 Never edit the vendored folders by hand. `python tools/check_vendor.py --self-test` compares every file with its hash. Run the radio and compatibility tests again before you change RadioLib.
 

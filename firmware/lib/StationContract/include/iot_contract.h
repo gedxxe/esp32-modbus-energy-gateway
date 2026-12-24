@@ -19,11 +19,6 @@ constexpr int64_t READING_AHEAD_LIMIT_SECONDS=240;
 inline bool readingClockSafe(bool heartbeatAcceptedThisBoot,bool rawSkewKnown,int64_t rawSkew){
   return heartbeatAcceptedThisBoot&&rawSkewKnown&&rawSkew>=-READING_AHEAD_LIMIT_SECONDS;
 }
-// Which confirmed rejections still allow authenticated heartbeats to continue.
-// Payload-level rejections keep presence visible. Credential/binding faults do not.
-inline bool heartbeatSurvivesReadingRejection(int http){
-  return http==400||http==409||http==413||http==415;
-}
 
 struct Binding {
   char device[65]={}, meter[65]={}, profile[65]={};
@@ -167,15 +162,11 @@ inline bool heartbeat(const Binding &binding,Event &out){
   out.size=size_t(n);return true;
 }
 // Before intentionally moving the RTC backward, any enabled cloud uploader
-// must first verify its persisted ACK cursor. An unreadable old ACK must not
-// become an implicit "never uploaded" cursor at day zero.
+// must have searched its position files. While a file cannot be read, the last
+// confirmed day is unknown and the repair waits. Files without any usable
+// position are an answer: the upload then starts at the oldest record.
 inline bool rtcRepairAckSafe(bool uplinkEnabled,bool cursorVerified){
   return !uplinkEnabled||cursorVerified;
-}
-// Missing cursor files are normal for a fresh device. Existing corrupt
-// cursor files are NOT the same thing: do not silently restart history at zero.
-inline bool cursorHistoryUnverifiable(bool existsA,bool existsB,bool validA,bool validB){
-  return (existsA||existsB)&&!validA&&!validB;
 }
 // Backfill never moves a verified ACK cursor forward just to catch up.
 // A historic gap may block archive delivery, but not fresh telemetry/presence.
