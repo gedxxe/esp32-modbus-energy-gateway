@@ -2,6 +2,7 @@
 #include "core/gateway.h"
 #include "core/radio_lifecycle.h"
 #include "core/meter_profiles.h"
+#include "core/access_settings.h"
 #include "../firmware/include/adaptive/enterprise_profile.h"
 #include "adaptive/website_endpoint.h"
 #include "storage/sequences.h"
@@ -1131,6 +1132,31 @@ void websiteEndpoint() {
   CHECK(!validEndpoint("https://server.example:8443/api/iot-gateway#test"));
 }
 
+// Only a unit without a record may open its access point.
+void accessStart() {
+  using namespace gw::access;
+  Settings owner, out;
+  strcpy(owner.ap, "test-password");
+  strcpy(owner.code, "test-code");
+  uint8_t record[kRecordMax]{};
+  const size_t size = encode(owner, record);
+  CHECK(size);
+  CHECK(startMode(Read::Missing, record, 0, out) == Start::FirstSetup);
+  CHECK(startMode(Read::Found, record, size, out) == Start::Saved);
+  CHECK(!strcmp(out.ap, owner.ap) && !strcmp(out.code, owner.code));
+  out = Settings{};
+  CHECK(startMode(Read::Error, record, size, out) == Start::Unreadable);
+  CHECK(startMode(Read::Found, record, 0, out) == Start::Unreadable);
+  for (size_t cut = 1; cut < size; cut++)
+    CHECK(startMode(Read::Found, record, cut, out) == Start::Unreadable);
+  for (size_t i = 0; i < size; i++) {
+    record[i] ^= 1;
+    CHECK(startMode(Read::Found, record, size, out) == Start::Unreadable);
+    record[i] ^= 1;
+  }
+  CHECK(!out.ap[0] && !out.code[0]);
+}
+
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1176,5 +1202,6 @@ int main(int argc, char **argv) {
   retainedLastValidReading();
   enterpriseProfileAndRetry();
   websiteEndpoint();
+  accessStart();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }

@@ -34,7 +34,7 @@ const words = {
     waiveNote: "Operator attestation. The duty limit still applies to every frame after this point.",
     resetWarn: "The gateway restarted",
     resets: "Reset reason / boots since power-on",
-    outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
+    outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. First save a copy of the Gateway flash, then restart the Gateway. An erase deletes the stored records. Erase only a new board or as the last step in the manual",
     provisioning: "Provisioning",
     website: "Website",
     freePosition: "Free (not paired)",
@@ -93,8 +93,9 @@ const words = {
     loadMore: "Load newer records",
     exportCsv: "Download CSV",
     release: "Mark downloaded records as exported",
+    unread: "The Gateway could not read these records. They stay stored and are not in the CSV. Load again:",
     releaseHelp:
-      "Exported records may be overwritten when the outbox is full. Records that were never exported are kept and new durable records are refused (the Client keeps them) until you export.",
+      "Download the CSV first. Only records in the last downloaded CSV are released, up to the first record that could not be read. Exported records may be overwritten when the outbox is full. Records that were never exported are kept and new durable records are refused (the Client keeps them) until you export.",
     provisionTitle: "Install Gateway credentials",
     provisionHelp:
       "Paste the gateway-<id>.csv produced by upstream tools/secure_provision.py with the same profile as the Clients (schema 3 role record, AL08 profile-bound credential, 32-byte payload ceiling). The file is verified by SecureLink before it is written to the alora_nvs partition with readback. The key is not shown again.",
@@ -135,7 +136,7 @@ const words = {
     waiveNote: "Pernyataan operator. Batas duty tetap berlaku untuk setiap frame setelah ini.",
     resetWarn: "Gateway mengalami restart",
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
-    outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
+    outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Simpan dahulu salinan flash Gateway, lalu mulai ulang Gateway. Erase flash menghapus record yang tersimpan. Lakukan erase hanya pada board baru atau sebagai langkah terakhir dalam manual",
     provisioning: "Provisioning",
     website: "Situs web",
     freePosition: "Kosong (belum dipasangkan)",
@@ -194,8 +195,9 @@ const words = {
     loadMore: "Muat record terbaru",
     exportCsv: "Unduh CSV",
     release: "Tandai record yang diunduh sebagai terekspor",
+    unread: "Gateway gagal membaca record berikut. Record tetap tersimpan dan tidak ada dalam CSV. Muat ulang:",
     releaseHelp:
-      "Record yang sudah diekspor boleh ditimpa ketika outbox penuh. Record yang belum diekspor tetap disimpan dan record durable baru ditolak (Client tetap menyimpannya) sampai Anda mengekspor.",
+      "Unduh CSV dahulu. Hanya record dalam CSV terakhir yang diunduh yang dilepas, sampai sebelum record pertama yang gagal dibaca. Record yang sudah diekspor boleh ditimpa ketika outbox penuh. Record yang belum diekspor tetap disimpan dan record durable baru ditolak (Client tetap menyimpannya) sampai Anda mengekspor.",
     provisionTitle: "Pasang kredensial Gateway",
     provisionHelp:
       "Tempel gateway-<id>.csv hasil tools/secure_provision.py upstream dengan profil yang sama dengan Client (role record schema 3, kredensial AL08 terikat profil, payload ceiling 32 byte). File diverifikasi oleh SecureLink sebelum ditulis ke partisi alora_nvs dengan readback. Kunci tidak ditampilkan lagi.",
@@ -413,11 +415,20 @@ function recordsCsv(records) {
   return [head, ...rows].join("\n") + "\n";
 }
 
+// The last sequence of a CSV that may be released. It ends before the first
+// record that could not be read, because the CSV does not contain it.
+function releasable(records, unread) {
+  const end = unread.length ? unread[0] : Infinity;
+  return records.reduce((last, r) => (r.sequence < end ? Math.max(last, r.sequence) : last), 0);
+}
+
 export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError }) {
   const w = words[lang] || words.en;
   const siteWords = websiteWords(lang);
   const [page, setPage] = useState("overview");
   const [records, setRecords] = useState([]);
+  const [unread, setUnread] = useState([]);
+  const [exported, setExported] = useState(0);
   const [recordInfo, setRecordInfo] = useState(null);
   const [csv, setCsv] = useState("");
   const [notice, setNotice] = useState("");
@@ -443,19 +454,24 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
     if (["provisioning", "clients", "overview"].includes(page)) loadPairing();
   }, [page, token, view.config?.generation, view.rebootRequired]);
 
-  async function loadRecords(reset = false) {
+  async function loadRecords(reset = false, retryUnread = false) {
     try {
-      let all = reset ? [] : records;
-      let after = reset ? 0 : all.length ? all[all.length - 1].sequence : 0;
-      for (let i = 0; i < 64; i++) {
+      // Continue behind the last loaded record, or read again from the first gap.
+      const gap = !reset && retryUnread && unread.length ? unread[0] : 0;
+      let all = reset ? [] : gap ? records.filter((r) => r.sequence < gap) : records;
+      const missing = reset || gap ? [] : [...unread];
+      let after = gap ? gap - 1 : Math.max(0, all.length ? all[all.length - 1].sequence : 0, ...missing);
+      for (let i = 0; i < (gap ? 128 : 64); i++) {
         const page = await api(token, `/api/records?after=${after}`);
         setRecordInfo(page);
         if (!page.records.length) break;
-        all = all.concat(page.records);
+        all = all.concat(page.records.filter((r) => !r.unread));
+        missing.push(...page.records.filter((r) => r.unread).map((r) => r.sequence));
         after = page.records[page.records.length - 1].sequence;
         if (page.records.length < 16) break;
       }
       setRecords(all.slice(-2048));
+      setUnread(missing);
     } catch (e) {
       onError(e.message);
     }
@@ -466,6 +482,11 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
   useEffect(() => {
     if ((page === "data" || page === "power") && recordInfo && view.storage?.lastSequence > recordInfo.lastSequence) loadRecords(false);
   }, [view.storage?.lastSequence]);
+
+  function exportCsv() {
+    download(recordsCsv(records), "gateway-records.csv", "text/csv");
+    setExported(releasable(records, unread));
+  }
 
   async function command(body, message) {
     setBusy(true);
@@ -618,21 +639,22 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
           {page === "data" && (
             <section className="panel">
               <div className="actions">
-                <button className="secondary" onClick={() => loadRecords(false)}>
+                <button className="secondary" onClick={() => loadRecords(false, true)}>
                   {w.loadMore}
                 </button>
-                <button className="secondary" disabled={!records.length} onClick={() => download(recordsCsv(records), "gateway-records.csv", "text/csv")}>
+                <button className="secondary" disabled={!records.length} onClick={exportCsv}>
                   {w.exportCsv}
                 </button>
                 {!view.website?.credentialsConfigured && <button
                   className="secondary"
-                  disabled={busy || !records.length}
-                  onClick={() => command({ type: "consume", upTo: records[records.length - 1].sequence }, w.release)}
+                  disabled={busy || exported <= (view.storage?.consumed ?? 0)}
+                  onClick={() => command({ type: "consume", upTo: exported }, w.release)}
                 >
                   {w.release}
                 </button>}
               </div>
               <p className="muted small">{view.website?.credentialsConfigured ? siteWords.websiteRelease : w.releaseHelp}</p>
+              {unread.length > 0 && <div className="alert error" role="alert">{w.unread} {unread.join(", ")}</div>}
               {!records.length ? (
                 <Empty text={w.noData} detail={`${w.storage}: ${view.storage?.online ? "online" : view.storage?.error || "offline"}`} />
               ) : (
@@ -656,7 +678,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                           <tr key={r.sequence}>
                             <td className="mono">{r.sequence}</td>
                             <td>#{r.client}
-                              {r.quarantined && <div className="mono small">{siteWords.quarantine} · {r.identityTag}{r.quarantineReason ? " / " + r.quarantineReason : ""}</div>}
+                              {r.quarantined && <div className="mono small">{siteWords.quarantine} Â· {r.identityTag}{r.quarantineReason ? " / " + r.quarantineReason : ""}</div>}
                             </td>
                             <td>{r.kind === "gas_hourly" ? `${w.gas} ${String(r.index).padStart(2, "0")}:00` : r.kind === "power_checkpoint" ? `${w.checkpoint} #${r.index}` : r.kind}</td>
                             <td className="mono">{wib(r.captured)}</td>

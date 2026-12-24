@@ -1,31 +1,89 @@
 name: Browser flasher
 
+# Publishes a commit of main only after CI passed on exactly that commit.
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ['Gateway PlatformIO and PTMP validation'] # The name in ci.yml.
+    types: [completed]
     branches: [main]
-    paths:
-      - 'firmware/**'
-      - 'dashboard/**'
-      - 'flasher/**'
-      - 'tools/make_flasher_site.py'
-      - 'tools/check_vendor.py'
-      - '.github/workflows/flasher-pages.yml'
 
 permissions:
   contents: read
 
-concurrency:
-  group: browser-flasher-pages
-  cancel-in-progress: false
-
 jobs:
-  build:
+  select:
+    # A pull request, also one of a fork, never gets past this condition.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      commit: ${{ steps.select.outputs.commit }}
+      build: ${{ steps.select.outputs.build }}
+      deploy: ${{ steps.select.outputs.deploy }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether this commit is published
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          decide() {
+            echo "commit=$COMMIT build=$1 deploy=$2: $3"
+            printf 'commit=%s\nbuild=%s\ndeploy=%s\n' "$COMMIT" "$1" "$2" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "$REF" != refs/heads/main ]; then decide true false "another branch is only built"; fi
+          git merge-base --is-ancestor "$COMMIT" origin/main
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[].head_sha')
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if ! grep -qx "$COMMIT" <<< "$passed"; then echo "CI has not passed on $COMMIT"; exit 1; fi
+            decide true true "started by hand"
+          fi
+          # Compare with the last commit before this one that passed CI, not with
+          # the parent: a push can hold several commits, and CI can have failed.
+          previous=
+          for sha in $passed; do
+            if [ "$sha" = "$COMMIT" ] || ! git cat-file -e "$sha^{commit}" 2>/dev/null; then continue; fi
+            if git merge-base --is-ancestor "$COMMIT" "$sha"; then
+              decide false false "a newer commit passed CI first and contains it"
+            fi
+            if [ -z "$previous" ] && git merge-base --is-ancestor "$sha" "$COMMIT"; then previous=$sha; fi
+          done
+          if [ -z "$previous" ]; then decide true true "no earlier commit passed CI"; fi
+          changed=$(git diff --name-only "$previous" "$COMMIT" -- firmware dashboard flasher \
+            tools/make_flasher_site.py tools/check_vendor.py .github/workflows/flasher-pages.yml)
+          if [ -n "$changed" ]; then decide true true "changed since $previous"; fi
+          decide false false "nothing for the flasher changed since $previous"
+
+  build:
+    needs: select
+    if: needs.select.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    concurrency:
+      group: browser-flasher-build
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.select.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -88,9 +146,13 @@ jobs:
           path: .build/flasher-site
 
   deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: build
+    # Runs no code of the repository: it only publishes the artifact of `build`.
+    needs: [select, build]
+    if: needs.select.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: browser-flasher-pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

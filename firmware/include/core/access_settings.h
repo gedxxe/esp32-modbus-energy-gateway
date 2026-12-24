@@ -2,9 +2,10 @@
 #pragma once
 // Owner-chosen, persistent access-point password and dashboard access code.
 // Never compiled into the firmware: the owner sets them once from the
-// dashboard; they live only in the device's NVS. Without a valid stored
+// dashboard; they live only in the device's NVS. Without a stored
 // record the gateway runs in first-setup mode: open Wi-Fi and no access code,
-// with a dashboard banner asking the owner to set them.
+// with a dashboard banner asking the owner to set them. A stored record that
+// cannot be read keeps it closed, see startMode().
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -71,6 +72,16 @@ inline bool decode(const uint8_t *p, size_t n, Settings &out) {
   if (!valid(s.ap) || !valid(s.code)) return false;
   out = s;
   return true;
+}
+
+// How the Gateway starts its access point. Only a unit without a record may
+// open it. A record that exists but cannot be read or decoded means that the
+// owner had closed this Gateway, so it stays closed.
+enum class Read : uint8_t { Missing, Found, Error };
+enum class Start : uint8_t { FirstSetup, Saved, Unreadable };
+inline Start startMode(Read read, const uint8_t *record, size_t size, Settings &out) {
+  if (read == Read::Missing) return Start::FirstSetup;
+  return read == Read::Found && decode(record, size, out) ? Start::Saved : Start::Unreadable;
 }
 
 }} // namespace gw::access

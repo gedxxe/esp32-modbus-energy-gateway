@@ -39,7 +39,7 @@ Gateway and Client must use the same radio protocol.
 
 1. Connect an antenna to both boards. **Never transmit without an antenna.**
 2. Open the [USB flasher](https://gedxxe.github.io/esp32-modbus-energy-gateway/) in Chrome or Edge on a computer. Install the Gateway image and then the Client image. Erase the flash only for a first installation.
-3. Join the Wi-Fi `Midea-Gateway-…` and open `http://192.168.4.1`. Set a password under **Provisioning, Gateway access**.
+3. Join the Wi-Fi `Midea-Gateway-…` and open `http://192.168.4.1`. Set a password and a different access code under **Provisioning, Gateway access** and restart. Then save new values once more and restart, before you create the network. The [manual](docs/MANUAL.md#open-the-dashboard-and-protect-it) explains why.
 4. Choose **Create network** with the regional profile of your site, and **Add Client**. Download the Client file, install it on the Client and delete it. Restart both boards.
 5. Wait for the first contact. A network with the Indonesian profile needs about 61 minutes before its first transmission.
 6. For the website, install `gateway_credentials.json` and the factory Wi-Fi under **Website**.

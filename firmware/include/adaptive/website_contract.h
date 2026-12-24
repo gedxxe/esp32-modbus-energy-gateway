@@ -5,7 +5,7 @@
 
 namespace gw::adaptive::website {
 
-constexpr char kVersion[] = "LoraExperimental v0.3.1";
+constexpr char kVersion[] = "LoraExperimental v0.3.3";
 constexpr uint16_t kLastNode = 128;
 constexpr size_t kMaxCache = 24000;
 constexpr size_t kIngestResponseMax = 1024;
@@ -130,8 +130,12 @@ inline uint32_t retrySeconds(uint32_t previous) {
 
 class Backoff {
  public:
+  // A longer `Retry-After` is cut to this, so one bad answer of a server or
+  // proxy cannot stop the uplink for longer than the longest sync interval.
+  static constexpr uint32_t kLongestWait = 3600;
   void retry(uint64_t now, uint32_t minimum = 0) {
     delay_ = retrySeconds(delay_);
+    if (minimum > kLongestWait) minimum = kLongestWait;
     until_ = now + (delay_ < minimum ? minimum : delay_);
   }
   void reset() { until_ = 0; delay_ = 0; }
@@ -408,6 +412,60 @@ inline Resolution resolveQuarantined(Outbox &box, const StoredRecord &record, Sl
   return box.updateState(record.sequence, state) ? Resolution::Applied : Resolution::StorageError;
 }
 
+// The mark of a meter profile that did not fit is a stored result for an
+// earlier card. After a change of the cards it is worked out again. It is
+// removed only when device, network and profile of the current card all fit.
+// `fits` tries to build the event for that card.
+template <class Fits>
+Resolution recheckProfile(Outbox &box, const StoredRecord &record, SlotState &state, uint32_t generation,
+                          uint32_t currentBinding, Fits fits) {
+  if (state.retired != Retired::None || !state.profileMismatch || !currentBinding ||
+      quarantined(record, state.attachment, generation, currentBinding) || !fits()) return Resolution::Ineligible;
+  SlotState cleared = state;
+  cleared.profileMismatch = false;
+  if (!box.updateState(record.sequence, cleared)) return Resolution::StorageError;
+  state = cleared;
+  return Resolution::Applied;
+}
+
+// Spreads this check over the scans of the outbox: one Client in each scan, so
+// one card is read and few rows are written. A read or write that failed starts
+// another round, at the normal pace of the scans.
+class ProfileRecheck {
+ public:
+  static constexpr uint8_t kReleases = 32;  // state rows written in one scan
+  struct Pass {
+    uint16_t next = 0;
+    uint8_t released = 0;
+    bool failed = false;
+  };
+  // Asked for each marked record. True: check it in this scan.
+  bool checks(uint16_t node, Pass &pass) const {
+    if (done_) return false;
+    if (node > node_ && (!pass.next || node < pass.next)) pass.next = node;
+    return node == node_ && pass.released < kReleases;
+  }
+  // After the scan. True: the next one follows at once.
+  bool finish(const Pass &pass) {
+    if (done_) return false;
+    failed_ |= pass.failed;
+    if (pass.released < kReleases) {
+      node_ = uint8_t(pass.next);
+      if (!node_) {
+        done_ = !failed_;
+        failed_ = false;
+        return false;
+      }
+    }
+    return !pass.failed;
+  }
+
+ private:
+  uint8_t node_ = 0;  // 0: this scan only looks for the first Client
+  bool failed_ = false, done_ = false;
+};
+static_assert(kLastNode <= UINT8_MAX, "ProfileRecheck keeps the node in one byte");
+
 // Why records wait on the Gateway, for the operator. Filled by each scan.
 struct Backlog {
   uint32_t unsent = 0;                 // records that still have to be sent
@@ -457,10 +515,30 @@ struct Card {
   uint32_t fingerprint = 0;
 };
 
-enum class BindIntent { AlreadySatisfied, Send, NodeOccupied };
-inline BindIntent bindIntent(bool unbind, bool bound, bool sameCard) {
+// Whether a Client has a website card. "Not known" is not "no": an index that
+// was not loaded yet, or a row that could not be read, says nothing.
+enum class Bound : uint8_t { No, Yes, Unknown };
+inline Bound boundState(bool website, bool indexLoaded, bool row, bool rowReadable) {
+  if (!website) return Bound::No;  // no credential, so no card can exist
+  if (!indexLoaded || (row && !rowReadable)) return Bound::Unknown;
+  return row ? Bound::Yes : Bound::No;
+}
+
+enum class BindIntent { AlreadySatisfied, Send, NodeOccupied, Unknown };
+// Unknown: keep the stored request and look again later.
+inline BindIntent bindIntent(bool unbind, Bound bound, bool sameCard) {
+  if (bound == Bound::Unknown) return BindIntent::Unknown;
   if (unbind ? !sameCard : sameCard) return BindIntent::AlreadySatisfied;
-  return unbind || !bound ? BindIntent::Send : BindIntent::NodeOccupied;
+  return unbind || bound == Bound::No ? BindIntent::Send : BindIntent::NodeOccupied;
+}
+
+// What the removal of a Client does with its website card.
+enum class Removal { Refuse, DropRequest, UnbindCard, UnbindRequested };
+inline Removal removal(Bound bound, bool requestPending) {
+  if (bound == Bound::Unknown) return Removal::Refuse;
+  if (bound == Bound::Yes) return Removal::UnbindCard;
+  // A bind can already be in flight, so its card is unbound too.
+  return requestPending ? Removal::UnbindRequested : Removal::DropRequest;
 }
 
 inline bool cardValid(const Card &c) {

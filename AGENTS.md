@@ -85,7 +85,7 @@ A new instruction of the owner wins over this file and [agentic/decisions.md](ag
 - Deletion of stored records, or `website-discard` on a unit in use.
 - A new runtime dependency, or a licence change.
 
-Only the coordinator merges, after an audit and with every check green on that exact commit. A merge that changes firmware, dashboard or flasher files publishes the image in the browser flasher. After the merge the branch becomes a tag and is deleted.
+Only the coordinator merges, after an audit and with every check green on that exact commit. A merge that changes firmware, dashboard or flasher files publishes the image in the browser flasher as soon as CI passed on the commit in `main`. After the merge the branch becomes a tag and is deleted.
 
 Never force push, rewrite `main`, move a tag, weaken a check, or delete a branch, tag or folder that you did not create.
 
@@ -130,7 +130,7 @@ Run them in a **computer terminal** in the root of the repository. The times are
 | `python tools/generate_docs.py` | seconds | Figures and memory chapter are written. |
 | `python tools/check_docs.py` | seconds | `PASS`. Links, files, figures and versions. |
 | `python tools/check_wiring.py` | seconds | Pins agree in code, table and figure. |
-| `python tools/security_audit.py` | seconds | No finding. |
+| `python tools/security_audit.py` | seconds | No finding. `--self-test` checks the patterns with synthetic values. |
 
 Compile the host tests with a current GCC before you push. An older compiler accepts code that CI rejects.
 

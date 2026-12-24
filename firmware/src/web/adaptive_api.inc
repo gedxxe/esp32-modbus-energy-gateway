@@ -328,6 +328,11 @@ esp_err_t adaptiveRecords(httpd_req_t *req) {
     const auto &r = page.records[i];
     JsonDocument one;
     JsonObject o = one.to<JsonObject>();
+    if (!r.length) {
+      o["sequence"] = r.sequence; o["unread"] = true;
+      if (sendDoc(req, one, i != 0) != ESP_OK) return ESP_FAIL;
+      continue;
+    }
     o["sequence"] = r.sequence; o["client"] = r.client; o["session"] = r.session; o["uptimeS"] = r.uptimeS;
     char identity[9];
     adaptive::website::fingerprintText(page.identityTags[i], identity);

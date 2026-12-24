@@ -52,7 +52,7 @@ The flasher contains the production image `heltec_v3_adaptive` and a matching Cl
 4. For the **first installation**, choose to erase the flash. For an **update**, do not erase.
 5. Repeat the steps for each Client with the Client image. It offers no erase.
 
-Every change that is merged into `main` publishes the Gateway image there.
+A change of the firmware, the dashboard or the flasher in `main` is published there after CI passed on it.
 
 ### Build with PlatformIO
 
@@ -136,12 +136,16 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 1. Open the Serial Monitor at 115200 baud and press RESET. The output shows the name of the access point, `Midea-Gateway-` and four characters. The display shows it too.
 2. Connect a phone or laptop to this Wi-Fi. At the first start it is **open** and the dashboard needs no code.
 3. Open `http://192.168.4.1`.
-4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Choose **Save access**.
-5. The values apply after a restart. You can create the network first and restart once.
+4. **Dashboard, Provisioning, Gateway access:** set a Wi-Fi password and an access code. Both need 8 to 63 characters without spaces. Clear **Use the Wi-Fi password as the access code** and choose a different code. Otherwise everyone who knows the Wi-Fi password can also use the dashboard. Choose **Save access**.
+5. Restart the Gateway at once. The values apply only after a restart. Until then it stays open.
+6. Join the Wi-Fi with the new password and log in with the new code.
+7. Save a **new** password and a **new** code in the same way, restart, and join again. The first values crossed an open Wi-Fi, where anyone in range could read them. The second ones cross an encrypted Wi-Fi.
 
-Set the password before you store a network or a website credential. Anyone in range can use an open Gateway. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
+**Only then create the network, add Clients and store Wi-Fi or website credentials.** Anyone in range can use an open Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
 If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the Gateway is open again. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
+
+If the saved values cannot be read, the Gateway does not open. It uses a random password and code for this start and prints both on the serial output, with the reason. Log in with them and save new values, or clear the record with **PRG**.
 
 ### Create the network
 
@@ -163,7 +167,7 @@ If you forget the password, press and release RESET, then hold **PRG** at once f
 
 You can add more Clients later and existing Clients continue to work.
 
-**Unassign** makes a position free and removes its website card. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
+**Unassign** makes a position free and removes its website card. If the Gateway does not know the card yet, it changes nothing and shows an error. Try again after the next website sync. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
 
 ### Wait for airtime
 
@@ -190,7 +194,7 @@ Paste `gateway-1.csv` under **Provisioning, Advanced · paste Gateway CSV**, cho
 Use `heltec_v3` only for Clients that still use wire v1. It has no website connection.
 
 1. Only for an empty board, install the file system once. **This deletes all stored records, also those of an Adaptive image.** Use `-e heltec_v3 -t uploadfs`, then upload the application.
-2. The Serial Monitor shows the Wi-Fi password and the access code. Both change at every start, unless values from an Adaptive image are stored.
+2. The Serial Monitor shows the Wi-Fi password and the access code. Both change at every start, unless readable values from an Adaptive image are stored.
 3. **Dashboard, Node inventory, Add node:** enter network, node ID, name and the key of the node, 32 bytes in hexadecimal. Each node needs its own key. Stored keys cannot be read again.
 4. **Dashboard, Gateway & radio:** set the same radio values as on the node, enable the radio and save. The defaults are in the [reference](REFERENCE.md#limits-of-wire-v1).
 5. Choose **Request live** once and compare the value with the display of the node. **Request checkpoint** reads the ten points of one day. Day 0 is the current day of the node.
@@ -285,7 +289,7 @@ The display shows the radio state, frequency, network, Clients that are online, 
 **Dashboard, Received data:** choose **Load newer records** and then **Download CSV**. One click loads up to 1,024 records. Repeat it until no more appear. The page keeps the latest 2,048.
 
 - **With a website credential** the website releases the records. The CSV is a copy.
-- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. This releases them for good, so check the CSV first. When the outbox is full, further records stay on the Clients.
+- **Without a website credential** the Gateway keeps every record until you choose **Mark downloaded records as exported**. The button works only after **Download CSV**, and again after each reload of the page. It releases the records of the last CSV for good, so check the file first. Records that arrive later stay. If the page names records that it could not read, the release ends before the first of them. Choose **Load newer records** and download again. The Gateway refuses a release that passes a record it has not shown since its last start. Reload the page and download again in that case. When the outbox is full, further records stay on the Clients.
 
 In the wire v1 image, export the JSON of each day under **Checkpoints**. It stores 64 days and takes no more when it is full.
 
@@ -299,7 +303,7 @@ The outbox has 2,048 slots, of which 8 stay free. One Client can use at most hal
 
 ### Records in quarantine
 
-The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit.
+The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit. If only the meter profile of the card was wrong, correct the card on the website. The Gateway releases the records after the next website sync.
 
 1. Save the records with **Received data, Download CSV**.
 2. **Serial Monitor input:** `website-quarantine` lists sequence, Client, identity and reason.
@@ -472,7 +476,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | Symptom | Possible cause | What to do |
 | --- | --- | --- |
 | No serial port | Charging cable or missing driver | Use a data cable and install the CP210x driver |
-| Access point is open | No password is stored | Set it under **Provisioning, Gateway access** and restart |
+| Access point is open | No password is stored | Follow [the first setup](#open-the-dashboard-and-protect-it) |
 | Page shows "Connect to the Gateway access point" | You use the address in the factory network | Join `Midea-Gateway-…` and open `http://192.168.4.1` |
 | Dashboard disappears after the factory Wi-Fi is saved | The access point changed its channel | Join it again |
 | Warning about restarts, `BROWNOUT` | Weak supply | Use a stable 5 V supply and a short cable |

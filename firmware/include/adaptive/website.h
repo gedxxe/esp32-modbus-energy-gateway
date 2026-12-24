@@ -107,6 +107,8 @@ bool tagAdmission(Outbox &outbox, StoredRecord &record, bool reportsIdentity);
 void noteQuota(uint16_t node);
 const char *archiveQuarantineReason(Outbox &outbox, const StoredRecord &record, uint32_t generation, uint32_t &tag);
 bool saveIntent(uint16_t node, uint32_t generation, const char *device);
-bool unassign(uint16_t node, uint32_t generation);
+// false: the binding cache is not loaded or not readable, so a removal is refused.
+bool bindingKnown(uint16_t node, uint32_t generation);
+const char *unassign(uint16_t node, uint32_t generation);  // nullptr, or the error
 }  // namespace website
 }  // namespace gw::adaptive

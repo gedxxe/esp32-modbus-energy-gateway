@@ -1126,9 +1126,23 @@ static void websiteTests() {
     CHECK(!singleJsonObject(reinterpret_cast<const uint8_t *>(value), strlen(value)));
   const char validReceipt[] = " { \"event_id\":\"x}x\" } \r\n";
   CHECK(singleJsonObject(reinterpret_cast<const uint8_t *>(validReceipt), sizeof(validReceipt) - 1));
-  CHECK(bindIntent(false, false, false) == BindIntent::Send);  // No candidate-list lookup.
-  CHECK(bindIntent(false, true, true) == BindIntent::AlreadySatisfied);
-  CHECK(bindIntent(false, true, false) == BindIntent::NodeOccupied);
+  CHECK(bindIntent(false, Bound::No, false) == BindIntent::Send);  // No candidate-list lookup.
+  CHECK(bindIntent(false, Bound::Yes, true) == BindIntent::AlreadySatisfied);
+  CHECK(bindIntent(false, Bound::Yes, false) == BindIntent::NodeOccupied);
+  CHECK(bindIntent(true, Bound::Yes, true) == BindIntent::Send);
+  CHECK(bindIntent(true, Bound::Yes, false) == BindIntent::AlreadySatisfied);
+  CHECK(bindIntent(true, Bound::No, false) == BindIntent::AlreadySatisfied);
+  // An index that is not loaded or a row that cannot be read is not "no card".
+  CHECK(boundState(true, true, false, false) == Bound::No && boundState(true, true, true, true) == Bound::Yes);
+  CHECK(boundState(true, false, false, false) == Bound::Unknown);
+  CHECK(boundState(true, true, true, false) == Bound::Unknown);
+  CHECK(boundState(false, false, false, false) == Bound::No);  // no website: Clients can be removed
+  for (bool unbind : {false, true}) CHECK(bindIntent(unbind, Bound::Unknown, false) == BindIntent::Unknown);
+  for (bool pending : {false, true}) {
+    CHECK(removal(Bound::Unknown, pending) == Removal::Refuse);
+    CHECK(removal(Bound::Yes, pending) == Removal::UnbindCard);
+  }
+  CHECK(removal(Bound::No, true) == Removal::UnbindRequested && removal(Bound::No, false) == Removal::DropRequest);
 
   CHECK(retryAfterSeconds("120") == 120 && retryAfterSeconds("0") == 0);
   CHECK(retryAfterSeconds("") == UINT32_MAX && retryAfterSeconds("junk") == UINT32_MAX &&
@@ -1183,6 +1197,85 @@ static void websiteTests() {
   CHECK(!backoff.ready(now + 59) && backoff.ready(now + 60));
   backoff.retry(now + 60);
   CHECK(!backoff.ready(now + 63) && backoff.ready(now + 64));
+
+  // `Retry-After` comes from outside: one bad answer must not stop the uplink for a year.
+  const auto waits = [](const char *header) {
+    ForwardingHolds none;
+    RefusalStreak streak;
+    StoredRecord record{};
+    record.sequence = 1; record.client = 2;
+    const Verdict v = judge(none, streak, record, Delivery::Retry, 503, retryAfterSeconds(header), 1000);
+    Backoff path;
+    if (v.wait) path.retry(1000, v.minimum);
+    uint64_t end = 1000;
+    while (end < 1000 + 10000 && !path.ready(end)) ++end;
+    return uint32_t(end - 1000);
+  };
+  CHECK(waits("31536000") == 3600 && waits("4294967294") == 3600 && waits("3601") == 3600);
+  CHECK(waits("3600") == 3600 && waits("120") == 120);
+  CHECK(waits("junk") == 2 && waits("") == 2 && waits("Fri, 31 Dec 2027 23:59:59 GMT") == 2);
+}
+
+// The operator releases exported records by hand when no website is configured.
+static void recordExportTests() {
+  struct GapFile final : OutboxFile {  // one slot that cannot be read
+    MemoryFile inner;
+    size_t bad = SIZE_MAX;
+    FileStatus open(size_t &size) override { return inner.open(size); }
+    bool create(size_t n) override { return inner.create(n); }
+    bool read(size_t at, uint8_t *b, size_t n) override { return at / kSlotBytes != bad && inner.read(at, b, n); }
+    bool write(size_t at, const uint8_t *b, size_t n) override { return inner.write(at, b, n); }
+    bool readState(size_t i, uint8_t *b, size_t n) override { return inner.readState(i, b, n); }
+    bool writeState(size_t i, const uint8_t *b, size_t n) override { return inner.writeState(i, b, n); }
+    FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
+    bool writeLast(uint32_t v) override { return inner.writeLast(v); }
+    FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
+    bool writeCursor(uint32_t v) override { return inner.writeCursor(v); }
+  } f;
+  static Outbox box;
+  static RecordPage page;
+  ReadOut readOut;
+  size_t described = 0;
+  const auto load = [&](uint32_t after) { readRecordPage(box, after, page, readOut, [&](RecordPage &, size_t) { ++described; }); };
+  CHECK(box.begin(f, 64) == nullptr);
+  load(0);
+  CHECK(page.ok && !page.count && readOut.covers(0) && !readOut.covers(1));
+  for (uint32_t i = 0; i < 20; ++i) CHECK(box.admit(stored(2, bytes(checkpoint(DAY + i, 0, 500)))) == Admit::STORED);
+  CHECK(!readOut.covers(1));  // no page has shown it
+  load(0);
+  CHECK(page.count == 16 && described == 16 && page.records[15].sequence == 16 && readOut.covers(16) && !readOut.covers(17));
+  load(18);  // a page behind a gap does not count
+  CHECK(page.count == 2 && page.records[0].sequence == 19 && readOut.covers(16) && !readOut.covers(17));
+  load(16);
+  CHECK(page.count == 4 && readOut.covers(20));
+  // A record that arrives later is not released with the others.
+  CHECK(box.admit(stored(2, bytes(checkpoint(DAY + 20, 0, 500)))) == Admit::STORED && !readOut.covers(21));
+  CHECK(box.consume(20));
+
+  // Record 23 cannot be read: the page names it and the release ends before it.
+  for (uint32_t i = 21; i < 25; ++i) CHECK(box.admit(stored(2, bytes(checkpoint(DAY + i, 0, 500)))) == Admit::STORED);
+  f.bad = 22;
+  described = 0;
+  load(20);
+  CHECK(page.count == 5 && described == 4 && page.records[2].sequence == 23 && !page.records[2].length);
+  CHECK(page.records[3].sequence == 24 && page.records[3].length);
+  CHECK(readOut.covers(22) && !readOut.covers(23) && !readOut.covers(25));
+  // The same when it was not readable at the start and is the first one that waits.
+  CHECK(box.consume(22));
+  static Outbox again;
+  CHECK(again.begin(f, 64) == nullptr);
+  ReadOut fresh;
+  readRecordPage(again, 22, page, fresh, [](RecordPage &, size_t) {});
+  CHECK(page.count == 3 && page.records[0].sequence == 23 && !page.records[0].length && !fresh.covers(23));
+  // After the next good read, or when it is given up as lost, the release goes on.
+  SlotState state;
+  state.retired = Retired::Lost;
+  CHECK(again.updateState(23, state));
+  readRecordPage(again, 22, page, fresh, [](RecordPage &, size_t) {});
+  CHECK(page.count == 2 && page.records[0].sequence == 24 && fresh.covers(25));
+  f.bad = SIZE_MAX;
+  load(22);
+  CHECK(page.count == 3 && page.records[0].length && readOut.covers(25));
 }
 
 static void websiteDurableTests() {
@@ -1242,6 +1335,72 @@ static void websiteDurableTests() {
                             false, true) == Resolution::Applied);
   CHECK(restarted.readState(1, profileHold) && !profileHold.profileMismatch);
   CHECK(restarted.updateState(1, {}));
+
+  // The mark is worked out again when the card changes: same device, network and profile.
+  const auto recheck = [&](uint32_t network, uint32_t binding, const fort::iot::Binding &card) {
+    CHECK(restarted.readState(1, profileHold));
+    return recheckProfile(restarted, record, profileHold, network, binding,
+                          [&] { return buildDurableEvent(record, card, event); });
+  };
+  const uint32_t tag = record.identityTag;
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Ineligible);  // no mark
+  profileHold = {};
+  profileHold.profileMismatch = true;
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(recheck(generation, tag, wrongProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation, tag + 1, rightProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation, 0, rightProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation + 1, tag, rightProfile) == Resolution::Ineligible);
+  f.failMetadata = true;
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::StorageError && profileHold.profileMismatch);
+  f.failMetadata = false;
+  CHECK(restarted.readState(1, profileHold) && profileHold.profileMismatch);
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Applied && !profileHold.profileMismatch);
+  CHECK(restarted.begin(f, 256) == nullptr && restarted.readState(1, profileHold));
+  CHECK(!quarantineReason(record, profileHold, generation, tag));  // sent again, also after a restart
+  profileHold.profileMismatch = true;
+  profileHold.retired = Retired::Discarded;  // a finished record stays finished
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Ineligible && profileHold.retired == Retired::Discarded);
+  CHECK(restarted.updateState(1, {}));
+
+  // One Client in each scan. A failed read is tried again and stops no other Client.
+  {
+    struct Mark { uint16_t node; bool fits, marked; };
+    std::vector<Mark> marks;
+    for (uint16_t i = 0; i < 90; ++i) marks.push_back({uint16_t(i % 2 ? 128 : 5), i % 3 != 0, true});
+    marks.push_back({7, true, true});
+    ProfileRecheck profiles;
+    bool broken = true;  // the card of Client 5
+    unsigned scans = 0, paced = 0;
+    const auto scan = [&] {
+      ProfileRecheck::Pass pass;
+      uint16_t card = 0;
+      for (auto &m : marks) {
+        if (!m.marked || !profiles.checks(m.node, pass)) continue;
+        CHECK(!card || card == m.node);
+        card = m.node;
+        if (m.node == 5 && broken) { pass.failed = true; continue; }
+        if (m.fits) { m.marked = false; ++pass.released; }
+      }
+      CHECK(pass.released <= ProfileRecheck::kReleases);
+      ++scans;
+      if (!profiles.finish(pass)) ++paced;
+    };
+    const auto left = [&](uint16_t node) {
+      size_t n = 0;
+      for (const auto &m : marks) n += m.node == node && m.marked && m.fits;
+      return n;
+    };
+    while (!paced || left(7) || left(128)) { scan(); if (scans > 20) break; }
+    CHECK(scans <= 6 && !left(7) && !left(128) && left(5) == 30);
+    broken = false;
+    for (int i = 0; i < 12; ++i) scan();
+    CHECK(!left(5));
+    ProfileRecheck::Pass idle;
+    CHECK(!profiles.checks(5, idle) && !profiles.checks(128, idle) && !profiles.finish(idle));  // done until a card changes
+    for (const auto &m : marks) CHECK(m.marked == !m.fits);
+  }
 
   SlotState head;
   CHECK(restarted.readState(1, head) && head.retired == Retired::None);
@@ -2445,6 +2604,7 @@ int main() {
   accessTests();
   europeTests();
   websiteTests();
+  recordExportTests();
   websiteDurableTests();
   bindingRowsTests();
   backlogTests();
