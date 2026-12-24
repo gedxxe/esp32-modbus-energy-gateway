@@ -2243,7 +2243,6 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
   }
   static uint64_t nextWriteTry = 0, nextScan = 0;
   const uint64_t now = seconds();
-  if (const char *renewed = outbox.renew(now)) logEvent(renewed);
   if (finished.sequence && now >= nextWriteTry) {
     const bool ok = writeResult(outbox, finished.sequence, finished.kind, finished.profileMismatch, [&] {
       return finished.kind != Retired::Rejected || persistRejection(finished);
