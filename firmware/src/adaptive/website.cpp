@@ -1757,6 +1757,12 @@ void storageInit() {
         fort::iot::identifier(entry.device))
       storedIntents[id] = {entry.generation, entry.scope, true};
   }
+  prefs.end();
+  // Earlier versions kept up to 24,000 bytes of bindings in NVS. Once the file
+  // is in use, that copy only takes the space that settings and identities need.
+  bool removed = false;
+  if (cached.loaded && removeSetting(kCache, removed) && removed)
+    Serial.println("[Website] old copy of the bindings removed from NVS");
   Lock lock;
   credentials = remote; wifi = sta;
   memcpy(ntpHost, savedNtp, sizeof(ntpHost));
