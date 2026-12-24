@@ -130,8 +130,12 @@ inline uint32_t retrySeconds(uint32_t previous) {
 
 class Backoff {
  public:
+  // A longer `Retry-After` is cut to this, so one bad answer of a server or
+  // proxy cannot stop the uplink for longer than the longest sync interval.
+  static constexpr uint32_t kLongestWait = 3600;
   void retry(uint64_t now, uint32_t minimum = 0) {
     delay_ = retrySeconds(delay_);
+    if (minimum > kLongestWait) minimum = kLongestWait;
     until_ = now + (delay_ < minimum ? minimum : delay_);
   }
   void reset() { until_ = 0; delay_ = 0; }

@@ -1183,6 +1183,23 @@ static void websiteTests() {
   CHECK(!backoff.ready(now + 59) && backoff.ready(now + 60));
   backoff.retry(now + 60);
   CHECK(!backoff.ready(now + 63) && backoff.ready(now + 64));
+
+  // `Retry-After` comes from outside: one bad answer must not stop the uplink for a year.
+  const auto waits = [](const char *header) {
+    ForwardingHolds none;
+    RefusalStreak streak;
+    StoredRecord record{};
+    record.sequence = 1; record.client = 2;
+    const Verdict v = judge(none, streak, record, Delivery::Retry, 503, retryAfterSeconds(header), 1000);
+    Backoff path;
+    if (v.wait) path.retry(1000, v.minimum);
+    uint64_t end = 1000;
+    while (end < 1000 + 10000 && !path.ready(end)) ++end;
+    return uint32_t(end - 1000);
+  };
+  CHECK(waits("31536000") == 3600 && waits("4294967294") == 3600 && waits("3601") == 3600);
+  CHECK(waits("3600") == 3600 && waits("120") == 120);
+  CHECK(waits("junk") == 2 && waits("") == 2 && waits("Fri, 31 Dec 2027 23:59:59 GMT") == 2);
 }
 
 // The operator releases exported records by hand when no website is configured.
