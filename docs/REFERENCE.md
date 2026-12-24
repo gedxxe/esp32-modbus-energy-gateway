@@ -255,7 +255,9 @@ A record is sent only for the website card whose fingerprint equals the fingerpr
 
 When a Client reports its first fingerprint under a credential, its records without a fingerprint from the same credential receive that fingerprint. The event log names the Client and the number of records.
 
-The Gateway cannot detect one case: a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+The Gateway cannot detect two cases. In the first, a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+
+In the second, a Client gets another card, keeps its credential, and its first status after the start is lost on the air. The Gateway then gives its next records the earlier fingerprint, until a status arrives. When the earlier card is still bound, these records go to that card. When the new card is bound already, they go into quarantine. Therefore change the card of the position before the Client starts with the new card, and look at the quarantine afterwards.
 
 ### Sync and binding
 
