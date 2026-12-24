@@ -1869,6 +1869,14 @@ static void retryScopeTests() {
     // One answer cannot put the record aside for longer than the path.
     judge(holds, streak, r, Delivery::HoldRecord, 425, 31536000, 1000);
     CHECK(holds.until(5) == 1000 + Backoff::kLongestWait);
+    // It holds only the refused records. The good ones of the same node go on
+    // after the pause of refusing nodes, which has its own delay.
+    ForwardingHolds many;
+    RefusalStreak refusals;
+    for (r.sequence = 1; r.sequence <= 6; ++r.sequence) judge(many, refusals, r, Delivery::HoldRecord, 425, 3600, 1000);
+    r.sequence = 20;
+    CHECK(!many.ready(r, 1001) && many.ready(r, 1002));
+    r.sequence = 5;
     // The delay doubles up to its limit and the record is never given up.
     ForwardingHolds growing;
     for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {

@@ -203,7 +203,8 @@ class ForwardingHolds {
   }
   // Five different records in a row were refused: the records of refusing nodes
   // wait together. Other nodes and live readings go on.
-  void pauseRefusing(uint64_t now, uint32_t minimum) { pause_.retry(now, minimum); }
+  // `Retry-After` concerns the refused record only, so it does not count here.
+  void pauseRefusing(uint64_t now) { pause_.retry(now); }
   void endPause() { pause_.reset(); }  // new credentials or a new certificate
   const Round &round() const { return round_; }
   // The website can refuse one node wrongly while it accepts others. After this
@@ -337,7 +338,7 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
       const bool answers = streak.refused(record.sequence);  // not everything is refused
       if (answers && holds.mayRetire(record.client, now)) return {Retired::Rejected, false, 0};
       holds.deferRecord(record.sequence, record.client, now, minimum);
-      if (!answers) holds.pauseRefusing(now, minimum);
+      if (!answers) holds.pauseRefusing(now);
       return {};
     }
     case Delivery::HoldNode: holds.holdNode(record.client); return {};
@@ -346,7 +347,7 @@ inline Verdict judge(ForwardingHolds &holds, RefusalStreak &streak, const Stored
   }
   if (recordRefused) {
     holds.deferRecord(record.sequence, record.client, now, minimum);
-    if (!streak.refused(record.sequence)) holds.pauseRefusing(now, minimum);
+    if (!streak.refused(record.sequence)) holds.pauseRefusing(now);
     return {};
   }
   // One record can cause any of these: a server error, no answer, no receipt.
