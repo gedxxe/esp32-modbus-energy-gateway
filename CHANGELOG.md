@@ -94,7 +94,7 @@ Not run on a board.
 
 ## v0.1.0, 2026-12-15
 
-- The board is the Heltec WiFi LoRa 32 V3.4. The ESP32-C3 is no longer supported. Its last version is on the branch `backup-main`.
+- The board is the Heltec WiFi LoRa 32 V3.4. The ESP32-C3 is no longer supported. Its last version is under the tag `archive/backup-main`.
 - Adaptive-LoRa wire v7 for up to 128 Clients, in the images `heltec_v3_adaptive` and `heltec_v3_adaptive_rotation`. It does not work with Clients that use wire v1.
 - Durable outbox for 2,048 records with CSV download. A record is confirmed only after it was read back from flash.
 - Pairing on the dashboard, and a USB flasher in the browser.

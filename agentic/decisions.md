@@ -4,7 +4,7 @@ Each decision that still applies, by topic. The date is the day it was decided o
 
 ## Board and images
 
-- `B1` (2026-12-14) The only board is the Heltec WiFi LoRa 32 V3.4 with the V3.2 pin map. The ESP32-C3 gateway is retired. Branch `backup-main` keeps it.
+- `B1` (2026-12-14) The only board is the Heltec WiFi LoRa 32 V3.4 with the V3.2 pin map. The ESP32-C3 gateway is retired. The tag `archive/backup-main` keeps it.
 - `B2` (2026-12-14) An image contains one radio stack. Wire v1 and Adaptive-LoRa cannot talk to each other. FRESHNESS is the published scheduler, ROTATION is the control.
 - `B3` The flash has one application at `0x20000` and no update over the air. The build removes `boot_app0`, because it would be written over `gw_nvs`. Never use a combined factory image on an installed Gateway.
 - `B4` The PlatformIO project is `firmware/`. Host tools, dashboard and documents stay outside it.
