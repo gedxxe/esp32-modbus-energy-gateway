@@ -14,6 +14,7 @@
 #include "serial_line.h"
 #include <cstddef>
 #include <lwip/sockets.h>
+#include <unistd.h>
 #if defined(GATEWAY_STACK_ADAPTIVE)
 #include <cmath>
 #include <esp_timer.h>
@@ -97,7 +98,19 @@ bool localSocket(int socket) {
 bool localDashboard(httpd_req_t *req) { return localSocket(httpd_req_to_sockfd(req)); }
 // The server closes a connection from the factory network before it reads from
 // it. One slow request there would otherwise hold the only HTTP task.
-esp_err_t openSocket(httpd_handle_t, int socket) { return localSocket(socket) ? ESP_OK : ESP_FAIL; }
+// ESP-IDF 5.5.5 closes a refused socket twice: with the session and again after
+// accept(). Between them another task can get the same number, for example for an
+// upload. closeSocket() therefore leaves out the first one. HTTP task only.
+int refusedSocket = -1;
+esp_err_t openSocket(httpd_handle_t, int socket) {
+  if (localSocket(socket)) return ESP_OK;
+  refusedSocket = socket;
+  return ESP_FAIL;
+}
+void closeSocket(httpd_handle_t, int socket) {
+  if (socket == refusedSocket) refusedSocket = -1;
+  else close(socket);
+}
 #endif
 bool headerEquals(httpd_req_t *req, const char *name, const char *expected) {
   char value[access::kMaxLength + 2]{};
@@ -715,6 +728,7 @@ void startWeb() {
   // Keep dashboard serialization off the Adaptive radio core.
   c.core_id = 0;
   c.open_fn = openSocket;
+  c.close_fn = closeSocket;
 #else
   c.core_id = tskNO_AFFINITY;
 #endif

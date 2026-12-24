@@ -142,7 +142,7 @@ To test the flasher, build both images, run the target `idedata` in the Client p
 
 **Only then create the network, add Clients and store Wi-Fi or website credentials.** Until a password is saved, the display shows another one after every start, and anyone who reads it can use the Gateway and download the Client files. The dashboard uses HTTP without encryption, so do not connect the access point to another network. At most 4 devices can connect.
 
-The Gateway limits how often a code can be tried: one try every 20 seconds for each phone or computer, and at most 3 in a row after a pause. The first try counts from the moment when the page opened. The login page waits by itself and sends the code again. A page that is already logged in continues to work, also after a restart of the Gateway, when it waits up to 20 seconds.
+The Gateway limits how often a code can be tried: one try every 20 seconds for each phone or computer, and at most 3 in a row after a pause. The first try counts from the moment when the page opened. The login page waits by itself and sends the code again. A page that is already logged in continues to work, also after a restart of the Gateway, when it waits up to 20 seconds. When the login page never gets through, another device on the access point is trying codes: change the Wi-Fi password.
 
 If you forget the password, press and release RESET, then hold **PRG** at once for more than 3 seconds. This clears password and code only, and the first setup begins again with a password on the display. The serial output confirms it with `PRG held at power-up`. Do not hold PRG during the reset. The chip then waits for an upload and does not start the firmware.
 

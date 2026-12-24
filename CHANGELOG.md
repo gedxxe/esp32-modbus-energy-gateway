@@ -17,7 +17,7 @@ Not run on a board.
 
 **Security**
 
-- Wrong access codes are slowed down. The owner cannot be locked out for ever.
+- Wrong access codes are slowed down. Only a device that knows the Wi-Fi password and uses several addresses can keep others out, and only while it is connected.
 - Before the first setup, the access point has a random password that the OLED shows. **After the update this also applies to a Gateway without a stored password.**
 - The page answers only when it is opened by its IP address.
 - The access point no longer forwards packets to the factory network.
