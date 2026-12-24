@@ -461,10 +461,30 @@ struct Card {
   uint32_t fingerprint = 0;
 };
 
-enum class BindIntent { AlreadySatisfied, Send, NodeOccupied };
-inline BindIntent bindIntent(bool unbind, bool bound, bool sameCard) {
+// Whether a Client has a website card. "Not known" is not "no": an index that
+// was not loaded yet, or a row that could not be read, says nothing.
+enum class Bound : uint8_t { No, Yes, Unknown };
+inline Bound boundState(bool website, bool indexLoaded, bool row, bool rowReadable) {
+  if (!website) return Bound::No;  // no credential, so no card can exist
+  if (!indexLoaded || (row && !rowReadable)) return Bound::Unknown;
+  return row ? Bound::Yes : Bound::No;
+}
+
+enum class BindIntent { AlreadySatisfied, Send, NodeOccupied, Unknown };
+// Unknown: keep the stored request and look again later.
+inline BindIntent bindIntent(bool unbind, Bound bound, bool sameCard) {
+  if (bound == Bound::Unknown) return BindIntent::Unknown;
   if (unbind ? !sameCard : sameCard) return BindIntent::AlreadySatisfied;
-  return unbind || !bound ? BindIntent::Send : BindIntent::NodeOccupied;
+  return unbind || bound == Bound::No ? BindIntent::Send : BindIntent::NodeOccupied;
+}
+
+// What the removal of a Client does with its website card.
+enum class Removal { Refuse, DropRequest, UnbindCard, UnbindRequested };
+inline Removal removal(Bound bound, bool requestPending) {
+  if (bound == Bound::Unknown) return Removal::Refuse;
+  if (bound == Bound::Yes) return Removal::UnbindCard;
+  // A bind can already be in flight, so its card is unbound too.
+  return requestPending ? Removal::UnbindRequested : Removal::DropRequest;
 }
 
 inline bool cardValid(const Card &c) {

@@ -746,12 +746,14 @@ const char *pairingJob(const PairingJob &job, PairingReply &reply) {
     return "pairing_position_unassigned";
   }
   if (job.action == PairingAction::UNASSIGN) {
+    // Ask before anything changes: a card that is overlooked stays bound.
+    if (node <= website::kLastNode && !website::bindingKnown(node, job.generation)) return "website_binding_not_known";
     if (table->assigned(pos)) {
       table->unassign(pos);
       if (const char *error = saveAssignments(*table)) return error;
     }
-    if (node <= website::kLastNode && !website::unassign(node, job.generation))
-      return "website_unbind_intent_write_failed";
+    if (node <= website::kLastNode)
+      if (const char *error = website::unassign(node, job.generation)) return error;
     website::refresh();
   }
   if ((job.action == PairingAction::ADD && job.websiteDevice[0]) || job.action == PairingAction::BIND) {

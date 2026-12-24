@@ -1126,9 +1126,23 @@ static void websiteTests() {
     CHECK(!singleJsonObject(reinterpret_cast<const uint8_t *>(value), strlen(value)));
   const char validReceipt[] = " { \"event_id\":\"x}x\" } \r\n";
   CHECK(singleJsonObject(reinterpret_cast<const uint8_t *>(validReceipt), sizeof(validReceipt) - 1));
-  CHECK(bindIntent(false, false, false) == BindIntent::Send);  // No candidate-list lookup.
-  CHECK(bindIntent(false, true, true) == BindIntent::AlreadySatisfied);
-  CHECK(bindIntent(false, true, false) == BindIntent::NodeOccupied);
+  CHECK(bindIntent(false, Bound::No, false) == BindIntent::Send);  // No candidate-list lookup.
+  CHECK(bindIntent(false, Bound::Yes, true) == BindIntent::AlreadySatisfied);
+  CHECK(bindIntent(false, Bound::Yes, false) == BindIntent::NodeOccupied);
+  CHECK(bindIntent(true, Bound::Yes, true) == BindIntent::Send);
+  CHECK(bindIntent(true, Bound::Yes, false) == BindIntent::AlreadySatisfied);
+  CHECK(bindIntent(true, Bound::No, false) == BindIntent::AlreadySatisfied);
+  // An index that is not loaded or a row that cannot be read is not "no card".
+  CHECK(boundState(true, true, false, false) == Bound::No && boundState(true, true, true, true) == Bound::Yes);
+  CHECK(boundState(true, false, false, false) == Bound::Unknown);
+  CHECK(boundState(true, true, true, false) == Bound::Unknown);
+  CHECK(boundState(false, false, false, false) == Bound::No);  // no website: Clients can be removed
+  for (bool unbind : {false, true}) CHECK(bindIntent(unbind, Bound::Unknown, false) == BindIntent::Unknown);
+  for (bool pending : {false, true}) {
+    CHECK(removal(Bound::Unknown, pending) == Removal::Refuse);
+    CHECK(removal(Bound::Yes, pending) == Removal::UnbindCard);
+  }
+  CHECK(removal(Bound::No, true) == Removal::UnbindRequested && removal(Bound::No, false) == Removal::DropRequest);
 
   CHECK(retryAfterSeconds("120") == 120 && retryAfterSeconds("0") == 0);
   CHECK(retryAfterSeconds("") == UINT32_MAX && retryAfterSeconds("junk") == UINT32_MAX &&

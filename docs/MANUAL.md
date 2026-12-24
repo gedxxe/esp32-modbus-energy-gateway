@@ -163,7 +163,7 @@ If you forget the password, press and release RESET, then hold **PRG** at once f
 
 You can add more Clients later and existing Clients continue to work.
 
-**Unassign** makes a position free and removes its website card. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
+**Unassign** makes a position free and removes its website card. If the Gateway does not know the card yet, it changes nothing and shows an error. Try again after the next website sync. It does not cancel the old file. Remove the credential from the old board before you use the position again. To cancel a file for certain, create another network.
 
 ### Wait for airtime
 

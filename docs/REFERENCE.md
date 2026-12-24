@@ -261,7 +261,7 @@ The Gateway cannot detect one case: a Client moves to another meter with the sam
 
 The website task runs one HTTPS exchange at a time. A sync reports the Clients and receives the bindings and up to 16 free cards. The website sets the interval between 5 and 3,600 seconds, with 60 seconds as default. The storage task stores the bindings in `/alora/website.cache` and verifies them before they are used. They belong to one endpoint, one Gateway ID and one network. A binding row that cannot be read is skipped and counted in `skippedBindings`. Its Client keeps the earlier binding.
 
-Pairing requests are stored before they are sent, so they survive a restart. When a request cannot hold all Clients, the next sync starts with those that were left out.
+Pairing requests are stored before they are sent, so they survive a restart. While the bindings are not loaded or the row of a Client cannot be read, the Gateway keeps its request and refuses to unassign it with `website_binding_not_known`. When a request cannot hold all Clients, the next sync starts with those that were left out.
 
 ### Answers of the website
 

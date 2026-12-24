@@ -314,6 +314,12 @@ bool bindingLocked(uint32_t generation, uint16_t node, Card &card) {
       card.fingerprint == bindings.tags[node];
 }
 
+Bound boundLocked(uint32_t generation, uint16_t node, Card &card) {
+  const bool loaded = bindings.loaded && bindings.generation == generation;
+  const bool row = loaded && nodeId(node) && bindings.rows[node].length;
+  return boundState(activeScope != 0, loaded, row, row && bindingLocked(generation, node, card));
+}
+
 // Compare the streamed snapshot against the active file. Open the staging
 // file only at the first difference, so an unchanged poll does not erase
 // flash. The storage owner validates the complete result before activation.
@@ -1792,25 +1798,32 @@ bool cancelIntent(uint16_t node) {
   return true;
 }
 
-bool unassign(uint16_t node, uint32_t generation) {
-  if (!nodeId(node)) return false;
+bool bindingKnown(uint16_t node, uint32_t generation) {
+  Lock lock;
+  Card current;
+  return boundLocked(generation, node, current) != Bound::Unknown;
+}
+
+const char *unassign(uint16_t node, uint32_t generation) {
+  constexpr const char *kFailed = "website_unbind_intent_write_failed";
+  if (!nodeId(node)) return kFailed;
   Intent intent{};
-  bool bound, pending;
+  Removal action;
   {
     Lock lock;
     Card current;
-    bound = bindingLocked(generation, node, current);
-    pending = pendingLocked(node, generation);
+    action = removal(boundLocked(generation, node, current), pendingLocked(node, generation));
     intent.generation = generation;
     intent.scope = activeScope;
     intent.unbind = 1;
-    if (bound) {
+    if (action == Removal::UnbindCard) {
       strlcpy(intent.device, current.identity.device, sizeof(intent.device));
     }
   }
+  if (action == Removal::Refuse) return "website_binding_not_known";
+  if (action == Removal::DropRequest) return cancelIntent(node) ? nullptr : kFailed;
   char key[10]; keyFor(key, 'i', node);
-  if (!bound) {
-    if (!pending) return cancelIntent(node);
+  if (action == Removal::UnbindRequested) {
     // A bind could already be in flight while the operator unassigns. Keep an
     // unbind intent for the same device until a subsequent sync confirms it.
     Intent previous{};
@@ -1818,14 +1831,14 @@ bool unassign(uint16_t node, uint32_t generation) {
     if (!prefs.begin(kNamespace, true, kPartition) ||
         prefs.getBytes(key, &previous, sizeof(previous)) != sizeof(previous) ||
         !memchr(previous.device, 0, sizeof(previous.device)) ||
-        !fort::iot::identifier(previous.device)) return false;
+        !fort::iot::identifier(previous.device)) return kFailed;
     strlcpy(intent.device, previous.device, sizeof(intent.device));
   }
-  if (!writeVerified(key, &intent, sizeof(intent))) return false;
+  if (!writeVerified(key, &intent, sizeof(intent))) return kFailed;
   Lock lock;
   intents[node] = {intent.generation, intent.scope, true};
   ++revision;
-  return true;
+  return nullptr;
 }
 
 void reportFingerprint(uint16_t node, uint32_t generation, uint32_t fingerprint) {
@@ -2133,8 +2146,8 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
             activeScope == job.intent.scope && bindRevision == revision;
         if (eligible) {
           Card current;
-          const bool bound = bindingLocked(job.intent.generation, bindNode, current);
-          const bool sameDevice = bound && !strcmp(current.identity.device, job.intent.device);
+          const Bound bound = boundLocked(job.intent.generation, bindNode, current);
+          const bool sameDevice = bound == Bound::Yes && !strcmp(current.identity.device, job.intent.device);
           action = bindIntent(job.intent.unbind, bound, sameDevice);
         }
       }
@@ -2146,7 +2159,7 @@ void storageTick(Outbox &outbox, MakeFile makeFile) {
         }
         Lock lock;
         bindingReply = std::move(job);
-      } else if (eligible) forwardState(bindNode, "bind_card_unavailable");
+      } else if (eligible && action == BindIntent::NodeOccupied) forwardState(bindNode, "bind_card_unavailable");
     }
   }
   fileTurn.leave();
