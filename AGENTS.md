@@ -130,7 +130,7 @@ Run them in a **computer terminal** in the root of the repository. The times are
 | `python tools/generate_docs.py` | seconds | Figures and memory chapter are written. |
 | `python tools/check_docs.py` | seconds | `PASS`. Links, files, figures and versions. |
 | `python tools/check_wiring.py` | seconds | Pins agree in code, table and figure. |
-| `python tools/security_audit.py` | seconds | No finding. |
+| `python tools/security_audit.py` | seconds | No finding. `--self-test` checks the patterns with synthetic values. |
 
 Compile the host tests with a current GCC before you push. An older compiler accepts code that CI rejects.
 

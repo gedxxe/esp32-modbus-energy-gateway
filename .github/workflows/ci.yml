@@ -36,6 +36,7 @@ jobs:
           python tools/generate_docs.py
           python tools/check_docs.py
           git diff --exit-code -- docs README.md
+          python tools/security_audit.py --self-test
           python tools/security_audit.py
           python tools/check_compatibility.py
       - name: C++ core runtime quality gate (UBSan, assertions, HMAC vectors)
