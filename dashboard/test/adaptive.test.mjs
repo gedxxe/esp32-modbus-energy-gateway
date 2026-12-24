@@ -416,6 +416,82 @@ test("adaptive console lists connected Clients, data timestamps and the Client-s
   w.close();
 });
 
+test("the release covers only the downloaded CSV and stops before a record that could not be read", async () => {
+  const status = adaptiveStatus();
+  status.accessConfigured = false;
+  let stored = [1, 2].map((sequence) => ({ ...records[0], sequence }));
+  const released = [];
+  const files = [];
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.Blob = class { constructor(parts) { files.push(parts.join("")); } };
+      w.URL.createObjectURL = () => "blob:records";
+      w.URL.revokeObjectURL = () => {};
+      w.HTMLAnchorElement.prototype.click = () => {};
+      w.fetch = async (path, options) => {
+        let body = status;
+        if (path === "/api/pairing") body = { profiles: [], positions: [], generation: 0, replacement: false };
+        if (path === "/api/command") { released.push(JSON.parse(options.body)); body = { id: 42 }; }
+        if (path.startsWith("/api/records")) {
+          const after = Number(path.split("after=")[1]);
+          body = { online: true, lastSequence: stored.at(-1).sequence, consumed: 0, oldest: 1, records: stored.filter((r) => r.sequence > after) };
+        }
+        return { ok: true, json: async () => body, text: async () => "" };
+      };
+    },
+  });
+  const d = dom.window.document;
+  try {
+    await wait(150);
+    [...d.querySelectorAll("nav button")].find((b) => b.textContent.includes("Received data")).click();
+    await wait(150);
+    const button = (label) => [...d.querySelectorAll("button")].find((b) => b.textContent.includes(label));
+    const release = () => button("Mark downloaded records");
+    assert.ok(release().disabled, "nothing was downloaded yet");
+    button("Download CSV").click();
+    await wait();
+    assert.ok(!release().disabled);
+    // Record 3 arrives after the download and is loaded by the page itself.
+    stored = [...stored, { ...records[0], sequence: 3 }];
+    status.storage.lastSequence = 3;
+    await wait(3300);
+    assert.ok([...d.querySelectorAll("tbody tr td:first-child")].some((c) => c.textContent === "3"), "record 3 is shown");
+    release().click();
+    await wait();
+    assert.deepEqual(released, [{ type: "consume", upTo: 2 }]);
+    status.storage.consumed = 2;
+    await wait(3300);
+    assert.ok(release().disabled, "the CSV holds nothing more to release");
+    // Record 4 cannot be read. The page names it and the release stops before it.
+    stored = [stored[0], stored[1], stored[2], { sequence: 4, unread: true }, { ...records[0], sequence: 5 }];
+    button("Load newer records").click();
+    await wait(150);
+    assert.match(d.querySelector(".panel .alert.error").textContent, /could not read/);
+    assert.match(d.querySelector(".panel .alert.error").textContent, /: 4$/);
+    button("Download CSV").click();
+    await wait();
+    assert.deepEqual(files.at(-1).trim().split("\n").slice(1).map((line) => Number(line.split(",")[0])), [1, 2, 3, 5]);
+    release().click();
+    await wait();
+    assert.deepEqual(released.at(-1), { type: "consume", upTo: 3 });
+    // The next load reads it, so the gap closes.
+    stored[3] = { ...records[0], sequence: 4 };
+    button("Load newer records").click();
+    await wait(150);
+    assert.ok(!d.querySelector(".panel .alert.error"));
+    button("Download CSV").click();
+    await wait();
+    release().click();
+    await wait();
+    assert.deepEqual(released.at(-1), { type: "consume", upTo: 5 });
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("first setup: open gateway skips login, warns, and saves a permanent password", async () => {
   const status = adaptiveStatus();
   status.accessConfigured = false;

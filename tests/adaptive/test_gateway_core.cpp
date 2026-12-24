@@ -1185,6 +1185,68 @@ static void websiteTests() {
   CHECK(!backoff.ready(now + 63) && backoff.ready(now + 64));
 }
 
+// The operator releases exported records by hand when no website is configured.
+static void recordExportTests() {
+  struct GapFile final : OutboxFile {  // one slot that cannot be read
+    MemoryFile inner;
+    size_t bad = SIZE_MAX;
+    FileStatus open(size_t &size) override { return inner.open(size); }
+    bool create(size_t n) override { return inner.create(n); }
+    bool read(size_t at, uint8_t *b, size_t n) override { return at / kSlotBytes != bad && inner.read(at, b, n); }
+    bool write(size_t at, const uint8_t *b, size_t n) override { return inner.write(at, b, n); }
+    bool readState(size_t i, uint8_t *b, size_t n) override { return inner.readState(i, b, n); }
+    bool writeState(size_t i, const uint8_t *b, size_t n) override { return inner.writeState(i, b, n); }
+    FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
+    bool writeLast(uint32_t v) override { return inner.writeLast(v); }
+    FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
+    bool writeCursor(uint32_t v) override { return inner.writeCursor(v); }
+  } f;
+  static Outbox box;
+  static RecordPage page;
+  ReadOut readOut;
+  size_t described = 0;
+  const auto load = [&](uint32_t after) { readRecordPage(box, after, page, readOut, [&](RecordPage &, size_t) { ++described; }); };
+  CHECK(box.begin(f, 64) == nullptr);
+  load(0);
+  CHECK(page.ok && !page.count && readOut.covers(0) && !readOut.covers(1));
+  for (uint32_t i = 0; i < 20; ++i) CHECK(box.admit(stored(2, bytes(checkpoint(DAY + i, 0, 500)))) == Admit::STORED);
+  CHECK(!readOut.covers(1));  // no page has shown it
+  load(0);
+  CHECK(page.count == 16 && described == 16 && page.records[15].sequence == 16 && readOut.covers(16) && !readOut.covers(17));
+  load(18);  // a page behind a gap does not count
+  CHECK(page.count == 2 && page.records[0].sequence == 19 && readOut.covers(16) && !readOut.covers(17));
+  load(16);
+  CHECK(page.count == 4 && readOut.covers(20));
+  // A record that arrives later is not released with the others.
+  CHECK(box.admit(stored(2, bytes(checkpoint(DAY + 20, 0, 500)))) == Admit::STORED && !readOut.covers(21));
+  CHECK(box.consume(20));
+
+  // Record 23 cannot be read: the page names it and the release ends before it.
+  for (uint32_t i = 21; i < 25; ++i) CHECK(box.admit(stored(2, bytes(checkpoint(DAY + i, 0, 500)))) == Admit::STORED);
+  f.bad = 22;
+  described = 0;
+  load(20);
+  CHECK(page.count == 5 && described == 4 && page.records[2].sequence == 23 && !page.records[2].length);
+  CHECK(page.records[3].sequence == 24 && page.records[3].length);
+  CHECK(readOut.covers(22) && !readOut.covers(23) && !readOut.covers(25));
+  // The same when it was not readable at the start and is the first one that waits.
+  CHECK(box.consume(22));
+  static Outbox again;
+  CHECK(again.begin(f, 64) == nullptr);
+  ReadOut fresh;
+  readRecordPage(again, 22, page, fresh, [](RecordPage &, size_t) {});
+  CHECK(page.count == 3 && page.records[0].sequence == 23 && !page.records[0].length && !fresh.covers(23));
+  // After the next good read, or when it is given up as lost, the release goes on.
+  SlotState state;
+  state.retired = Retired::Lost;
+  CHECK(again.updateState(23, state));
+  readRecordPage(again, 22, page, fresh, [](RecordPage &, size_t) {});
+  CHECK(page.count == 2 && page.records[0].sequence == 24 && fresh.covers(25));
+  f.bad = SIZE_MAX;
+  load(22);
+  CHECK(page.count == 3 && page.records[0].length && readOut.covers(25));
+}
+
 static void websiteDurableTests() {
   using namespace gw::adaptive::website;
   static Outbox box, restarted;
@@ -2445,6 +2507,7 @@ int main() {
   accessTests();
   europeTests();
   websiteTests();
+  recordExportTests();
   websiteDurableTests();
   bindingRowsTests();
   backlogTests();

@@ -73,7 +73,7 @@ The dashboard is reachable only on the address of the Gateway's own access point
 | `GET /api/status` | yes | yes | Status, counters and Clients |
 | `POST /api/command` | yes | yes | One command as JSON |
 | `GET /api/logs` | yes | yes | Event log, 32 lines of 112 bytes, lost at a restart |
-| `GET /api/records?after=N` | yes | no | 16 stored records after sequence N |
+| `GET /api/records?after=N` | yes | no | 16 stored records after sequence N. `unread` marks a waiting record that could not be read |
 | `GET /api/pairing` | yes | no | Profiles, capacity and positions |
 | `GET /api/website/candidates` | yes | no | Website cards that can be bound |
 | `GET /api/archives`, `/api/archive?slot=N` | no | yes | List and content of checkpoint archives |

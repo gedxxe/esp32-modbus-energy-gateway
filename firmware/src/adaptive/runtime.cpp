@@ -800,6 +800,7 @@ void storageTask(void *) {
   openOutbox();
   website::storageInit();
   uint64_t retryAt = nowUs() + kOutboxRetryUs;
+  ReadOut readOut;
   logEvent(outbox.online() ? "Durable outbox online" : "Durable outbox offline; durable records are refused");
   publishStorage(s);
   for (;;) {
@@ -886,26 +887,21 @@ void storageTask(void *) {
             setResult(job.id, false, "website_manages_outbox");
             break;
           }
+          if (!readOut.covers(job.value)) {
+            setResult(job.id, false, "release_passes_unread_record_reload_page_and_download_again");
+            break;
+          }
           const bool ok = outbox.consume(job.value);
           setResult(job.id, ok, ok ? "Exported records released for reuse" : "consume_failed_or_beyond_last");
           break;
         }
         case JobType::READ: {
-          RecordPage &page = recordPage;
-          page.count = 0;
-          page.ok = outbox.online();
-          page.lastSequence = outbox.lastSequence(); page.consumed = outbox.consumed();
-          page.oldest = outbox.oldestRetained();
           NetworkStatus gateway;
           const uint32_t generation = status(gateway) ? gateway.generationTag : 0;
-          for (uint32_t seq = std::max(job.value + 1, page.oldest ? page.oldest : 1);
-               page.ok && seq && seq <= page.lastSequence && page.count < kRecordPage; ++seq) {
-            const size_t pos = page.count;
-            if (!outbox.read(seq, page.records[pos])) continue;
+          readRecordPage(outbox, job.value, recordPage, readOut, [&](RecordPage &page, size_t pos) {
             page.quarantineReasons[pos] = website::archiveQuarantineReason(outbox, page.records[pos], generation,
-                                                               page.identityTags[pos]);
-            ++page.count;
-          }
+                                                                           page.identityTags[pos]);
+          });
           xQueueOverwrite(pageQ, &job.id);
           break;
         }
