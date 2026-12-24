@@ -423,96 +423,6 @@ static void keptFileTests() {
   std::remove(path);
 }
 
-// A damaged pointer inside the ring file: slots that can never be read, and
-// slots before `writable` that can never be written. A copy has new pointers.
-struct BrokenChain final : OutboxFile {
-  MemoryFile inner;
-  std::vector<size_t> unreadable;
-  size_t writable = 0;
-  unsigned copies = 0;
-  bool get(size_t o, uint8_t *b, size_t n) {
-    return std::find(unreadable.begin(), unreadable.end(), o / kSlotBytes) == unreadable.end() && inner.read(o, b, n);
-  }
-  FileStatus open(size_t &size) override { return inner.open(size); }
-  bool create(size_t n) override { return inner.create(n); }
-  bool read(size_t o, uint8_t *b, size_t n) override { return get(o, b, n); }
-  bool write(size_t o, const uint8_t *b, size_t n) override { return o / kSlotBytes >= writable && inner.write(o, b, n); }
-  FileStatus readCursor(uint32_t &v) override { return inner.readCursor(v); }
-  bool writeCursor(uint32_t v) override { return inner.writeCursor(v); }
-  bool readState(size_t i, uint8_t *b, size_t n) override { return inner.readState(i, b, n); }
-  bool writeState(size_t i, const uint8_t *b, size_t n) override { return inner.writeState(i, b, n); }
-  FileStatus readLast(uint32_t &v) override { return inner.readLast(v); }
-  bool writeLast(uint32_t v) override { return inner.writeLast(v); }
-  bool renew(const uint8_t *slots, const uint8_t *) override {
-    std::vector<uint8_t> copy;
-    if (!copyUnits(inner.data.size(), kSlotBytes, slots,
-                   [&](size_t o, uint8_t *b, size_t n) { return get(o, b, n); },
-                   [&](size_t, const uint8_t *b, size_t n) { copy.insert(copy.end(), b, b + n); return true; })) return false;
-    inner.data = copy;
-    unreadable.clear();
-    writable = 0;
-    ++copies;
-    return true;
-  }
-};
-static void brokenChainTests() {
-  const auto entry = [](uint32_t day) {
-    StoredRecord r; r.client = 2; r.generation = 7;
-    const auto b = bytes(checkpoint(day, 1, day));
-    r.length = uint8_t(b.size()); std::copy(b.begin(), b.end(), r.bytes);
-    return r;
-  };
-  constexpr uint32_t hour = Outbox::kRenewSeconds;
-  static Outbox box;
-  for (const bool unsentLost : {false, true}) {
-    BrokenChain f;
-    CHECK(!box.begin(f, 16));
-    for (uint32_t i = 0; i < 16; ++i) {
-      CHECK(box.admit(entry(DAY + i)) == Admit::STORED);
-      if (i < 12) CHECK(box.updateState(i + 1, {0, Retired::Accepted}) && box.consume(i + 1));
-    }
-    box.renew(0);
-    // Slot 1 was sent long ago; slot 14 still waits.
-    f.unreadable = {1};
-    if (unsentLost) f.unreadable.push_back(14);
-    f.writable = 12;
-    const auto before = f.inner.data;
-    uint64_t now = 100;
-    for (; now < 100 + hour; now += 60) {
-      CHECK(box.admit(entry(DAY + 16)) == Admit::IO_ERROR);
-      CHECK(box.renew(now) == nullptr);
-    }
-    CHECK(box.admit(entry(DAY + 16)) == Admit::IO_ERROR);
-    CHECK(box.renew(now) != nullptr && f.copies == !unsentLost);
-    if (unsentLost) {
-      CHECK(f.inner.data == before);  // nothing is given up
-      CHECK(box.admit(entry(DAY + 16)) == Admit::IO_ERROR && box.renew(now + 60) == nullptr);
-      f.unreadable.pop_back();  // readable again: the next attempt helps
-      CHECK(box.admit(entry(DAY + 16)) == Admit::IO_ERROR && box.renew(now + hour) && f.copies == 1);
-    }
-    CHECK(box.admit(entry(DAY + 16)) == Admit::STORED);
-    CHECK(!box.begin(f, 16) && box.consumed() == 12 && box.lastSequence() == 17);
-    for (uint32_t s = 13; s <= 17; ++s) {
-      StoredRecord r;
-      const auto expected = entry(DAY + s - 1);
-      CHECK(box.read(s, r) && !memcmp(r.bytes, expected.bytes, sizeof(r.bytes)));
-    }
-    // Failures that end by themselves do not lead to a copy.
-    const unsigned copies = f.copies;
-    CHECK(box.renew(now += 3 * hour) == nullptr);
-    for (int i = 0; i < 6; ++i) {
-      f.unreadable = {15};
-      StoredRecord r;
-      CHECK(!box.read(16, r) && box.renew(now) == nullptr);
-      f.unreadable.clear();
-      CHECK(box.read(16, r));
-      CHECK(box.renew(now + 60) == nullptr && box.renew(now + 60 + hour) == nullptr);
-      now += 2 * hour;
-    }
-    CHECK(f.copies == copies);
-  }
-}
-
 // Storage pass of the firmware, reduced to nodes that cannot deliver.
 static uint32_t storagePass(Outbox &box, uint16_t stuckNode, uint16_t lastStuckNode = 0) {
   uint32_t release = box.consumed(), stuck[website::kWindow], count = 0;
@@ -1817,6 +1727,14 @@ static void retryScopeTests() {
     // One answer cannot put the record aside for longer than the path.
     judge(holds, streak, r, Delivery::HoldRecord, 425, 31536000, 1000);
     CHECK(holds.until(5) == 1000 + Backoff::kLongestWait);
+    // It holds only the refused records. The good ones of the same node go on
+    // after the pause of refusing nodes, which has its own delay.
+    ForwardingHolds many;
+    RefusalStreak refusals;
+    for (r.sequence = 1; r.sequence <= 6; ++r.sequence) judge(many, refusals, r, Delivery::HoldRecord, 425, 3600, 1000);
+    r.sequence = 20;
+    CHECK(!many.ready(r, 1001) && many.ready(r, 1002));
+    r.sequence = 5;
     // The delay doubles up to its limit and the record is never given up.
     ForwardingHolds growing;
     for (uint32_t expected : {60, 120, 240, 480, 900, 900}) {
@@ -2723,7 +2641,6 @@ int main() {
   outboxStartTests();
   failedCommitTests();
   keptFileTests();
-  brokenChainTests();
   moveCostTests();
   interruptedMoveTests();
   damagedStateTests();

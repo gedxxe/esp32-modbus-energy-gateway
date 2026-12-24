@@ -122,10 +122,6 @@ class OutboxFile {
   virtual bool writeState(size_t index, const uint8_t *bytes, size_t length) = 0;
   virtual FileStatus readLast(uint32_t &value) = 0;
   virtual bool writeLast(uint32_t value) = 0;
-  // Replaces both files by verified copies of themselves, see copyUnits(). One
-  // bit for each slot and each state row that has to be readable. On failure
-  // the present files stay as they are.
-  virtual bool renew(const uint8_t *, const uint8_t *) { return false; }
 };
 
 constexpr size_t kOutboxStateBytes = 16;
@@ -407,7 +403,7 @@ class Outbox {
     const bool current = sequenceAt(index) == sequence;
     uint8_t slot[kSlotBytes];
     StoredRecord r;
-    if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) { ++ioErrors_; return SlotRead::IoError; }
+    if (!file_->read(index * kSlotBytes, slot, sizeof(slot))) return SlotRead::IoError;
     fort::lora_app::Record app;
     if (!decodeSlot(slot, r) || r.sequence != sequence ||
         !fort::lora_app::decode(r.bytes, r.length, app) || !durableKind(app.kind)) {
@@ -436,7 +432,7 @@ class Outbox {
     out = {};
     if (!online_ || sequence <= consumed_ || sequence > last_) return SlotRead::IoError;
     uint8_t row[kOutboxStateBytes];
-    if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) { ++ioErrors_; return SlotRead::IoError; }
+    if (!file_->readState((sequence - 1) % slots_, row, sizeof(row))) return SlotRead::IoError;
     if (empty(row)) return SlotRead::Valid;
     if (get32(row + 12) != crc32(row, 12) || row[8] > uint8_t(Retired::Lost) ||
         row[9] > 3 || row[10] > 1 || row[11] > 1) return SlotRead::Damaged;
@@ -537,40 +533,6 @@ class Outbox {
     return true;
   }
 
-  // LittleFS keeps no checksum of the pointers between the blocks of a file.
-  // One damaged pointer makes some slots unreadable, or most slots impossible
-  // to write, for ever. A copy of the file has new pointers. So when accesses
-  // still fail an hour after the first failure, both files are copied. Finished
-  // records may be missing in the copy. If an unsent record or a state row of
-  // the active range cannot be read, that file stays as it is. Call it
-  // regularly. Returns a text for the operator after an attempt.
-  static constexpr uint32_t kRenewSeconds = 3600;
-  const char *renew(uint64_t now) {
-    if (!online_) return nullptr;
-    const bool failed = ioErrors_ != seenErrors_;
-    seenErrors_ = ioErrors_;
-    if (!failed) {
-      if (now >= lastFailure_ + kRenewSeconds) failing_ = false;
-      return nullptr;
-    }
-    lastFailure_ = now;
-    if (!failing_) {
-      failing_ = true;
-      renewAt_ = now + kRenewSeconds;
-    }
-    if (now < renewAt_) return nullptr;
-    renewAt_ = now + kRenewSeconds;
-    Bits slots{}, rows{};
-    for (uint32_t i = 0; i < last_ - consumed_; ++i) {
-      const size_t index = (size_t(consumed_ % slots_) + i) % slots_;
-      setFlag(rows, index, true);
-      setFlag(slots, index, !flag(retired_, index));
-    }
-    if (!file_->renew(slots, rows)) return "Outbox storage keeps failing and could not be copied";
-    failing_ = false;
-    return "Outbox storage copied after repeated access errors";
-  }
-
   size_t capacity() const { return slots_; }
   size_t stored() const { return stored_; }
   size_t corrupt() const { return corrupt_; }
@@ -661,9 +623,6 @@ class Outbox {
   uint32_t badState_ = 0;
   uint8_t badStateReads_ = 0;
   uint64_t damagedSince_ = 0;
-  uint64_t lastFailure_ = 0, renewAt_ = 0;
-  uint32_t seenErrors_ = 0;
-  bool failing_ = false;
   Entry entries_[kOutboxSlots] = {};
   Bits present_{}, verified_{}, failedThisBoot_{};
   Bits retired_{};  // storage owner only; follows the state rows

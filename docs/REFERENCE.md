@@ -244,7 +244,7 @@ One record that cannot be sent holds all finished records behind it. When 1,792 
 
 - A slot counts as lost only after three failed reads in at least two starts, or after one day of failed reads in one start. The dashboard shows the number of lost records.
 - A read or write error of the file system leaves the record pending.
-- LittleFS keeps no checksum of the pointers between the blocks of a file. One damaged pointer makes some slots unreadable or most slots impossible to write, for ever. When accesses still fail one hour after the first failure, the storage task copies the ring and the state file, compares the copies and renames them over the old files. It tries again every hour while the failures continue. Slots of released or finished records may be missing in the copy. When a record that was not sent or a state row of the active range cannot be read, that file stays as it is. The event log names each attempt.
+- A damaged block pointer in the ring file, for which LittleFS has no checksum, can make slots unreadable or impossible to write for ever, and it is not repaired: a copy of the file during returning flash errors could take the whole outbox offline.
 - A state row with a wrong CRC is written again as empty after three scans. Its record is sent again.
 - The Gateway creates the ring only when the file is missing and no cursor or last sequence exists. A short file is created again only when it contains zeros and none of the other files exists. In every other case the outbox stays offline and the file stays as it is.
 - The state file has no second copy. The scan of a large ring is not divided over several turns of the storage task, so slow flash can delay an admission.
@@ -297,7 +297,7 @@ The Gateway gives up a record only when the website refused exactly this record 
 | Refusing Clients after 5 refusals in a row | 2 s | 300 s |
 | Not enough memory | 10 s | 10 s |
 
-The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path or of one record longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`). A failed sync does not use it and follows its own backoff.
+The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path or of one record longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`). A failed sync does not use it and follows its own backoff. It never makes the wait of refusing Clients longer, so their good records go on.
 
 A lost answer or a restart can send a record twice. The website recognises it by device ID and event ID. Live values are sent only while the fingerprint matches the card, and a lost live value is not repeated.
 

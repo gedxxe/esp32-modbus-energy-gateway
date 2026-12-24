@@ -313,7 +313,13 @@ The Gateway holds a record when it does not belong to the current card of the Cl
 
 ### A record that cannot be read
 
-**Record blocking outbox release** with `slot_read_error` or `disposition_unreadable` means that the flash does not return this record. The Gateway keeps it and goes on with the others. After an hour it copies its storage files if no unsent record is lost by that, and the event log shows `Outbox storage copied after repeated access errors`. When the log shows `Outbox storage keeps failing and could not be copied` for a day, download the records, save the flash as described below and replace the board.
+**Record blocking outbox release** with `slot_read_error` or `disposition_unreadable` means that the flash does not return this record. The Gateway keeps it and goes on with the records behind it, but it cannot reuse their places. When the ring is full, the Clients keep their new records.
+
+If the message stays for a day:
+
+1. Download the records as described under [Export](#export). The page names the records that it could not read.
+2. Save the flash as described below.
+3. Replace the board as described under [Replace a Gateway](#replace-a-gateway).
 
 ### Outbox offline
 

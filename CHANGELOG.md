@@ -9,10 +9,11 @@ Not run on a board.
 **Records**
 
 - An acknowledged record could disappear after an error of the flash file system, because later writes went to a wrong place. The storage files are now opened again after any such error.
-- When accesses to the storage files fail for an hour, the Gateway replaces the files with verified copies. It does nothing when a record that was not sent cannot be read.
+- After a failed read, a healthy record state could look damaged. The Gateway now reads it from the flash again before it writes anything.
 - The old copy of the bindings is deleted from the settings memory. It took more than half of the space that new Clients need.
 - A first start that failed on one flash access tries again by itself.
 - A single record waits at most one hour, also when the website asks for longer.
+- `Retry-After` holds only the refused record. Before, the good records of the same Client could wait for hours too.
 
 **Security**
 
