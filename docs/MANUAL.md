@@ -423,8 +423,8 @@ Before you start, CI must be green for the exact commit, and the steps of [Updat
 
 | No. | Check | Passed when |
 | --- | --- | --- |
-| 27 | Outbox after an update, `status` | `Durable outbox online`, and `outbox_unsent` as before. Otherwise install the old image again. The outbox stayed online in one update on 2026-12-23. The check with waiting records is open |
-| 28 | Time from start to `Durable outbox online`, old and other image | Less than 5 s longer. This limit is an estimate |
+| 27 | Outbox after an update, `status` | `storage_online=1`, and `outbox_unsent` as before. Otherwise install the old image again. The outbox stayed online in one update on 2026-12-23. The check with waiting records is open |
+| 28 | Time from start to `Durable outbox online` in the event log of the dashboard, old and other image | Less than 5 s longer. This limit is an estimate |
 | 29 | Idle heap, `heap` | At least 50,176 free and a block of 17,396. **Passed on 2026-12-23** with 80,096 and 31,732 with 802.1X. The value without 802.1X, 87,000, is calculated |
 | 30 | Exchanges start, `/api/status` | `website.syncRescues` is 0 and `website.heapSkips` nearly constant |
 | 31 | Clock, `status` | `clock_source` names a source. Otherwise use `wifi-ntp` |

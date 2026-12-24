@@ -22,7 +22,7 @@ Only with the owner's approval for a unit in use. Read the [guardrails](guardrai
 
    `python -m platformio run --project-dir firmware -e heltec_v3_adaptive -t upload --upload-port <port>`
 
-4. In the **Serial Monitor**, check the firmware name and `Durable outbox online`.
+4. In the **Serial Monitor input**, enter `status`. Check `firmware=` and `storage_online=1`. The line `Durable outbox online` is only in the event log of the dashboard, not in the serial output.
 5. Do the [board checks](../docs/MANUAL.md#9-checks-on-a-board).
 
 ## Serial
