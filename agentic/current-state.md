@@ -6,7 +6,7 @@ Last updated: 24 December 2026. Only what is true today and what is open. Replac
 
 - v0.3.4 corrects the findings of the second audit of 24 December 2026, see [CHANGELOG.md](../CHANGELOG.md). No board has run v0.3.3 or v0.3.4. The browser flasher offers the version of `main`, so run it on a bench unit before a unit in use gets it.
 - The last image that ran on a board is v0.3.1. v0.3.2 changed documents and tests only.
-- Vendored: Adaptive-LoRa `c95ee94` (0.3.0-alpha.1, wire v7) and the Client contract `8da957c`. The browser flasher builds the Client from that same commit.
+- Vendored: Adaptive-LoRa `c95ee94` (0.3.0-alpha.1, wire v7) and the Client contract `d7ede31` (4.2.0-rc.17). The browser flasher builds the Client from that same commit.
 
 ## Measured on a board
 

@@ -23,6 +23,11 @@ Not run on a board.
 - The access point no longer forwards packets to the factory network.
 - The browser flasher loads all of its files from its own site.
 
+**Browser flasher**
+
+- The page erased a Client completely and did not ask. Records, settings and pairing were lost, also in an update. It now asks, as for the Gateway. **For an update, leave the box "Erase device" empty.**
+- The page installs Client 4.2.0-rc.17. Before, it installed 4.2.0-rc.12.
+
 ## v0.3.3, 2026-12-24
 
 - When the saved Wi-Fi password and access code cannot be read, the access point stays closed. The Gateway uses random values for that start and prints them on USB serial. Before, it opened.
