@@ -1217,6 +1217,82 @@ void accessCodeLimit() {
   }
 }
 
+// Somebody records every packet of a node and sends old ones again at any time, also
+// after a restart of the Gateway. A shown value is always newer than all before it.
+void recordedPackets() {
+  uint64_t state = 88172645463325252ull;
+  auto random = [&](uint32_t n) {
+    state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+    return uint32_t((state >> 32) % n);
+  };
+  Memory flash;
+  uint8_t key[32]{7};
+  Config c;
+  c.enabled = true;
+  c.nodes[0].occupied = c.nodes[0].enabled = true;
+  memcpy(c.nodes[0].key, key, 32);
+  std::vector<std::vector<uint8_t>> tape;
+  uint32_t sequence = 0, reading = 0, newest = 0, lastPoll = 0;
+  unsigned shown = 0;
+  for (unsigned start = 0; start < 60; ++start) {
+    Banks banks(flash, "a", "b", 2);
+    Sequences numbers(banks);
+    CHECK(numbers.load(start == 0));
+    IO io;
+    Gateway g(io);
+    g.configure(c);
+    uint64_t now = 1000;
+    uint32_t question = 0;
+    for (unsigned step = 0; step < 600; ++step) {
+      now += random(4000);
+      const uint32_t what = random(6);
+      if (what < 3 && !tape.empty()) {
+        const auto &old = tape[random(uint32_t(tape.size()))];
+        g.receive(old.data(), old.size(), now);
+      } else if (what == 3 || what == 4) {
+        Frame f;
+        f.type = what == 3 ? Hello : Telemetry;
+        f.length = what == 3 ? 24 : 32;
+        f.network = 1, f.source = 2, f.destination = 1, f.session = 9, f.sequence = ++sequence;
+        if (what == 3) {
+          f.payload[0] = 3, f.payload[1] = 7, f.payload[2] = 'x';
+        } else {
+          p32(f.payload, question);  // 0: a reading that nobody asked for
+          p32(f.payload + 20, ++reading);
+          question = 0;
+        }
+        std::vector<uint8_t> packet(MaxPacket);
+        packet.resize(encode(f, key, packet.data()));
+        tape.push_back(packet);
+        if (random(4)) g.receive(packet.data(), packet.size(), now);  // the attacker can hold it back
+      } else {
+        g.poll(0, 0, 0, now);
+      }
+      g.tick(now);
+      for (const auto &r : io.reservations) {
+        uint32_t number = 0;
+        const bool ok = numbers.take(r.network, r.node, r.session, number);
+        g.sequenceReady(r.index, r.token, ok, number, now);
+      }
+      io.reservations.clear();
+      TxJob job;
+      while (g.nextTx(now, job)) {
+        if (job.frame.type == Poll) {
+          CHECK(job.frame.sequence > lastPoll);
+          lastPoll = question = job.frame.sequence;
+        }
+        g.transmitted(job, true, now, 1);
+        now += 100;
+      }
+      if (g.nodes[0].hasLive && g.nodes[0].live.revision != newest) {
+        CHECK(g.nodes[0].live.revision > newest);
+        newest = g.nodes[0].live.revision;
+        ++shown;
+      }
+    }
+  }
+  CHECK(shown > 100);
+}
 int main(int argc, char **argv) {
   if (argc == 4 && std::string(argv[1]) == "--hmac") {
     auto key = unhex(argv[2]), data = unhex(argv[3]);
@@ -1264,5 +1340,6 @@ int main(int argc, char **argv) {
   websiteEndpoint();
   accessStart();
   accessCodeLimit();
+  recordedPackets();
   std::cout << "PASS " << checks << " production-core regression assertions\n";
 }
