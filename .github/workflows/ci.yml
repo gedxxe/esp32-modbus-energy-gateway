@@ -39,6 +39,8 @@ jobs:
           python tools/security_audit.py --self-test
           python tools/security_audit.py
           python tools/check_compatibility.py
+      - name: Browser flasher page and its copy of ESP Web Tools
+        run: python tools/make_flasher_site.py --check
       - name: C++ core runtime quality gate (UBSan, assertions, HMAC vectors)
         run: python tools/test_native.py --sanitizers
 

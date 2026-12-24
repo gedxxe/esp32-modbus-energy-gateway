@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Energy Station USB Flasher</title>
-  <script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+  <!-- This page can write firmware: it runs scripts of this site only. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'">
+  <script type="module" src="./esp-web-tools/install-button.js"></script>
   <style>
     :root { font: 16px/1.55 system-ui, sans-serif; color: #14253a; background: #f1f5f9; }
     body { margin: 0; }
@@ -57,11 +59,11 @@
         </esp-web-install-button>
       </article>
     </div>
-    <p>After flashing, pair each Client in the Gateway dashboard. To find the Gateway Wi-Fi details and
-      access code, reconnect in the flasher, open <strong>Logs &amp; Console</strong> and press the board's RESET button.
+    <p>After flashing, pair each Client in the Gateway dashboard. The Gateway display shows the Wi-Fi name and,
+      until you set your own, the password. Without a display, reconnect in the flasher, open <strong>Logs &amp; Console</strong> and press the board's RESET button.
       Read the <strong>OUTPUT</strong> lines, then join the Gateway Wi-Fi.</p>
-    <p lang="id">Setelah flash, pasangkan setiap Client dari dasbor Gateway. Untuk melihat Wi-Fi dan kode akses
-      Gateway, sambungkan kembali lewat halaman ini, buka <strong>Logs &amp; Console</strong> lalu tekan RESET pada board.
+    <p lang="id">Setelah flash, pasangkan setiap Client dari dasbor Gateway. Layar Gateway menampilkan nama Wi-Fi dan
+      password awalnya sampai Anda mengatur sendiri. Tanpa layar, sambungkan kembali lewat halaman ini, buka <strong>Logs &amp; Console</strong> lalu tekan RESET pada board.
       Baca baris <strong>OUTPUT</strong> dan sambungkan ke Wi-Fi Gateway.</p>
   </main>
 </body>

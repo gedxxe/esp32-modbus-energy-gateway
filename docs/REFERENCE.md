@@ -627,6 +627,7 @@ The Adaptive images refuse a network outside the limits of its profile. They add
 | ArduinoJson | 7.3.1 | MIT |
 | Adafruit SSD1306, GFX, BusIO | 2.5.13, 1.11.11, 1.17.0 | BSD, BSD, MIT |
 | React, React DOM | 18.3.1 | MIT |
+| ESP Web Tools (browser flasher), unchanged copy | 10.5.2 | Apache-2.0 |
 | esbuild, jsdom (computer only) | 0.25.12, 26.1.0 | MIT |
 | Adaptive-LoRa, vendored | `c95ee94bd9d8a8faf2d600e053f406cc01cbeabe` | GPL-3.0-only |
 | Client headers (`StationContract`), vendored | `8da957ce3559611b13aa9241a086476d99b5a55a` | GPL-3.0-only |
