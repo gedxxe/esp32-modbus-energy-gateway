@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import configparser
+import subprocess
 
 def option(cfg, section, key, fallback=None):
     """Read a PlatformIO option, following `extends` (configparser does not)."""
@@ -55,5 +56,19 @@ for source in sources + headers:
     for name in check.findall(content):
         if not any((parent / name).is_file() for parent in [source.parent, *includes]):
             raise AssertionError(f"Unresolved project include in {source.relative_to(ROOT)}: {name}")
+# Every tracked text file is UTF-8. A replacement character shows that an editor
+# already lost a byte. check_vendor.py compares the bytes of the vendored files.
+BINARY = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff2", ".pdf", ".bin", ".gz", ".zip"}
+tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode("utf-8").split("\0")
+not_utf8 = []
+for name in filter(None, tracked):
+    path = ROOT / name
+    if name.startswith("firmware/lib/") or path.suffix.lower() in BINARY or not path.is_file():
+        continue
+    for number, line in enumerate(path.read_bytes().split(b"\n"), 1):
+        if "\ufffd" in line.decode("utf-8", errors="replace"):
+            not_utf8.append(f"{name}:{number}")
+if not_utf8:
+    raise SystemExit("FAIL: not valid UTF-8, save the file as UTF-8: " + ", ".join(not_utf8))
 print(f"PASS: firmware/ PlatformIO workspace, {len(sources)} recursively compiled sources, "
-      f"{len(headers)} headers and all local includes resolved")
+      f"{len(headers)} headers, all local includes resolved, text files are UTF-8")

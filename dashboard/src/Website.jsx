@@ -149,7 +149,7 @@ export function WebsitePanel({ website = {}, token, lang, onError }) {
           <dt>{w.lastSync}</dt><dd>{website.lastSync ? utc(website.lastSync) : "—"}</dd>
           <dt>{w.lastForward}</dt><dd>{website.lastForward ? utc(website.lastForward) : "—"}</dd>
           <dt>{w.error}</dt><dd>{website.lastError || "—"}</dd>
-          {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} � {website.lastRejectedEvent} � {website.lastRejectedCode}</dd></>}
+          {Boolean(website.skippedRecords) && <><dt>{w.held}</dt><dd>{website.skippedRecords} · {website.lastRejectedEvent} · {website.lastRejectedCode}</dd></>}
           <dt>{w.quarantine}</dt><dd>{website.quarantinedRecords || 0}</dd>
           <dt>{w.lost}</dt><dd>{website.lostRecords || 0}</dd>
           {Boolean(website.pinnedSequence) && <>

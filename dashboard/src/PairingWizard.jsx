@@ -21,7 +21,7 @@ const copy = {
     direct: "Direct/short pigtail 0.3 dB", cable: "1 m cable 1.5 dB",
     limits: {
       registry_limit: "radio registry limit",
-      rf_band_outside_board: "outside the 902–928 MHz board band",
+      rf_band_outside_board: "outside the 863–928 MHz board band",
       rf_hopping_required: "requires frequency hopping",
       rf_lbt_required: "requires listen-before-talk",
       type_CONFIRM_to_replace_network: "Type CONFIRM to replace the existing network.",
@@ -49,7 +49,7 @@ const copy = {
     direct: "Langsung/kabel pendek 0,3 dB", cable: "Kabel 1 m 1,5 dB",
     limits: {
       registry_limit: "batas jumlah perangkat",
-      rf_band_outside_board: "di luar pita perangkat 902–928 MHz",
+      rf_band_outside_board: "di luar pita perangkat 863–928 MHz",
       rf_hopping_required: "memerlukan frequency hopping",
       rf_lbt_required: "memerlukan listen-before-talk",
       type_CONFIRM_to_replace_network: "Ketik CONFIRM untuk mengganti jaringan yang ada.",

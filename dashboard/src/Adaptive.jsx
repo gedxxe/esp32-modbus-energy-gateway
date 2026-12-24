@@ -34,7 +34,7 @@ const words = {
     waiveNote: "Operator attestation. The duty limit still applies to every frame after this point.",
     resetWarn: "The gateway restarted",
     resets: "Reset reason / boots since power-on",
-    outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. On a first install, erase the gateway flash before uploading",
+    outboxOffline: "Durable outbox offline: durable records are refused and stay on the Client. First save a copy of the Gateway flash, then restart the Gateway. An erase deletes the stored records. Erase only a new board or as the last step in the manual",
     provisioning: "Provisioning",
     website: "Website",
     freePosition: "Free (not paired)",
@@ -136,7 +136,7 @@ const words = {
     waiveNote: "Pernyataan operator. Batas duty tetap berlaku untuk setiap frame setelah ini.",
     resetWarn: "Gateway mengalami restart",
     resets: "Penyebab reset / jumlah boot sejak dinyalakan",
-    outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Pada instalasi pertama, erase flash gateway sebelum upload",
+    outboxOffline: "Outbox durable offline: record durable ditolak dan tetap tersimpan di Client. Simpan dahulu salinan flash Gateway, lalu mulai ulang Gateway. Erase flash menghapus record yang tersimpan. Lakukan erase hanya pada board baru atau sebagai langkah terakhir dalam manual",
     provisioning: "Provisioning",
     website: "Situs web",
     freePosition: "Kosong (belum dipasangkan)",
@@ -678,7 +678,7 @@ export function AdaptiveConsole({ view, token, lang, setLang, onLock, onError })
                           <tr key={r.sequence}>
                             <td className="mono">{r.sequence}</td>
                             <td>#{r.client}
-                              {r.quarantined && <div className="mono small">{siteWords.quarantine} · {r.identityTag}{r.quarantineReason ? " / " + r.quarantineReason : ""}</div>}
+                              {r.quarantined && <div className="mono small">{siteWords.quarantine} Â· {r.identityTag}{r.quarantineReason ? " / " + r.quarantineReason : ""}</div>}
                             </td>
                             <td>{r.kind === "gas_hourly" ? `${w.gas} ${String(r.index).padStart(2, "0")}:00` : r.kind === "power_checkpoint" ? `${w.checkpoint} #${r.index}` : r.kind}</td>
                             <td className="mono">{wib(r.captured)}</td>

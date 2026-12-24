@@ -585,7 +585,7 @@ void startWeb() {
   uint8_t entropy[4];
   esp_fill_random(entropy, sizeof(entropy));
   commandId = u32(entropy);
-  // Owner-set access (dashboard > Access). Until it is saved the AP is open
+  // Owner-set access (dashboard > Provisioning > Gateway access). Until it is saved the AP is open
   // and the dashboard needs no code (first setup). Holding the PRG button
   // (GPIO0) for 3 s while powering up clears it and returns to first setup.
   char password[access::kMaxLength + 1]{};
@@ -654,7 +654,7 @@ void startWeb() {
                   "(hold PRG for 3 s while powering up to clear them)\nOUTPUT: Open http://192.168.4.1\n", ssid);
   else
     Serial.printf("OUTPUT: AP SSID: %s (OPEN, first setup: no password)\nOUTPUT: Open http://192.168.4.1 "
-                  "and set a Wi-Fi password and access code under Access\n", ssid);
+                  "and set a Wi-Fi password and access code under Provisioning, Gateway access\n", ssid);
   wipe(password, sizeof(password));
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.stack_size = 9216;

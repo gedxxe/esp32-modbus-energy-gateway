@@ -432,7 +432,7 @@ bool Uplink::tick(uint64_t now, bool clockReady, HeapVerdict (*heap)()) {
         phase_ = Phase::Cleanup;
         return false;
       }
-      Serial.println("[EAP-LEARN] probing Midea with a throwaway identity");
+      Serial.printf("[EAP-LEARN] probing \"%s\" with a throwaway identity\n", learnSsid_);
       deadline_ = now + kLearnSeconds;
       phase_ = Phase::Learning;
       status_.state = "learning";

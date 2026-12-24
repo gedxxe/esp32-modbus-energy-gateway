@@ -11,6 +11,7 @@ This file lists what a user or an integrator notices. The versions belong to the
 - **Unassign** shows an error when the website card of the Client is not known yet. Before, it could report success while the card stayed bound.
 - Records with a meter profile that did not fit are released when the card is corrected.
 - The browser flasher publishes an image only after CI passed on the same commit of `main`.
+- Corrected texts: the advice for an offline outbox warns that an erase deletes the stored records, the board range is 863 to 928 MHz, `wifi-enterprise-learn` names the network it probes, and the first start names the page **Provisioning, Gateway access**.
 
 ## v0.3.2, 2026-12-23
 

@@ -1,6 +1,6 @@
 #pragma once
 // Gateway board: Heltec WiFi LoRa 32 V3.4 (ESP32-S3FN8, 8 MB flash, no PSRAM),
-// onboard high-band SX1262, 902-928 MHz variant. The owner confirmed that V3.4
+// onboard high-band SX1262, 863-928 MHz variant. The owner confirmed that V3.4
 // uses the V3.2 wiring, so the map below is the V3.2 schematic / Arduino
 // heltec_wifi_lora_32_V3 variant, the same map the Energy Station Client and
 // the vendored Adaptive-LoRa board_profile.h use. The radio is soldered on the

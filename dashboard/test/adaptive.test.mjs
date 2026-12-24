@@ -67,7 +67,7 @@ test("Website tab installs credentials, saves station Wi-Fi and shows binding st
     assert.match(root.textContent, /Website connection/);
     assert.match(root.textContent, /2025-12-08 04:00:01 UTC/);
     assert.match(root.textContent, /ingest HTTP 409/);
-    assert.match(root.textContent, /Rejected records2 · test_durable_event · EVENT_CONFLICT/);
+    assert.match(root.textContent, /Rejected records2 Â· test_durable_event Â· EVENT_CONFLICT/);
     assert.match(root.textContent, /Quarantined records3Lost records1/);
     assert.match(root.textContent, /Record blocking outbox release#21 \/ node 2\s*\/ record_profile_mismatch/);
     assert.match(root.textContent, /Showing the first 16 candidates/);
@@ -539,5 +539,31 @@ test("first setup: open gateway skips login, warns, and saves a permanent passwo
     assert.equal(w.localStorage.length, 0, "nothing kept in the browser");
   } finally {
     w.close();
+  }
+});
+
+test("an offline outbox asks for a copy and a restart before any erase, in both languages", async () => {
+  const status = adaptiveStatus();
+  status.accessConfigured = false;
+  status.storage = { ...status.storage, online: false, error: "outbox_open_failed" };
+  const dom = new JSDOM(html, {
+    url: "http://192.168.4.1/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(w) {
+      w.TextEncoder = TextEncoder;
+      w.fetch = async () => ({ ok: true, json: async () => status });
+    },
+  });
+  const d = dom.window.document;
+  const advice = () => [...d.querySelectorAll(".alert.error")].find((a) => a.textContent.includes("outbox_open_failed")).textContent;
+  try {
+    await wait(150);
+    assert.match(advice(), /save a copy.*restart.*erase deletes the stored records/i);
+    [...d.querySelectorAll("button")].find((b) => b.textContent === "EN / ID").click();
+    await wait();
+    assert.match(advice(), /salinan flash.*mulai ulang.*menghapus record yang tersimpan/i);
+  } finally {
+    dom.window.close();
   }
 });
