@@ -310,6 +310,10 @@ The Gateway holds a record when it does not belong to the current card of the Cl
 3. If the records belong to the current card, enter `website-attach <node> <device_id>`. The card must be the confirmed card of this Client.
 4. **This step gives up all quarantined records of the Client for good.** If they must not be sent, enter `website-discard <node>`.
 
+### A record that cannot be read
+
+**Record blocking outbox release** with `slot_read_error` or `disposition_unreadable` means that the flash does not return this record. The Gateway keeps it and goes on with the others. After an hour it copies its storage files if no unsent record is lost by that, and the event log shows `Outbox storage copied after repeated access errors`. When the log shows `Outbox storage keeps failing and could not be copied` for a day, download the records, save the flash as described below and replace the board.
+
 ### Outbox offline
 
 The dashboard shows the reason. The Clients keep their records, and the Gateway does not delete the file.

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace gw::adaptive {
 
@@ -55,6 +56,22 @@ class SyncedFile {
   FILE *file_ = nullptr;
   size_t size_ = 0;
 };
+
+// Copies a file in units of at most 64 bytes. A unit that cannot be read becomes
+// zeros when its bit in `needed` is clear and stops the copy when it is set.
+template <class Read, class Write>
+bool copyUnits(size_t size, size_t unit, const uint8_t *needed, Read &&read, Write &&write) {
+  uint8_t bytes[64];
+  if (!unit || unit > sizeof(bytes) || size % unit) return false;
+  for (size_t i = 0; i < size / unit; ++i) {
+    if (!read(i * unit, bytes, unit)) {
+      if (needed[i / 8] >> (i % 8) & 1) return false;
+      memset(bytes, 0, unit);
+    }
+    if (!write(i * unit, bytes, unit)) return false;
+  }
+  return true;
+}
 
 // The two outbox files, which stay open. LittleFS can report a change of a
 // directory as failed although the flash holds it. It then no longer keeps the

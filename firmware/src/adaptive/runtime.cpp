@@ -130,7 +130,7 @@ constexpr UBaseType_t RADIO_PRIORITY = 5, STORAGE_PRIORITY = 2;
 constexpr uint32_t RADIO_STACK = 12288, STORAGE_STACK = 8192;
 constexpr char kLittleFsMount[] = "/littlefs";
 constexpr char kOutboxPath[] = "/alora/outbox.bin", kCursorPath[] = "/alora/consumed",
-               kCursorTemp[] = "/alora/consumed.tmp", kStatePath[] = "/alora/outbox.state";
+               kCursorTemp[] = "/alora/consumed.tmp", kStatePath[] = "/alora/outbox.state", kCopyPath[] = "/alora/outbox.copy";
 
 uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
 
@@ -295,6 +295,8 @@ class FsOutboxFile final : public OutboxFile {
  public:
   FileStatus open(size_t &size) override {
     outboxFiles.ring.close();
+    size_t ignored = 0;  // a copy that a power loss interrupted
+    if (probe(kCopyPath, ignored) == FileStatus::Present) outboxFiles.changed(LittleFS.remove(kCopyPath));
     const FileStatus status = probe(kOutboxPath, size);
     if (status != FileStatus::Present) return status;
     return ringOpen() ? FileStatus::Present : FileStatus::Error;
@@ -334,6 +336,13 @@ class FsOutboxFile final : public OutboxFile {
   bool writeState(size_t index, const uint8_t *bytes, size_t length) override {
     return outboxFiles.changed(writeRow(index * length, bytes, length));
   }
+  bool renew(const uint8_t *slots, const uint8_t *rows) override {
+    // An open handle of a replaced file would store nothing.
+    outboxFiles.suspect();
+    outboxFiles.refresh();
+    return outboxFiles.changed(replaceByCopy(kOutboxPath, kSlotBytes, slots) &&
+                               replaceByCopy(kStatePath, kOutboxStateBytes, rows));
+  }
 
  private:
   static bool ringOpen() {
@@ -356,6 +365,49 @@ class FsOutboxFile final : public OutboxFile {
       status = stateOpen();
     }
     return status == FileStatus::Present && outboxFiles.state.write(offset, bytes, length);
+  }
+  struct Descriptor {
+    explicit Descriptor(const char *path, int flags) {
+      char absolute[64];
+      if (absolutePath(path, absolute)) fd = ::open(absolute, flags, 0600);
+    }
+    ~Descriptor() { close(); }
+    bool close() {
+      const bool ok = fd >= 0 && ::close(fd) == 0;
+      fd = -1;
+      return ok;
+    }
+    bool read(size_t offset, uint8_t *bytes, size_t length) const {
+      if (offset % 4096 == 0) vTaskDelay(1);
+      return ::lseek(fd, off_t(offset), SEEK_SET) == off_t(offset) && ::read(fd, bytes, length) == ssize_t(length);
+    }
+    int fd = -1;
+  };
+  static bool replaceByCopy(const char *path, size_t unit, const uint8_t *needed) {
+    size_t size = 0, copied = 0;
+    const FileStatus status = probe(path, size);
+    if (status != FileStatus::Present) return status == FileStatus::Missing;
+    Descriptor from(path, O_RDONLY);
+    if (from.fd < 0) return false;
+    const auto read = [&](size_t at, uint8_t *bytes, size_t n) { return from.read(at, bytes, n); };
+    // First without writing, so a needed unit that is unreadable costs no flash wear.
+    if (!copyUnits(size, unit, needed, read, [](size_t, const uint8_t *, size_t) { return true; })) return false;
+    Descriptor to(kCopyPath, O_WRONLY | O_CREAT | O_TRUNC);
+    bool ok = to.fd >= 0 && copyUnits(size, unit, needed, read, [&](size_t, const uint8_t *bytes, size_t n) {
+      return ::write(to.fd, bytes, n) == ssize_t(n);
+    }) && fsync(to.fd) == 0;
+    ok = to.close() && ok && probe(kCopyPath, copied) == FileStatus::Present && copied == size;
+    if (ok) {
+      const Descriptor check(kCopyPath, O_RDONLY);
+      ok = check.fd >= 0 && copyUnits(size, unit, needed, read, [&](size_t at, const uint8_t *bytes, size_t n) {
+        uint8_t back[64];
+        return check.read(at, back, n) && !memcmp(bytes, back, n);
+      });
+    }
+    from.close();
+    ok = ok && LittleFS.rename(kCopyPath, path);
+    if (!ok) LittleFS.remove(kCopyPath);
+    return ok;
   }
   static bool createRing(size_t bytes) {
     if (metadata() != FileStatus::Missing) return false;
