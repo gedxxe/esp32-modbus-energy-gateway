@@ -1336,6 +1336,72 @@ static void websiteDurableTests() {
   CHECK(restarted.readState(1, profileHold) && !profileHold.profileMismatch);
   CHECK(restarted.updateState(1, {}));
 
+  // The mark is worked out again when the card changes: same device, network and profile.
+  const auto recheck = [&](uint32_t network, uint32_t binding, const fort::iot::Binding &card) {
+    CHECK(restarted.readState(1, profileHold));
+    return recheckProfile(restarted, record, profileHold, network, binding,
+                          [&] { return buildDurableEvent(record, card, event); });
+  };
+  const uint32_t tag = record.identityTag;
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Ineligible);  // no mark
+  profileHold = {};
+  profileHold.profileMismatch = true;
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(recheck(generation, tag, wrongProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation, tag + 1, rightProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation, 0, rightProfile) == Resolution::Ineligible);
+  CHECK(recheck(generation + 1, tag, rightProfile) == Resolution::Ineligible);
+  f.failMetadata = true;
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::StorageError && profileHold.profileMismatch);
+  f.failMetadata = false;
+  CHECK(restarted.readState(1, profileHold) && profileHold.profileMismatch);
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Applied && !profileHold.profileMismatch);
+  CHECK(restarted.begin(f, 256) == nullptr && restarted.readState(1, profileHold));
+  CHECK(!quarantineReason(record, profileHold, generation, tag));  // sent again, also after a restart
+  profileHold.profileMismatch = true;
+  profileHold.retired = Retired::Discarded;  // a finished record stays finished
+  CHECK(restarted.updateState(1, profileHold));
+  CHECK(recheck(generation, tag, rightProfile) == Resolution::Ineligible && profileHold.retired == Retired::Discarded);
+  CHECK(restarted.updateState(1, {}));
+
+  // One Client in each scan. A failed read is tried again and stops no other Client.
+  {
+    struct Mark { uint16_t node; bool fits, marked; };
+    std::vector<Mark> marks;
+    for (uint16_t i = 0; i < 90; ++i) marks.push_back({uint16_t(i % 2 ? 128 : 5), i % 3 != 0, true});
+    marks.push_back({7, true, true});
+    ProfileRecheck profiles;
+    bool broken = true;  // the card of Client 5
+    unsigned scans = 0, paced = 0;
+    const auto scan = [&] {
+      ProfileRecheck::Pass pass;
+      uint16_t card = 0;
+      for (auto &m : marks) {
+        if (!m.marked || !profiles.checks(m.node, pass)) continue;
+        CHECK(!card || card == m.node);
+        card = m.node;
+        if (m.node == 5 && broken) { pass.failed = true; continue; }
+        if (m.fits) { m.marked = false; ++pass.released; }
+      }
+      CHECK(pass.released <= ProfileRecheck::kReleases);
+      ++scans;
+      if (!profiles.finish(pass)) ++paced;
+    };
+    const auto left = [&](uint16_t node) {
+      size_t n = 0;
+      for (const auto &m : marks) n += m.node == node && m.marked && m.fits;
+      return n;
+    };
+    while (!paced || left(7) || left(128)) { scan(); if (scans > 20) break; }
+    CHECK(scans <= 6 && !left(7) && !left(128) && left(5) == 30);
+    broken = false;
+    for (int i = 0; i < 12; ++i) scan();
+    CHECK(!left(5));
+    ProfileRecheck::Pass idle;
+    CHECK(!profiles.checks(5, idle) && !profiles.checks(128, idle) && !profiles.finish(idle));  // done until a card changes
+    for (const auto &m : marks) CHECK(m.marked == !m.fits);
+  }
+
   SlotState head;
   CHECK(restarted.readState(1, head) && head.retired == Retired::None);
   CHECK(restarted.read(1, record) && record.identityTag == 0x12345678);

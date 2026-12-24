@@ -299,7 +299,7 @@ The outbox has 2,048 slots, of which 8 stay free. One Client can use at most hal
 
 ### Records in quarantine
 
-The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit.
+The Gateway holds a record when it does not belong to the current card of the Client. Reasons are another device, another network or a meter profile that does not fit. If only the meter profile of the card was wrong, correct the card on the website. The Gateway releases the records after the next website sync.
 
 1. Save the records with **Received data, Download CSV**.
 2. **Serial Monitor input:** `website-quarantine` lists sequence, Client, identity and reason.

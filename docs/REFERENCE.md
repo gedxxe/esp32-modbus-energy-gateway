@@ -251,7 +251,7 @@ A record can still be lost after its acknowledgement when the flash damages a ve
 A record is sent only for the website card whose fingerprint equals the fingerprint of the record. Otherwise the Gateway keeps the record in quarantine and never sends it under another card. The record continues to use a slot.
 
 - `record_identity_mismatch`: the fingerprint is 0 or belongs to another device, or the record comes from an earlier network.
-- `record_profile_mismatch`: the reading does not fit the meter profile of the card.
+- `record_profile_mismatch`: the reading does not fit the meter profile of the card. The Gateway checks these records again after a restart and after each change of the bindings. It releases a record when fingerprint, network and profile of the current card all fit.
 
 When a Client reports its first fingerprint under a credential, its records without a fingerprint from the same credential receive that fingerprint. The event log names the Client and the number of records.
 
