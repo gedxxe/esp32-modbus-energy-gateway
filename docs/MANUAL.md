@@ -491,7 +491,7 @@ Write the results with date, image and unit into the evidence table. Only then r
 | `RADIO_RECOVERY` stays | Radio or supply fault | Switch the board off and on, check the supply, then use another board |
 | `BEACONING_NO_CLIENT_YET` | The Client is off, waits for airtime, or has another file | Read the serial output of the Client. Load the file of the present network again |
 | Client was connected and then refuses the Gateway | The session number was lost after an erase | Create another network, or restore the session floor |
-| `durable_conflict_refused` | The Client offers other data for a stored record | Save both versions and find the cause at the Client. The stored record stays |
+| `durable_conflict_refused` | The Client offers other data for a stored record | Save both versions and find the cause at the Client. The stored record stays. Until then the Client sends no other record or live value over LoRa. A Client with Wi-Fi goes on over Wi-Fi |
 | `quota_not_admitted` | Many records of this Client wait | Look at its card, fingerprint and quarantine |
 | Website **Waiting for factory Wi-Fi** | Wrong name or password, 5 GHz network, or login locked | Check the network and `wifi-enterprise-status` |
 | Enterprise `needs_ca` or `needs_time` | Certificate or clock is missing | Enter the certificate again, or set the time |

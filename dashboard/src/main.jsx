@@ -247,7 +247,7 @@ function App() {
           <button className="primary" disabled={busy}>
             {t.connect} <span>↗</span>
           </button>
-          <small>Heltec WiFi LoRa 32 V3.4 · ESP32-S3 · SX1262 915 MHz · Energy Station v1 or Adaptive-LoRa v7</small>
+          <small>Heltec WiFi LoRa 32 V3.4 · ESP32-S3 · SX1262 863–928 MHz · Energy Station v1 or Adaptive-LoRa v7</small>
         </form>
         <div className="login-footer">
           <span>Midea Engineering · Local commissioning</span>

@@ -132,7 +132,7 @@ function adaptiveStatus() {
   });
   return {
     stack: "adaptive",
-    board: "Heltec WiFi LoRa 32 V3.4 (ESP32-S3, SX1262 915 MHz)",
+    board: "Heltec WiFi LoRa 32 V3.4 (ESP32-S3, SX1262 863-928 MHz)",
     firmware: "0.4.0-adaptive.1",
     adaptiveLoRa: "0.3.0-alpha.1",
     upstreamCommit: "c95ee94bd9d8a8faf2d600e053f406cc01cbeabe",

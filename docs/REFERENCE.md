@@ -159,7 +159,7 @@ A durable record therefore needs at least two turns of its Client. In large netw
 
 - The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, the low byte of the credential generation, and the device fingerprint. The same reading with another fingerprint is a separate record.
 - The same identity with the same bytes is a duplicate and is acknowledged again.
-- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it, and an operator has to decide.
+- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it and sends nothing else over LoRa, so an operator has to decide.
 - A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The Client sees `MISSING`, not `NOT_ADMITTED`, so it never stops after repeated refusals. The record stays on the Client.
 - Live power and station status are acknowledged when they arrive and are kept in RAM only. An older live value never replaces a later one.
 
@@ -260,7 +260,9 @@ A record is sent only for the website card whose fingerprint equals the fingerpr
 
 When a Client reports its first fingerprint under a credential, its records without a fingerprint from the same credential receive that fingerprint. The event log names the Client and the number of records.
 
-The Gateway cannot detect one case: a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+The Gateway cannot detect two cases. In the first, a Client moves to another meter with the same profile, keeps its credential and has not reported a status before the move. Its earlier records then go to the card of the other meter. Provision new credentials when a Client moves, or let it report its status once before the move.
+
+In the second, a Client gets another card, keeps its credential, and its first status after the start is lost on the air. The Gateway then gives its next records the earlier fingerprint, until a status arrives. When the earlier card is still bound, these records go to that card. When the new card is bound already, they go into quarantine. Therefore change the card of the position before the Client starts with the new card, and look at the quarantine afterwards.
 
 ### Sync and binding
 
@@ -295,7 +297,7 @@ The Gateway gives up a record only when the website refused exactly this record 
 | Refusing Clients after 5 refusals in a row | 2 s | 300 s |
 | Not enough memory | 10 s | 10 s |
 
-The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path or of one record longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`).
+The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path or of one record longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`). A failed sync does not use it and follows its own backoff.
 
 A lost answer or a restart can send a record twice. The website recognises it by device ID and event ID. Live values are sent only while the fingerprint matches the card, and a lost live value is not repeated.
 
