@@ -4,10 +4,9 @@ Last updated: 24 December 2026. Only what is true today and what is open. Replac
 
 ## Versions
 
-- `main` is `LoraExperimentalv0.3.2`, merged on 23 December 2026 (`67da2b6`). CI passed on that commit.
-- The firmware still names itself `LoraExperimental v0.3.1`. v0.3.2 changed documents, one host test and an unused script. The browser flasher also shows v0.3.1.
+- v0.3.3 corrects the findings of the audit of 24 December 2026, see [CHANGELOG.md](../CHANGELOG.md). No board has run it. A merge publishes it in the browser flasher, so run it on a bench unit first.
+- The last image that ran on a board is v0.3.1. v0.3.2 changed documents and tests only.
 - Vendored: Adaptive-LoRa `c95ee94` (0.3.0-alpha.1, wire v7) and the Client contract `8da957c`. The browser flasher builds the Client from that same commit.
-- In work: shorter documents, figures from the source and `tools/check_docs.py`. No firmware change.
 
 ## Measured on a board
 

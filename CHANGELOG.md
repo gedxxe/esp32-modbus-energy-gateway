@@ -2,9 +2,14 @@
 
 This file lists what a user or an integrator notices. The versions belong to the Adaptive images. The radio protocol has its own version number. The [evidence table](docs/REFERENCE.md#evidence) shows what was tested on a board.
 
-## Unreleased
+## v0.3.3, 2026-12-24
 
 - When the saved Wi-Fi password and access code cannot be read, the access point stays closed. The Gateway uses random values for that start and prints them on USB serial. Before, it opened.
+- The manual describes a first setup that keeps the password secret: set it, restart, and set new values over the encrypted Wi-Fi before the network and the credentials.
+- **Mark downloaded records as exported** releases only the records in the last downloaded CSV. Before, a record that arrived after the download was released too. The page names records that could not be read, and a release never passes them.
+- One answer of the website or a proxy can stop the uploads for at most one hour. Before, a long `Retry-After` stopped them until a restart.
+- **Unassign** shows an error when the website card of the Client is not known yet. Before, it could report success while the card stayed bound.
+- Records with a meter profile that did not fit are released when the card is corrected.
 - The browser flasher publishes an image only after CI passed on the same commit of `main`.
 
 ## v0.3.2, 2026-12-23
