@@ -155,7 +155,7 @@ A durable record therefore needs at least two turns of its Client. In large netw
 
 - The identity of a durable record is Client ID, kind, meter profile, day, checkpoint index or hour, the low byte of the credential generation, and the device fingerprint. The same reading with another fingerprint is a separate record.
 - The same identity with the same bytes is a duplicate and is acknowledged again.
-- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it, and an operator has to decide.
+- The same identity with other bytes is a conflict. The Gateway refuses it and never overwrites the stored record. The Client continues to offer it and sends nothing else over LoRa, so an operator has to decide.
 - A full queue, a busy index, a storage error, a full outbox or a full quota is a refusal. The Client sees `MISSING`, not `NOT_ADMITTED`, so it never stops after repeated refusals. The record stays on the Client.
 - Live power and station status are acknowledged when they arrive and are kept in RAM only. An older live value never replaces a later one.
 
@@ -290,7 +290,7 @@ The Gateway gives up a record only when the website refused exactly this record 
 | Refusing Clients after 5 refusals in a row | 2 s | 300 s |
 | Not enough memory | 10 s | 10 s |
 
-The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`).
+The delays double, except the one for memory. `Retry-After` is read as a number of seconds, and an unreadable value is ignored. It can make the wait of a path longer than the limit in the table, but never longer than 3,600 s (`Backoff::kLongestWait`). A failed sync does not use it and follows its own backoff.
 
 A lost answer or a restart can send a record twice. The website recognises it by device ID and event ID. Live values are sent only while the fingerprint matches the card, and a lost live value is not repeated.
 
