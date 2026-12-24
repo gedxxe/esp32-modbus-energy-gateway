@@ -338,11 +338,12 @@ struct PowerFile final : OutboxFile {
     }
     return true;
   }
-  bool removeUnused() override {
-    if (inner.cursorExists || inner.last || !inner.metadata.empty() || !step()) return false;
+  FileStatus removeUnused() override {
+    if (inner.cursorExists || inner.last || !inner.metadata.empty()) return FileStatus::Present;
+    if (!step()) return FileStatus::Error;
     inner.exists = false;
     inner.data.clear();
-    return true;
+    return FileStatus::Missing;
   }
   bool read(size_t o, uint8_t *b, size_t n) override { return inner.read(o, b, n); }
   bool write(size_t o, const uint8_t *b, size_t n) override {
@@ -858,6 +859,18 @@ static void outboxStartTests() {
   large.inner.create(17 * kSlotBytes);
   CHECK(!strcmp(box.begin(large, 16), "outbox_size_mismatch") && !Outbox::retryable("outbox_size_mismatch"));
   CHECK(!Outbox::retryable("outbox_active_range_invalid") && !Outbox::retryable("outbox_missing_with_sequence"));
+  // The repair of a short file fails once. That is no reason to stay offline.
+  for (const bool readFails : {false, true}) {
+    PowerFile p;
+    p.inner.create(5 * kSlotBytes);
+    p.left = 0;
+    p.inner.failRead = readFails;
+    const char *error = box.begin(p, 16);
+    CHECK(Outbox::retryable(error));
+    p.left = UINT32_MAX;
+    p.inner.failRead = false;
+    CHECK(box.begin(p, 16) == nullptr);
+  }
   // One failed open, then a normal attempt in the same boot.
   MemoryFile f;
   CHECK(box.begin(f, 16) == nullptr && box.admit(record) == Admit::STORED);

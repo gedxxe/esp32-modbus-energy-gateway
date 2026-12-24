@@ -296,12 +296,14 @@ class FsOutboxFile final : public OutboxFile {
     if (status != FileStatus::Present) return status;
     return openFile(file_, kOutboxPath, "r+") ? FileStatus::Present : FileStatus::Error;
   }
-  bool removeUnused() override {
+  FileStatus removeUnused() override {
     file_.close();
-    return noMetadata() && LittleFS.remove(kOutboxPath);
+    const FileStatus other = metadata();
+    if (other != FileStatus::Missing) return other;
+    return LittleFS.remove(kOutboxPath) ? FileStatus::Missing : FileStatus::Error;
   }
   bool create(size_t bytes) override {
-    if (!noMetadata()) return false;
+    if (metadata() != FileStatus::Missing) return false;
     LittleFS.mkdir("/alora");
     const int fd = exclusiveCreate(kOutboxPath);
     if (fd < 0) return false;
@@ -364,11 +366,13 @@ class FsOutboxFile final : public OutboxFile {
     char absolute[64];
     return absolutePath(path, absolute) && file.open(absolute, mode);
   }
-  static bool noMetadata() {
+  static FileStatus metadata() {
     size_t ignored = 0;
-    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath})
-      if (probe(path, ignored) != FileStatus::Missing) return false;
-    return true;
+    for (const char *path : {kCursorPath, kCursorTemp, "/alora/last", "/alora/last.tmp", kStatePath}) {
+      const FileStatus status = probe(path, ignored);
+      if (status != FileStatus::Missing) return status;
+    }
+    return FileStatus::Missing;
   }
   static bool absolutePath(const char *path, char (&absolute)[64]) {
     strlcpy(absolute, kLittleFsMount, sizeof(absolute));
